@@ -142,11 +142,17 @@ class TestMinimalFactory(unittest.TestCase):
         (wt / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
         self.assertEqual(_hook("Stop", {"cwd": str(wt), "executionNum": 0})["decision"], "")
 
-        # Context guard fires on large transcript
+        # Context guard stays quiet below 600KB, fires above threshold, and suppresses repeat spam
         tp = self.base / "t.jsonl"
-        tp.write_text(("x" * 1500 + "\n") * 220, encoding="utf-8")
-        pre = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp)})
-        self.assertTrue(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in pre.get("injectSteps", [])))
+        tp.write_text(("x" * 1000 + "\n") * 220, encoding="utf-8")
+        pre_small = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp)})
+        self.assertFalse(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in pre_small.get("injectSteps", [])))
+
+        tp.write_text(("x" * 2000 + "\n") * 320, encoding="utf-8")
+        pre_warn = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp)})
+        self.assertTrue(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in pre_warn.get("injectSteps", [])))
+        pre_cooldown = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp)})
+        self.assertFalse(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in pre_cooldown.get("injectSteps", [])))
 
         # Audit mode logs without blocking role violations, still blocks hard safety
         cfg = json.loads((self.repo / "factory.json").read_text(encoding="utf-8"))

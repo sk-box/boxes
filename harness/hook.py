@@ -61,8 +61,9 @@ CHAIN_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
 REDIRECT_RE = re.compile(r"(?:^|\s)(?:[0-9]*)(>>?)\s*([^\s;&|=<>]+)")
 
-CTX_WARN_BYTES, CTX_HANDOFF_BYTES = 180_000, 280_000
-CTX_WARN_LINES, CTX_HANDOFF_LINES = 180, 280
+CTX_WARN_BYTES, CTX_HANDOFF_BYTES = 600_000, 1_000_000
+CTX_WARN_LINES, CTX_HANDOFF_LINES = 400, 650
+CTX_COOLDOWN_DELTA_BYTES = 250_000
 MAX_STOP_RETRIES = 2
 
 
@@ -470,10 +471,35 @@ def handle_pre_invocation(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[
                     lines = sum(1 for _ in f)
             except OSError:
                 lines = 0
+
+            level = ""
             if size >= CTX_HANDOFF_BYTES or lines >= CTX_HANDOFF_LINES:
-                inject.append({"systemMessage": {"systemMessage": f"[CONTEXT-GUARD:{ctx['role']}] Context threshold exceeded ({size}B / {lines} steps). Write current state to `.factory/handoff.md` and run `/compact` or hand off to a fresh session."}})
+                level = "handoff"
             elif size >= CTX_WARN_BYTES or lines >= CTX_WARN_LINES:
-                inject.append({"systemMessage": {"systemMessage": f"[CONTEXT-GUARD:{ctx['role']}] Context growing ({size}B / {lines} steps). Offload side tasks and keep `.factory/handoff.md` ready."}})
+                level = "warn"
+
+            if level:
+                state_path = Path(ctx["factory_root"]) / ".factory" / f"ctx-guard-{ctx['role']}.json" if ctx["factory_root"] else None
+                prev = _load_json(state_path) if state_path else None
+                suppress = (
+                    isinstance(prev, dict)
+                    and prev.get("transcript") == tp
+                    and prev.get("level") == level
+                    and size >= int(prev.get("bytes", 0))
+                    and (size - int(prev.get("bytes", 0))) < CTX_COOLDOWN_DELTA_BYTES
+                )
+                if not suppress:
+                    if level == "handoff":
+                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context threshold exceeded ({size:,}B / {lines} steps). Write current state to `.factory/handoff.md` and run `/compact` or hand off to a fresh session."
+                    else:
+                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context growing ({size:,}B / {lines} steps). Offload side tasks and keep `.factory/handoff.md` ready."
+                    inject.append({"systemMessage": {"systemMessage": msg}})
+                    if state_path:
+                        try:
+                            state_path.parent.mkdir(parents=True, exist_ok=True)
+                            state_path.write_text(json.dumps({"transcript": tp, "level": level, "bytes": size}), encoding="utf-8")
+                        except OSError:
+                            pass
 
     return {"injectSteps": inject} if inject else {}
 
