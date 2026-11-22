@@ -110,6 +110,7 @@ def derive_state(repo: Path) -> dict[str, Any]:
                 "status": "PROVISIONED",
                 "branch": ev.get("branch"),
                 "worktreePath": ev.get("worktreePath"),
+                "orcaWorktreeId": ev.get("orcaWorktreeId"),
                 "mode": ev.get("mode", "local"),
                 "stopGateCommands": ev.get("stopGateCommands") or [],
                 "verifyAttempts": 0,
@@ -165,6 +166,20 @@ def _extract_orca_worktree_path(data: Any) -> Optional[str]:
         candidate = wt_id.split("::", 1)[1]
         if candidate.startswith("/"):
             return candidate
+    return None
+
+
+def _extract_orca_worktree_id(data: Any) -> Optional[str]:
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("worktreeId"), str) and data["worktreeId"].strip():
+        return data["worktreeId"].strip()
+    wt = data.get("worktree")
+    if isinstance(wt, dict) and isinstance(wt.get("id"), str) and wt["id"].strip():
+        return wt["id"].strip()
+    res = data.get("result")
+    if isinstance(res, dict):
+        return _extract_orca_worktree_id(res)
     return None
 
 
@@ -355,6 +370,7 @@ def cmd_provision(args: argparse.Namespace) -> int:
         "title": args.title,
         "branch": branch,
         "worktreePath": str(wt_path),
+        "orcaWorktreeId": _extract_orca_worktree_id(orca_launch) if orca_launch else None,
         "mode": args.mode,
         "stopGateCommands": stop_gates,
         "orcaLaunch": orca_launch,
@@ -519,7 +535,12 @@ def cmd_integrate(args: argparse.Namespace) -> int:
         merged = True
 
     if args.cleanup:
-        _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo, check=False)
+        orca_bin = shutil.which("orca")
+        orca_wt_id = task.get("orcaWorktreeId")
+        if task.get("mode") == "orca" and orca_bin and orca_wt_id:
+            _run([orca_bin, "worktree", "rm", "--worktree", f"id:{orca_wt_id}", "--force", "--json"], cwd=repo, check=False)
+        else:
+            _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo, check=False)
         if merged:
             _run(["git", "branch", "-d", branch], cwd=repo, check=False)
 
