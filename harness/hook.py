@@ -32,6 +32,7 @@ WRITE_TOOLS = {
     "notebookedit",
 }
 SHELL_TOOLS = {"run_command", "bash", "shell", "exec"}
+HIDDEN_SUBAGENT_TOOLS = {"invoke_subagent", "run_workflow", "swarm", "task", "agent"}
 
 GIT_READONLY = {"status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "grep", "describe"}
 GH_READONLY = {"status", "auth status", "pr view", "pr list", "pr diff", "pr checks", "issue view", "issue list", "repo view"}
@@ -48,11 +49,11 @@ DANGEROUS_PATTERNS = (
 )
 
 ROLES: dict[str, dict[str, Any]] = {
-    "concierge": {"factory_only_write": True, "git_write": False, "orca_spawn": True, "worktree_bound": False, "stop_gate": False, "monitor_ctx": True},
-    "side": {"factory_only_write": True, "git_write": False, "orca_spawn": False, "worktree_bound": False, "stop_gate": False, "monitor_ctx": True},
-    "git": {"factory_only_write": True, "git_write": True, "orca_spawn": True, "worktree_bound": False, "stop_gate": False, "monitor_ctx": True},
-    "worker": {"factory_only_write": False, "git_write": False, "orca_spawn": False, "worktree_bound": True, "stop_gate": True, "monitor_ctx": True},
-    "unassigned": {"factory_only_write": False, "git_write": True, "orca_spawn": True, "worktree_bound": False, "stop_gate": False, "monitor_ctx": False},
+    "concierge": {"factory_only_write": True, "git_write": False, "orca_spawn": True, "allow_hidden_subagent": False, "worktree_bound": False, "stop_gate": False, "monitor_ctx": True},
+    "side": {"factory_only_write": True, "git_write": False, "orca_spawn": False, "allow_hidden_subagent": False, "worktree_bound": False, "stop_gate": False, "monitor_ctx": True},
+    "git": {"factory_only_write": True, "git_write": True, "orca_spawn": True, "allow_hidden_subagent": False, "worktree_bound": False, "stop_gate": False, "monitor_ctx": True},
+    "worker": {"factory_only_write": False, "git_write": False, "orca_spawn": False, "allow_hidden_subagent": False, "worktree_bound": True, "stop_gate": True, "monitor_ctx": True},
+    "unassigned": {"factory_only_write": False, "git_write": True, "orca_spawn": True, "allow_hidden_subagent": True, "worktree_bound": False, "stop_gate": False, "monitor_ctx": False},
 }
 
 CHAIN_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
@@ -307,7 +308,16 @@ def handle_pre_tool_use(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     args = tc.get("args") or {}
 
     err: Optional[tuple[str, str]] = None
-    if name in WRITE_TOOLS:
+    if name in HIDDEN_SUBAGENT_TOOLS and not ROLES[ctx["role"]]["allow_hidden_subagent"]:
+        alt = (
+            "Spawn a visible Orca session instead: "
+            "`orca orchestration worker-start --environment local --worktree current --agent <agent> --keep-open --spec \"...\"` "
+            "(or `factory-git start --mode orca` for implementation worktrees)."
+            if ctx["role"] == "concierge"
+            else "Do not spawn hidden subagents; finish your scoped task and report back to the concierge."
+        )
+        err = ("VISIBILITY", f"[VISIBILITY:{ctx['role']}] Hidden subagent tool `{name}` is disabled so all delegated sessions stay visible in Orca. Alternative: {alt}")
+    elif name in WRITE_TOOLS:
         for p in _target_paths(args):
             err = _check_write_path(p, ctx)
             if err:

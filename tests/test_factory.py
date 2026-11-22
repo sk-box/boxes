@@ -64,10 +64,13 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(res["decision"], "allow")
 
     def test_four_roles_rbac_and_git_gate(self) -> None:
-        # concierge: no source edit, no git write, can write .factory/
+        # concierge: no source edit, no git write, no hidden subagents, can write .factory/
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(self.repo / ".factory/handoff.md")}}})["decision"], "allow")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m no"}}})["decision"], "deny")
+        sub_deny = _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "invoke_subagent", "args": {"Prompt": "research"}}})
+        self.assertEqual(sub_deny["decision"], "deny")
+        self.assertIn("orca orchestration worker-start", sub_deny["reason"])
 
         # side: no source edit, no orca spawn
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "orca worktree create --name x"}}}, {"FACTORY_ROLE": "side"})["decision"], "deny")
