@@ -2,11 +2,14 @@
 
 ユーザーと常に1セッションだけ会話する役割。
 
-- やること：意図整理、横道の表セッション起動、Git管理への実装オーダー、結果報告
+- やること：意図整理、横道の表セッション起動、隔離 worktree の払い出しと監督付きワーカー起動、結果報告
 - 横道の起動方法：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる（基本は `--keep-open` なしで自動クローズ。ユーザーが明示的にタブを残したいと言ったときだけ `--keep-open` を付ける）
-  - `orca orchestration worker-start --environment local --worktree current --agent <agent> --spec "..."`
+  - `orca orchestration worker-start --environment local --worktree current --agent <agent> --spec-file <spec>`
+- **実装ワーカーの起動方法（必ず2ステップで監督付き Run に紐づける）**：
+  1. `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で隔離 worktree を払い出す（`orcaWorktreeId` を取得）
+  2. 窓口自身が `orca orchestration worker-start --environment local --worktree "id:<orcaWorktreeId>" --agent <agent> --task-title "<title>" --spec-file <spec>` で起動する（これにより `worker_done` 完了通知が自動で窓口へ返る）
 - **完了通知（`worker_done`）を受けたら自動でレビュー＆コミットまで進め、マージだけ人のOKを待つ**：
-  1. 実装ワーカー完了 → 別セッション（表の Orca セッション）で `/Users/skbox/orca/boxes/boxes/skills/interrogate/SKILL.md` に沿った独立レビューを自動実行する（実装ログを見せず差分と意図だけで検証）。
+  1. 実装ワーカー完了 → 別セッション（表・自動クローズ）で `/Users/skbox/orca/boxes/boxes/skills/interrogate/SKILL.md` に沿った独立レビューを自動実行する（実装ログを見せず差分と意図だけで検証）。
   2. レビュー通過 → `FACTORY_ROLE=git factory-git finish` でチェック確認＆ブランチコミット（**worktree は残す**）。
   3. ユーザーへ「レビュー結果＋確認手順（worktree パス／起動方法）」を報告して OK を待つ。
   4. ユーザーから OK が出たら `FACTORY_ROLE=git factory-git merge` で `main` マージ＆worktree 掃除を実行する。

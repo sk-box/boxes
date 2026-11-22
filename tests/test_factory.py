@@ -87,6 +87,25 @@ class TestMinimalFactory(unittest.TestCase):
         )
         self.assertEqual(quoted_ok["decision"], "allow")
 
+        # Regression: rm -rf /tmp/bench is safe, while rm -rf / and rm -rf ~ remain blocked
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/vt_bench"}}})["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /"}}})["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf ~/"}}})["decision"],
+            "deny",
+        )
+        # Regression: python `if x > 0:` must not be misread as redirection to `0:`
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": 'python3 -c "if x > 0: print(x)"'}}})["decision"],
+            "allow",
+        )
+
         # side: no source edit, no orca spawn
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "orca worktree create --name x"}}}, {"FACTORY_ROLE": "side"})["decision"], "deny")
 

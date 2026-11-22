@@ -42,7 +42,7 @@ ORCA_ORCH_REPORT_SUBCMDS = {"send", "ask", "reply", "worker-done", "inbox", "che
 PROTECTED_PATHS = (".factory/role.json", ".factory/config.json", ".agents/hooks.json")
 
 DANGEROUS_PATTERNS = (
-    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b.*(/|\*|~|\$HOME)",
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b\s+(?:/(?:\s|$|\*)|~(?:/|\s|$)|\$HOME(?:/|\s|$)|/\*)",
     r"\bgit\s+push\b.*(--force|-f\b|--force-with-lease)",
     r"\bgit\s+reset\s+--hard\b",
     r"\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d\b",
@@ -364,7 +364,7 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
 
         for m in REDIRECT_RE.finditer(_strip_quoted_literals(seg)):
             target = m.group(2).strip("'\"")
-            if target in ("/dev/null", "&1", "&2"):
+            if target in ("/dev/null", "&1", "&2") or target.endswith(":"):
                 continue
             err = _check_write_path(target, ctx)
             if err:

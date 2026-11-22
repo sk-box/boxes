@@ -120,13 +120,11 @@ def cmd_start(args: argparse.Namespace) -> int:
         orca_bin = shutil.which("orca")
         if not orca_bin:
             raise SystemExit("`orca` CLI not found on PATH.")
+        # Always create the worktree WITHOUT --agent so the concierge launches a supervised
+        # worker via `orca orchestration worker-start --worktree id:<orcaWorktreeId>` (avoiding run_required).
         cmd = [orca_bin, "worktree", "create", "--repo", f"path:{repo}", "--name", f"{task_id}-{_slug(args.title)}", "--branch", branch, "--no-parent", "--json"]
         if args.base_branch:
             cmd.extend(["--base-branch", args.base_branch])
-        if args.agent:
-            cmd.extend(["--agent", args.agent])
-        if args.prompt:
-            cmd.extend(["--prompt", args.prompt])
         res = _run(cmd, cwd=repo, check=False)
         if res.returncode != 0:
             raise SystemExit(f"orca worktree create failed: {res.stderr or res.stdout}")
@@ -169,6 +167,13 @@ def cmd_start(args: argparse.Namespace) -> int:
         "checks": checks,
         "startedAt": _now(),
     }
+    if orca_wt_id:
+        agent = args.agent or "antigravity"
+        rec["nextStep"] = (
+            f'orca orchestration worker-start --environment local '
+            f'--worktree "id:{orca_wt_id}" --agent {agent} '
+            f'--task-title "{args.title}" --spec-file <spec-file>'
+        )
     tasks[task_id] = rec
     _save_json(_tasks_file(repo), tasks)
     print(json.dumps(rec, ensure_ascii=False, indent=2))
