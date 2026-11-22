@@ -103,6 +103,15 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest && git push origin HEAD"}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "gh pr create"}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status && git diff"}}})["decision"], "allow")
+        # Regression: workers MUST be able to report completion / ask questions back to concierge
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "orca orchestration send --to run:1 --type worker_done --body ok"}}})["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "orca orchestration worker-start --worktree current --spec rogue"}}})["decision"],
+            "deny",
+        )
 
     def test_audit_mode_context_guard_and_stop_gate(self) -> None:
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-2", "--title", "Gates"]).stdout)

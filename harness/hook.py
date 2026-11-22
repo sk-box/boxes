@@ -37,6 +37,7 @@ HIDDEN_SUBAGENT_TOOLS = {"invoke_subagent", "run_workflow", "swarm", "task", "ag
 GIT_READONLY = {"status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "grep", "describe"}
 GH_READONLY = {"status", "auth status", "pr view", "pr list", "pr diff", "pr checks", "issue view", "issue list", "repo view"}
 ORCA_SPAWN_SUBCMDS = {"worktree", "agent", "orchestration"}
+ORCA_ORCH_REPORT_SUBCMDS = {"send", "ask", "reply", "worker-done", "inbox", "check", "worker-show", "worker-list", "task-list"}
 
 PROTECTED_PATHS = (".factory/role.json", ".factory/config.json", ".agents/hooks.json")
 
@@ -351,11 +352,14 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
 
         if exe in ("orca", "orca-dev"):
             sub = toks[1] if len(toks) > 1 else ""
-            if sub in ORCA_SPAWN_SUBCMDS and not spec["orca_spawn"]:
+            sub2 = toks[2] if len(toks) > 2 else ""
+            is_report = sub == "orchestration" and sub2 in ORCA_ORCH_REPORT_SUBCMDS
+            if sub in ORCA_SPAWN_SUBCMDS and not is_report and not spec["orca_spawn"]:
+                cmd_label = f"orca {sub} {sub2}".strip()
                 return (
                     "RBAC",
-                    f"[RBAC:{role}] `orca {sub}` is prohibited for `{role}`. "
-                    "Alternative: finish your scoped task and return results to the concierge.",
+                    f"[RBAC:{role}] `{cmd_label}` is prohibited for `{role}`. "
+                    "Alternative: use `orca orchestration send` / `ask` / `reply` to report back to the concierge.",
                 )
 
         for m in REDIRECT_RE.finditer(_strip_quoted_literals(seg)):
