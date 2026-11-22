@@ -59,6 +59,16 @@ def _extract_orca_wt(data: Any) -> tuple[Optional[str], Optional[str]]:
     return None, None
 
 
+def _append_ignore_lines(ignore_file: Path, lines: list[str]) -> None:
+    ignore_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = ignore_file.read_text(encoding="utf-8") if ignore_file.is_file() else ""
+    existing_set = set(existing.splitlines())
+    to_add = [ln for ln in lines if ln not in existing_set]
+    if to_add:
+        prefix = "\n" if existing and not existing.endswith("\n") else ""
+        ignore_file.write_text(existing + prefix + "\n".join(to_add) + "\n", encoding="utf-8")
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     if not (repo / ".git").exists():
@@ -71,6 +81,8 @@ def cmd_init(args: argparse.Namespace) -> int:
             {
                 "mode": args.mode,
                 "defaultBranch": args.default_branch,
+                "branchPrefix": args.branch_prefix,
+                "protectedBranches": args.protected_branch or [],
                 "checks": args.check or [],
             },
         )
@@ -84,35 +96,51 @@ def cmd_init(args: argparse.Namespace) -> int:
         repo / ".agents" / "hooks.json",
         {
             "software-factory": {
+                "SessionStart": [{"type": "command", "command": f"{HOOK_BIN} SessionStart", "timeout": 10}],
                 "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PreToolUse", "timeout": 15}]}],
                 "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PostToolUse", "timeout": 20}]}],
                 "PreInvocation": [{"type": "command", "command": f"{HOOK_BIN} PreInvocation", "timeout": 10}],
-                "Stop": [{"type": "command", "command": f"{HOOK_BIN} Stop", "timeout": 60}],
+                "Stop": [{"type": "command", "command": f"{HOOK_BIN} Stop", "timeout": 120}],
             }
         },
     )
 
-    gi = repo / ".gitignore"
-    existing = gi.read_text(encoding="utf-8") if gi.is_file() else ""
-    if ".factory/" not in existing.splitlines():
-        prefix = "\n" if existing and not existing.endswith("\n") else ""
-        gi.write_text(existing + prefix + ".factory/\n", encoding="utf-8")
+    if args.local_only:
+        git_dir = Path(_run(["git", "rev-parse", "--git-common-dir"], cwd=repo).stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = (repo / git_dir).resolve()
+        _append_ignore_lines(git_dir / "info" / "exclude", [".factory/", "factory.json", ".agents/hooks.json"])
+    else:
+        _append_ignore_lines(repo / ".gitignore", [".factory/"])
 
-    print(json.dumps({"status": "initialized", "repo": str(repo), "config": str(cfg_path)}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "status": "initialized",
+                "repo": str(repo),
+                "config": str(cfg_path),
+                "localOnly": bool(args.local_only),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
 def cmd_start(args: argparse.Namespace) -> int:
     """Create isolated worktree and stamp `.factory/role.json` for a worker."""
     repo = Path(args.repo).resolve()
-    cfg = _load_json(repo / "factory.json", {"mode": "enforce", "defaultBranch": "main", "checks": []})
+    cfg = _load_json(repo / "factory.json", {"mode": "enforce", "defaultBranch": "main", "branchPrefix": "factory/", "checks": []})
     tasks = _load_json(_tasks_file(repo), {})
 
     task_id = args.task
     if task_id in tasks and tasks[task_id].get("status") == "open":
         raise SystemExit(f"Task already open: {task_id}")
 
-    branch = args.branch or f"factory/{task_id}-{_slug(args.title)}"
+    prefix = str(cfg.get("branchPrefix", "factory/"))
+    base_branch = args.base_branch or cfg.get("defaultBranch") or "HEAD"
+    branch = args.branch or f"{prefix}{task_id}-{_slug(args.title)}"
     wt_path = (repo.parent / f"{repo.name}-worktrees" / f"{task_id}-{_slug(args.title)}").resolve()
     orca_wt_id: Optional[str] = None
 
@@ -123,8 +151,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         # Always create the worktree WITHOUT --agent so the concierge launches a supervised
         # worker via `orca orchestration worker-start --worktree id:<orcaWorktreeId>` (avoiding run_required).
         cmd = [orca_bin, "worktree", "create", "--repo", f"path:{repo}", "--name", f"{task_id}-{_slug(args.title)}", "--branch", branch, "--no-parent", "--json"]
-        if args.base_branch:
-            cmd.extend(["--base-branch", args.base_branch])
+        if base_branch and base_branch != "HEAD":
+            cmd.extend(["--base-branch", base_branch])
         res = _run(cmd, cwd=repo, check=False)
         if res.returncode != 0:
             raise SystemExit(f"orca worktree create failed: {res.stderr or res.stdout}")
@@ -134,7 +162,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         wt_path = Path(p_str).resolve()
     else:
         wt_path.parent.mkdir(parents=True, exist_ok=True)
-        res = _run(["git", "worktree", "add", "-b", branch, str(wt_path), args.base_branch or "HEAD"], cwd=repo, check=False)
+        res = _run(["git", "worktree", "add", "-b", branch, str(wt_path), base_branch], cwd=repo, check=False)
         if res.returncode != 0:
             raise SystemExit(f"git worktree add failed: {res.stderr or res.stdout}")
 
@@ -227,6 +255,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
         raise SystemExit(f"Task `{args.task}` is `{task.get('status')}`; run `factory-git finish` first.")
 
     target = args.into or cfg.get("defaultBranch", "main")
+    protected = set(cfg.get("protectedBranches") or [])
+    if target in protected:
+        raise SystemExit(f"Refusing to merge directly into protected branch `{target}`. Open a PR after explicit approval.")
     wt_path = Path(task["worktreePath"])
 
     _run(["git", "checkout", target], cwd=repo)
@@ -267,6 +298,9 @@ def main() -> int:
     p_init.add_argument("repo")
     p_init.add_argument("--mode", choices=("audit", "enforce"), default="enforce")
     p_init.add_argument("--default-branch", default="main")
+    p_init.add_argument("--branch-prefix", default="factory/")
+    p_init.add_argument("--protected-branch", action="append", default=[])
+    p_init.add_argument("--local-only", action="store_true", help="Exclude factory files via .git/info/exclude instead of .gitignore")
     p_init.add_argument("--check", action="append", default=[])
     p_init.set_defaults(func=cmd_init)
 

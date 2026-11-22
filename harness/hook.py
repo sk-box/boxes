@@ -142,6 +142,7 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
     )
     main_repo = (marker.get("mainRepoRoot") if marker else None) or factory_root
     checks = list((marker or {}).get("checks") or (cfg or {}).get("checks") or [])
+    protected_branches = list((cfg or {}).get("protectedBranches") or [])
     mode = str((cfg or {}).get("mode", "enforce")).lower()
     if mode not in ("audit", "enforce"):
         mode = "enforce"
@@ -154,6 +155,7 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
         "factory_root": factory_root,
         "main_repo": main_repo,
         "checks": checks,
+        "protected_branches": protected_branches,
         "cwd": cwd,
     }
 
@@ -334,6 +336,14 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
 
         if exe == "git":
             sub = _git_subcmd(toks)
+            if sub == "push" and ctx.get("protected_branches"):
+                for pb in ctx["protected_branches"]:
+                    if any(t == pb or t.endswith(f":{pb}") for t in toks[2:]):
+                        return (
+                            "SAFETY",
+                            f"[SAFETY:{role}] Direct push to protected branch `{pb}` is blocked. "
+                            "Alternative: push to a feature branch and open a PR after explicit approval.",
+                        )
             if sub and sub not in GIT_READONLY and not spec["git_write"]:
                 return (
                     "GIT-GATE",
@@ -516,7 +526,7 @@ def handle_stop(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     run_cwd = ctx["allowed_root"] or ctx["cwd"] or None
     failures: list[str] = []
     for cmd in ctx["checks"]:
-        res = subprocess.run(cmd, shell=True, cwd=run_cwd, env=run_env, capture_output=True, text=True, timeout=60)
+        res = subprocess.run(cmd, shell=True, cwd=run_cwd, env=run_env, capture_output=True, text=True, timeout=110)
         if res.returncode != 0:
             failures.append(f"`{cmd}` failed (exit {res.returncode}):\n{((res.stderr or '') + '\n' + (res.stdout or '')).strip()[-800:]}")
 
@@ -531,6 +541,23 @@ def handle_stop(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def handle_session_start(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Inject local untracked role guide (e.g. `.factory/concierge-guide.md`) without touching repo AGENTS.md."""
+    if not ctx["factory_root"]:
+        return {}
+    fdir = Path(ctx["factory_root"]) / ".factory"
+    for fname in (f"{ctx['role']}-guide.md", "role-guide.md"):
+        p = fdir / fname
+        if p.is_file():
+            try:
+                content = p.read_text(encoding="utf-8").strip()
+                if content:
+                    return {"injectSteps": [{"systemMessage": {"systemMessage": content}}]}
+            except OSError:
+                pass
+    return {}
+
+
 def dispatch(raw: dict[str, Any], event_override: Optional[str] = None) -> dict[str, Any]:
     payload = normalize_payload(raw)
     event = event_override or payload.get("hookEventName") or ""
@@ -538,6 +565,8 @@ def dispatch(raw: dict[str, Any], event_override: Optional[str] = None) -> dict[
     if not ctx["enabled"]:
         return {"decision": "allow"} if event == "PreToolUse" else ({"decision": ""} if event == "Stop" else {})
 
+    if event == "SessionStart":
+        return handle_session_start(ctx)
     if event == "PreToolUse":
         return handle_pre_tool_use(payload, ctx)
     if event == "PostToolUse":

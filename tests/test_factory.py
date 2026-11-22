@@ -179,6 +179,50 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertIn("def mul", (self.repo / "app.py").read_text(encoding="utf-8"))
         self.assertNotIn(".factory/role.json", _git(["ls-files"], self.repo).stdout.splitlines())
 
+    def test_local_only_team_repo_protected_branch_and_session_start(self) -> None:
+        team = self.base / "team-repo"
+        team.mkdir()
+        _git(["init", "-b", "main"], team)
+        _git(["config", "user.email", "test@example.com"], team)
+        _git(["config", "user.name", "Test"], team)
+        (team / "README.md").write_text("# team\n", encoding="utf-8")
+        _git(["add", "-A"], team)
+        _git(["commit", "-m", "init"], team)
+        _git(["checkout", "-b", "dev"], team)
+
+        _fgit([
+            "init", str(team),
+            "--local-only",
+            "--default-branch", "dev",
+            "--branch-prefix", "sk-box/",
+            "--protected-branch", "main",
+        ])
+        # git status MUST stay completely clean (zero untracked factory files)
+        self.assertEqual(_git(["status", "--short"], team).stdout.strip(), "")
+
+        # SessionStart injects local untracked concierge-guide.md
+        (team / ".factory" / "concierge-guide.md").write_text("TEAM GUIDE", encoding="utf-8")
+        ss = _hook("SessionStart", {"cwd": str(team)})
+        self.assertEqual(ss["injectSteps"][0]["systemMessage"]["systemMessage"], "TEAM GUIDE")
+
+        # Direct push to protected branch `main` is blocked even for ROLE=git
+        push_main = _hook(
+            "PreToolUse",
+            {"cwd": str(team), "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}}},
+            {"FACTORY_ROLE": "git"},
+        )
+        self.assertEqual(push_main["decision"], "deny")
+
+        # start uses branchPrefix `sk-box/` from `dev`, and merge into `main` is refused
+        t = json.loads(_fgit(["start", "--repo", str(team), "--task", "560", "--title", "fix auth"]).stdout)
+        self.assertEqual(t["branch"], "sk-box/560-fix-auth")
+        wt = Path(t["worktreePath"])
+        (wt / "README.md").write_text("# updated\n", encoding="utf-8")
+        _fgit(["finish", "--repo", str(team), "--task", "560"])
+        bad_merge = _fgit(["merge", "--repo", str(team), "--task", "560", "--into", "main"], check=False)
+        self.assertNotEqual(bad_merge.returncode, 0)
+        self.assertIn("protected branch", bad_merge.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
