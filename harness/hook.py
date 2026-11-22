@@ -395,8 +395,8 @@ def handle_pre_tool_use(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     if name in HIDDEN_SUBAGENT_TOOLS and not ROLES[ctx["role"]]["allow_hidden_subagent"]:
         alt = (
             "Spawn a visible Orca session instead: "
-            "`orca orchestration worker-start --environment local --worktree current --agent <agent> --keep-open --spec \"...\"` "
-            "(or `factory-git start --mode orca` for implementation worktrees)."
+            "`orca orchestration worker-start --environment local --worktree current --agent <agent> --spec \"...\"` "
+            "(add `--keep-open` only when the user explicitly asks to keep the tab open; use `factory-git start --mode orca` for implementation worktrees)."
             if ctx["role"] == "concierge"
             else "Do not spawn hidden subagents; finish your scoped task and report back to the concierge."
         )

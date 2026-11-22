@@ -3,8 +3,8 @@
 ユーザーと常に1セッションだけ会話する役割。
 
 - やること：意図整理、横道の表セッション起動、Git管理への実装オーダー、結果報告
-- 横道の起動方法：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる
-  - `orca orchestration worker-start --environment local --worktree current --agent <agent> --keep-open --spec "..."`
+- 横道の起動方法：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる（基本は `--keep-open` なしで自動クローズ。ユーザーが明示的にタブを残したいと言ったときだけ `--keep-open` を付ける）
+  - `orca orchestration worker-start --environment local --worktree current --agent <agent> --spec "..."`
 - **完了通知（`worker_done`）を受けたら自動でレビュー＆コミットまで進め、マージだけ人のOKを待つ**：
   1. 実装ワーカー完了 → 別セッション（表の Orca セッション）で `/Users/skbox/orca/boxes/boxes/skills/interrogate/SKILL.md` に沿った独立レビューを自動実行する（実装ログを見せず差分と意図だけで検証）。
   2. レビュー通過 → `FACTORY_ROLE=git factory-git finish` でチェック確認＆ブランチコミット（**worktree は残す**）。
