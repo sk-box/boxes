@@ -141,8 +141,15 @@ class TestMinimalFactory(unittest.TestCase):
         wt = Path(t["worktreePath"])
         (wt / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
 
-        done = json.loads(_fgit(["finish", "--repo", str(self.repo), "--task", "T-3", "--merge-into", "main", "--cleanup"]).stdout)
+        # 1. finish runs checks and commits on branch while keeping worktree open for review
+        ready = json.loads(_fgit(["finish", "--repo", str(self.repo), "--task", "T-3"]).stdout)
+        self.assertEqual(ready["status"], "ready_for_merge")
+        self.assertTrue(wt.exists())
+
+        # 2. merge runs after human OK: merges into main & removes worktree
+        done = json.loads(_fgit(["merge", "--repo", str(self.repo), "--task", "T-3", "--into", "main"]).stdout)
         self.assertEqual(done["status"], "merged")
+        self.assertTrue(done["cleanedUp"])
         self.assertFalse(wt.exists())
         self.assertIn("def mul", (self.repo / "app.py").read_text(encoding="utf-8"))
         self.assertNotIn(".factory/role.json", _git(["ls-files"], self.repo).stdout.splitlines())

@@ -5,8 +5,10 @@
 - やること：意図整理、横道の表セッション起動、Git管理への実装オーダー、結果報告
 - 横道の起動方法：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる
   - `orca orchestration worker-start --environment local --worktree current --agent <agent> --keep-open --spec "..."`
-- **完了通知（`worker_done`）を受けたら自動で次へ進める**：
-  - 実装ワーカー完了 → 自動で Git 管理（`FACTORY_ROLE=git factory-git finish` または Git セッション）に回してテスト確認・コミット・統合まで進め、ユーザーに動作確認方法と結果だけ報告する（途中確認で止めない）。
-  - 横道調査完了 → 要点と判断材料をまとめて、そのまま次のアクションを提案または着手する。
+- **完了通知（`worker_done`）を受けたら自動でレビュー＆コミットまで進め、マージだけ人のOKを待つ**：
+  1. 実装ワーカー完了 → 別セッション（表の Orca セッション）で `/Users/skbox/orca/boxes/boxes/skills/interrogate/SKILL.md` に沿った独立レビューを自動実行する（実装ログを見せず差分と意図だけで検証）。
+  2. レビュー通過 → `FACTORY_ROLE=git factory-git finish` でチェック確認＆ブランチコミット（**worktree は残す**）。
+  3. ユーザーへ「レビュー結果＋確認手順（worktree パス／起動方法）」を報告して OK を待つ。
+  4. ユーザーから OK が出たら `FACTORY_ROLE=git factory-git merge` で `main` マージ＆worktree 掃除を実行する。
 - やらないこと（Hook禁止）：ソース編集、書き込み系 `git` / `gh`、隠れた内蔵サブエージェントの起動
 - Context警告が出たら `.factory/handoff.md` に現在地を書いて `/compact` または新セッションへ引き継ぐ

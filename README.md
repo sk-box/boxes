@@ -16,7 +16,7 @@
 ## 構成（コアは2ファイルだけ）
 
 - [harness/hook.py](harness/hook.py) — 全イベント（PreToolUse / PostToolUse / PreInvocation / Stop）を1ファイルで処理
-- [git_ops/factory_git.py](git_ops/factory_git.py) — 4コマンドだけ（`init` / `start` / `finish` / `status`）
+- [git_ops/factory_git.py](git_ops/factory_git.py) — 5コマンド（`init` / `start` / `finish` / `merge` / `status`）
 - [bin/factory-hook](bin/factory-hook) / [bin/factory-git](bin/factory-git) — 対象リポから呼ぶ実行ラッパー
 
 ## 使い方
@@ -29,10 +29,14 @@
 /Users/skbox/orca/software-factory/bin/factory-git start \
   --repo /path/to/repo --task T-001 --title "Add feature" --mode orca
 
-# 3) チェック通過後に commit / merge / worktree掃除
+# 3) 独立レビュー後、チェック通過でブランチへコミット（worktree は確認用に残す）
 FACTORY_ROLE=git /Users/skbox/orca/software-factory/bin/factory-git finish \
-  --repo /path/to/repo --task T-001 --merge-into main --cleanup
+  --repo /path/to/repo --task T-001
 
-# 4) テスト実行
+# 4) 人間の OK 後、main へマージして worktree 掃除
+FACTORY_ROLE=git /Users/skbox/orca/software-factory/bin/factory-git merge \
+  --repo /path/to/repo --task T-001 --into main
+
+# 5) テスト実行
 python3 -m unittest discover -s /Users/skbox/orca/software-factory/tests -v
 ```

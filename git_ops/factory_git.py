@@ -176,7 +176,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def cmd_finish(args: argparse.Namespace) -> int:
-    """Run checks in worktree; if green, commit (and optionally merge & cleanup)."""
+    """Run checks in worktree and commit to task branch, keeping worktree open for review/verification."""
     repo = Path(args.repo).resolve()
     tasks = _load_json(_tasks_file(repo), {})
     task = tasks.get(args.task)
@@ -193,7 +193,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
         if res.returncode != 0:
             raise SystemExit(f"Check failed (`{cmd}`):\n{(res.stderr or res.stdout).strip()[-1000:]}")
 
-    # 2. Stage & commit excluding runtime files
+    # 2. Stage & commit excluding runtime files (keep worktree & branch alive for human OK)
     _run(["git", "add", "-A"], cwd=wt_path)
     _run(["git", "reset", "-q", "HEAD", "--", ".factory", ".agents/hooks.json"], cwd=wt_path, check=False)
     if not _run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip():
@@ -202,24 +202,45 @@ def cmd_finish(args: argparse.Namespace) -> int:
     _run(["git", "commit", "-m", args.message or f"feat({args.task}): {task['title']}"], cwd=wt_path)
     sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
 
-    merged = False
-    if args.merge_into:
-        _run(["git", "checkout", args.merge_into], cwd=repo)
-        _run(["git", "merge", "--no-ff", task["branch"], "-m", f"Merge {task['branch']}: {task['title']}"], cwd=repo)
-        merged = True
+    task["status"] = "ready_for_merge"
+    task["commitSha"] = sha
+    task["finishedAt"] = _now()
+    _save_json(_tasks_file(repo), tasks)
+    print(json.dumps(task, ensure_ascii=False, indent=2))
+    return 0
 
-    if args.cleanup:
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    """Merge a `ready_for_merge` task into target branch and clean up worktree (call after human OK)."""
+    repo = Path(args.repo).resolve()
+    cfg = _load_json(repo / "factory.json", {"defaultBranch": "main"})
+    tasks = _load_json(_tasks_file(repo), {})
+    task = tasks.get(args.task)
+    if not task:
+        raise SystemExit(f"Unknown task: {args.task}")
+    if task.get("status") != "ready_for_merge":
+        raise SystemExit(f"Task `{args.task}` is `{task.get('status')}`; run `factory-git finish` first.")
+
+    target = args.into or cfg.get("defaultBranch", "main")
+    wt_path = Path(task["worktreePath"])
+
+    _run(["git", "checkout", target], cwd=repo)
+    _run(["git", "merge", "--no-ff", task["branch"], "-m", f"Merge {task['branch']}: {task['title']}"], cwd=repo)
+
+    cleaned = False
+    if not args.keep_worktree:
         orca_bin = shutil.which("orca")
         if task.get("mode") == "orca" and orca_bin and task.get("orcaWorktreeId"):
             _run([orca_bin, "worktree", "rm", "--worktree", f"id:{task['orcaWorktreeId']}", "--force", "--json"], cwd=repo, check=False)
         else:
             _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo, check=False)
-        if merged:
-            _run(["git", "branch", "-d", task["branch"]], cwd=repo, check=False)
+        _run(["git", "branch", "-d", task["branch"]], cwd=repo, check=False)
+        cleaned = True
 
-    task["status"] = "merged" if merged else "committed"
-    task["commitSha"] = sha
-    task["finishedAt"] = _now()
+    task["status"] = "merged"
+    task["mergedInto"] = target
+    task["cleanedUp"] = cleaned
+    task["mergedAt"] = _now()
     _save_json(_tasks_file(repo), tasks)
     print(json.dumps(task, ensure_ascii=False, indent=2))
     return 0
@@ -256,14 +277,19 @@ def main() -> int:
     p_start.add_argument("--check", action="append", default=[])
     p_start.set_defaults(func=cmd_start)
 
-    p_fin = sub.add_parser("finish")
+    p_fin = sub.add_parser("finish", help="Run checks and commit on task branch (keeps worktree open for review)")
     p_fin.add_argument("--repo", required=True)
     p_fin.add_argument("--task", required=True)
     p_fin.add_argument("--message", default=None)
-    p_fin.add_argument("--merge-into", default=None)
-    p_fin.add_argument("--cleanup", action="store_true")
     p_fin.add_argument("--check", action="append", default=[])
     p_fin.set_defaults(func=cmd_finish)
+
+    p_mrg = sub.add_parser("merge", help="Merge ready_for_merge task into target branch and clean up worktree")
+    p_mrg.add_argument("--repo", required=True)
+    p_mrg.add_argument("--task", required=True)
+    p_mrg.add_argument("--into", default=None)
+    p_mrg.add_argument("--keep-worktree", action="store_true")
+    p_mrg.set_defaults(func=cmd_merge)
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--repo", required=True)
