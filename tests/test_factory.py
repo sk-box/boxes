@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Minimal test suite for slim software-factory."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HOOK = ROOT / "bin" / "factory-hook"
+FGIT = ROOT / "bin" / "factory-git"
+
+
+def _git(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *cmd], cwd=str(cwd), capture_output=True, text=True, check=True)
+
+
+def _fgit(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(FGIT), *args], capture_output=True, text=True, check=check)
+
+
+def _hook(event: str, payload: dict, env_extra: dict[str, str] | None = None) -> dict:
+    env = dict(os.environ)
+    env.pop("FACTORY_ROLE", None)
+    env.pop("FACTORY_ALLOWED_ROOT", None)
+    if env_extra:
+        env.update(env_extra)
+    res = subprocess.run([str(HOOK), event], input=json.dumps(payload), capture_output=True, text=True, env=env, check=True)
+    return json.loads(res.stdout)
+
+
+class TestMinimalFactory(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.repo = self.base / "app"
+        self.repo.mkdir()
+        _git(["init", "-b", "main"], self.repo)
+        _git(["config", "user.email", "test@example.com"], self.repo)
+        _git(["config", "user.name", "Test"], self.repo)
+        (self.repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (self.repo / "test_app.py").write_text(
+            "import unittest\nfrom app import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self): self.assertEqual(add(1, 2), 3)\n",
+            encoding="utf-8",
+        )
+        _git(["add", "-A"], self.repo)
+        _git(["commit", "-m", "init"], self.repo)
+        _fgit(["init", str(self.repo), "--check", f"{sys.executable} -m unittest -q"])
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_non_factory_repo_passes_through(self) -> None:
+        other = self.base / "other"
+        other.mkdir()
+        res = _hook("PreToolUse", {"cwd": str(other), "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m ok"}}})
+        self.assertEqual(res["decision"], "allow")
+
+    def test_four_roles_rbac_and_git_gate(self) -> None:
+        # concierge: no source edit, no git write, can write .factory/
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}})["decision"], "deny")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(self.repo / ".factory/handoff.md")}}})["decision"], "allow")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m no"}}})["decision"], "deny")
+
+        # side: no source edit, no orca spawn
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "orca worktree create --name x"}}}, {"FACTORY_ROLE": "side"})["decision"], "deny")
+
+        # git: allows git commit, blocks --force
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m ok"}}}, {"FACTORY_ROLE": "git"})["decision"], "allow")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin main"}}}, {"FACTORY_ROLE": "git"})["decision"], "deny")
+
+        # worker: edits inside worktree only, blocks git/gh/outside/tamper (incl. Claude payload)
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-1", "--title", "Mul"]).stdout)
+        wt = Path(t["worktreePath"])
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "edit_file", "args": {"Path": str(wt / "app.py")}}})["decision"], "allow")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}})["decision"], "deny")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "write_file", "args": {"Path": str(wt / ".factory/role.json")}}})["decision"], "deny")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest && git push origin HEAD"}}})["decision"], "deny")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "gh pr create"}})["decision"], "deny")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status && git diff"}}})["decision"], "allow")
+
+    def test_audit_mode_context_guard_and_stop_gate(self) -> None:
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-2", "--title", "Gates"]).stdout)
+        wt = Path(t["worktreePath"])
+
+        # Stop gate rejects failing test, accepts after fix
+        (wt / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        self.assertEqual(_hook("Stop", {"cwd": str(wt), "executionNum": 0})["decision"], "continue")
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        self.assertEqual(_hook("Stop", {"cwd": str(wt), "executionNum": 0})["decision"], "")
+
+        # Context guard fires on large transcript
+        tp = self.base / "t.jsonl"
+        tp.write_text(("x" * 1500 + "\n") * 220, encoding="utf-8")
+        pre = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp)})
+        self.assertTrue(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in pre.get("injectSteps", [])))
+
+        # Audit mode logs without blocking role violations, still blocks hard safety
+        cfg = json.loads((self.repo / "factory.json").read_text(encoding="utf-8"))
+        cfg["mode"] = "audit"
+        (self.repo / "factory.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}})["decision"], "allow")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force"}}})["decision"], "deny")
+
+    def test_e2e_start_edit_finish_merge_cleanup(self) -> None:
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-3", "--title", "Add mul"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
+
+        done = json.loads(_fgit(["finish", "--repo", str(self.repo), "--task", "T-3", "--merge-into", "main", "--cleanup"]).stdout)
+        self.assertEqual(done["status"], "merged")
+        self.assertFalse(wt.exists())
+        self.assertIn("def mul", (self.repo / "app.py").read_text(encoding="utf-8"))
+        self.assertNotIn(".factory/role.json", _git(["ls-files"], self.repo).stdout.splitlines())
+
+
+if __name__ == "__main__":
+    unittest.main()
