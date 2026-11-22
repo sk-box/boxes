@@ -72,6 +72,21 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(sub_deny["decision"], "deny")
         self.assertIn("orca orchestration worker-start", sub_deny["reason"])
 
+        # Regression: quoted >=2, ->, and multiline specs must NOT trigger false shell-redirection deny
+        quoted_ok = _hook(
+            "PreToolUse",
+            {
+                "cwd": str(self.repo),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": 'orca orchestration worker-start --spec "Check count >=2 -> return JSON;\nno git commit inside spec"'
+                    },
+                },
+            },
+        )
+        self.assertEqual(quoted_ok["decision"], "allow")
+
         # side: no source edit, no orca spawn
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "orca worktree create --name x"}}}, {"FACTORY_ROLE": "side"})["decision"], "deny")
 

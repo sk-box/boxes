@@ -58,7 +58,7 @@ ROLES: dict[str, dict[str, Any]] = {
 
 CHAIN_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
-REDIRECT_RE = re.compile(r"(?:^|[^0-9])(>>?|2>&1\s*>)\s*([^\s;&|]+)")
+REDIRECT_RE = re.compile(r"(?:^|\s)(?:[0-9]*)(>>?)\s*([^\s;&|=<>]+)")
 
 CTX_WARN_BYTES, CTX_HANDOFF_BYTES = 180_000, 280_000
 CTX_WARN_LINES, CTX_HANDOFF_LINES = 180, 280
@@ -191,6 +191,87 @@ def _check_write_path(raw_path: str, ctx: dict[str, Any]) -> Optional[tuple[str,
     return None
 
 
+def _split_unquoted_chains(cmd: str) -> list[str]:
+    """Split shell command on &&, ||, ;, |, newline only when outside quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if cmd[i : i + 2] in ("&&", "||"):
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 2
+                continue
+            if ch in (";", "|", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        parts.append(seg)
+    return parts
+
+
+def _strip_quoted_literals(seg: str) -> str:
+    """Replace quoted literal contents with spaces so `>=2` or `a -> b` inside strings aren't parsed as redirections."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in seg:
+        if escaped:
+            out.append(" " if (in_single or in_double) else ch)
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            out.append(" " if in_double else ch)
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(" ")
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(" ")
+            continue
+        out.append(" " if (in_single or in_double) else ch)
+    return "".join(out)
+
+
 def _command_segments(cmd: str) -> list[str]:
     out: list[str] = []
     queue = [cmd]
@@ -200,8 +281,7 @@ def _command_segments(cmd: str) -> list[str]:
             inner = m.group(1) or m.group(2)
             if inner:
                 queue.append(inner)
-        for seg in CHAIN_SPLIT_RE.split(cur):
-            seg = seg.strip()
+        for seg in _split_unquoted_chains(cur):
             if seg:
                 out.append(seg)
     return out
@@ -278,7 +358,7 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
                     "Alternative: finish your scoped task and return results to the concierge.",
                 )
 
-        for m in REDIRECT_RE.finditer(seg):
+        for m in REDIRECT_RE.finditer(_strip_quoted_literals(seg)):
             target = m.group(2).strip("'\"")
             if target in ("/dev/null", "&1", "&2"):
                 continue
