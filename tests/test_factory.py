@@ -124,6 +124,26 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(claude_deny["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertTrue((wt / ".claude" / "settings.local.json").is_file())
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status && git diff"}}})["decision"], "allow")
+        # Regression: read-only git (worktree list, ls-tree, branch --show-current) and artifactDirectoryPath writes must be allowed
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git worktree list && git ls-tree -r HEAD && git branch --show-current"}}})["decision"], "allow")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "git branch new-branch"}}})["decision"], "deny")
+        art_dir = self.base / "brain" / "conv-1"
+        art_dir.mkdir(parents=True)
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(wt), "artifactDirectoryPath": str(art_dir), "toolCall": {"name": "write_file", "args": {"Path": str(art_dir / "review-report.md")}}})["decision"],
+            "allow",
+        )
+
+        # Resident ROLE=git session resolved via ORCA_AGENT_SESSION_ID on main repo
+        _fgit(["register-session", "--repo", str(self.repo), "--role", "git", "--session-id", "orca-git-sess-1", "--dispatch-id", "ctx_git_1"])
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}}})["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}}}, {"ORCA_AGENT_SESSION_ID": "orca-git-sess-1"})["decision"],
+            "allow",
+        )
         # Regression: workers MUST be able to report completion / ask questions back to concierge
         self.assertEqual(
             _hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "orca orchestration send --to run:1 --type worker_done --body ok"}}})["decision"],

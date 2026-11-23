@@ -34,7 +34,8 @@ WRITE_TOOLS = {
 SHELL_TOOLS = {"run_command", "bash", "shell", "exec"}
 HIDDEN_SUBAGENT_TOOLS = {"invoke_subagent", "run_workflow", "swarm", "task", "agent"}
 
-GIT_READONLY = {"status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "grep", "describe"}
+GIT_READONLY = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe"}
+GIT_BRANCH_READONLY_FLAGS = {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--show-current", "--contains", "--merged", "--no-merged"}
 GH_READONLY = {"status", "auth status", "pr view", "pr list", "pr diff", "pr checks", "issue view", "issue list", "repo view"}
 ORCA_SPAWN_SUBCMDS = {"worktree", "agent", "orchestration"}
 ORCA_ORCH_REPORT_SUBCMDS = {"send", "ask", "reply", "worker-done", "inbox", "check", "worker-show", "worker-list", "task-list"}
@@ -123,13 +124,31 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
     fdir = _find_upward(probe, ".factory")
     factory_root = str(fdir.parent) if fdir else None
     marker = _load_json(fdir / "role.json") if fdir else None
+    sessions = _load_json(fdir / "sessions.json") if fdir else None
 
     cfg_file = _find_upward(probe, "factory.json") or (_find_upward(probe, ".factory/config.json") if probe else None)
     cfg = _load_json(cfg_file) if cfg_file else None
 
+    session_role = None
+    if isinstance(sessions, dict):
+        for sid in (
+            os.environ.get("ORCA_AGENT_SESSION_ID", "").strip(),
+            os.environ.get("ORCA_PANE_KEY", "").strip(),
+            str(payload.get("conversationId") or "").strip(),
+            str(payload.get("session_id") or "").strip(),
+        ):
+            if sid and sid in sessions:
+                entry = sessions[sid]
+                r = entry.get("role") if isinstance(entry, dict) else entry
+                if isinstance(r, str) and r.lower() in ROLES:
+                    session_role = r.lower()
+                    break
+
     env_role = os.environ.get("FACTORY_ROLE", "").strip().lower()
     if env_role in ROLES:
         role = env_role
+    elif session_role in ROLES:
+        role = session_role
     elif marker and str(marker.get("role", "")).lower() in ROLES:
         role = str(marker["role"]).lower()
     else:
@@ -152,6 +171,7 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
         "role": role,
         "mode": mode,
         "allowed_root": os.path.realpath(allowed_root) if allowed_root else None,
+        "artifact_dir": os.path.realpath(payload["artifactDirectoryPath"]) if payload.get("artifactDirectoryPath") else None,
         "factory_root": factory_root,
         "main_repo": main_repo,
         "checks": checks,
@@ -178,6 +198,10 @@ def _check_write_path(raw_path: str, ctx: dict[str, Any]) -> Optional[tuple[str,
         for prot in PROTECTED_PATHS:
             if norm.endswith("/" + prot):
                 return ("RBAC", f"[RBAC:{role}] Protected harness file cannot be modified: {prot}. Alternative: leave harness files untouched.")
+
+    # Always allow Antigravity's own conversation artifact directory for reports/notes
+    if ctx.get("artifact_dir") and _is_within(resolved, ctx["artifact_dir"]):
+        return None
 
     if spec["worktree_bound"] and ctx["allowed_root"]:
         if not _is_within(resolved, ctx["allowed_root"]):
@@ -306,7 +330,7 @@ def _tokens(seg: str) -> list[str]:
     return toks[i:]
 
 
-def _git_subcmd(toks: list[str]) -> Optional[str]:
+def _git_subcmd_and_rest(toks: list[str]) -> tuple[Optional[str], list[str]]:
     i = 1
     with_val = {"-C", "-c", "--git-dir", "--work-tree"}
     while i < len(toks):
@@ -316,8 +340,20 @@ def _git_subcmd(toks: list[str]) -> Optional[str]:
         if toks[i].startswith("-"):
             i += 1
             continue
-        return toks[i]
-    return None
+        return toks[i], toks[i + 1 :]
+    return None, []
+
+
+def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
+    if not sub:
+        return True
+    if sub in GIT_READONLY:
+        return True
+    if sub == "worktree" and rest and rest[0] == "list":
+        return True
+    if sub == "branch":
+        return all(t in GIT_BRANCH_READONLY_FLAGS for t in rest)
+    return False
 
 
 def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
@@ -335,7 +371,7 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
         exe = os.path.basename(toks[0])
 
         if exe == "git":
-            sub = _git_subcmd(toks)
+            sub, rest = _git_subcmd_and_rest(toks)
             if sub == "push" and ctx.get("protected_branches"):
                 for pb in ctx["protected_branches"]:
                     if any(t == pb or t.endswith(f":{pb}") for t in toks[2:]):
@@ -344,11 +380,11 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
                             f"[SAFETY:{role}] Direct push to protected branch `{pb}` is blocked. "
                             "Alternative: push to a feature branch and open a PR after explicit approval.",
                         )
-            if sub and sub not in GIT_READONLY and not spec["git_write"]:
+            if not _is_git_readonly(sub, rest) and not spec["git_write"]:
                 return (
                     "GIT-GATE",
-                    f"[GIT-GATE:{role}] `git {sub}` is restricted to the Git layer (ROLE=git). "
-                    "Alternative: use read-only git (`git status`, `git diff`, `git log`) and let `factory-git` handle commit/merge/worktree.",
+                    f"[GIT-GATE:{role}] `git {sub}` is restricted to the resident Git/GitHub session (ROLE=git). "
+                    "Alternative: use read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch --show-current`) or delegate write operations to the resident Git session via `orca orchestration send` (never ask the human to copy-paste commands).",
                 )
 
         if exe == "gh":
@@ -357,8 +393,8 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
             if s1 not in GH_READONLY and pair not in GH_READONLY and not spec["git_write"]:
                 return (
                     "GIT-GATE",
-                    f"[GIT-GATE:{role}] `gh {pair}` is restricted to the Git layer (ROLE=git). "
-                    "Alternative: use read-only `gh pr view` / `gh issue view` and delegate mutations to Git layer.",
+                    f"[GIT-GATE:{role}] `gh {pair}` is restricted to the resident Git/GitHub session (ROLE=git). "
+                    "Alternative: delegate `gh issue` / `gh pr` write operations to the resident Git session via `orca orchestration send` (never dump raw commands for the user to run manually).",
                 )
 
         if exe in ("orca", "orca-dev"):

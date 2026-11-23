@@ -377,6 +377,36 @@ def cmd_quota(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_register_session(args: argparse.Namespace) -> int:
+    """Register an Orca session/pane ID in `.factory/sessions.json` (e.g. resident ROLE=git agent)."""
+    repo = Path(args.repo).resolve()
+    sfile = repo / ".factory" / "sessions.json"
+    sessions = _load_json(sfile, {})
+    entry = {
+        "role": args.role,
+        "dispatchId": args.dispatch_id,
+        "sessionId": args.session_id,
+        "paneKey": args.pane_key,
+        "registeredAt": _now(),
+    }
+    for key in (args.session_id, args.pane_key):
+        if key:
+            sessions[key] = entry
+    if args.role == "git":
+        _save_json(repo / ".factory" / "git-agent.json", entry)
+    _save_json(sfile, sessions)
+    print(json.dumps(entry, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_git_agent(args: argparse.Namespace) -> int:
+    """Print registered resident Git/GitHub session info (or null if not started yet)."""
+    repo = Path(args.repo).resolve()
+    info = _load_json(repo / ".factory" / "git-agent.json", None)
+    print(json.dumps({"repo": str(repo), "gitAgent": info}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(prog="factory-git", description="Minimal Git / Worktree layer for Software Factory")
     sub = p.add_subparsers(dest="command", required=True)
@@ -423,6 +453,18 @@ def main() -> int:
 
     p_q = sub.add_parser("quota", help="Inspect Orca rateLimits and show recommended agent/model flags")
     p_q.set_defaults(func=cmd_quota)
+
+    p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=git) in .factory/sessions.json")
+    p_reg.add_argument("--repo", required=True)
+    p_reg.add_argument("--role", choices=("git", "side", "concierge", "worker"), required=True)
+    p_reg.add_argument("--session-id", default=None, help="ORCA_AGENT_SESSION_ID / orcaSessionId")
+    p_reg.add_argument("--pane-key", default=None, help="ORCA_PANE_KEY")
+    p_reg.add_argument("--dispatch-id", default=None, help="Orca orchestration dispatchId for `send --to dispatch:<id>`")
+    p_reg.set_defaults(func=cmd_register_session)
+
+    p_ga = sub.add_parser("git-agent", help="Show the registered resident Git/GitHub session for this repo")
+    p_ga.add_argument("--repo", required=True)
+    p_ga.set_defaults(func=cmd_git_agent)
 
     args = p.parse_args()
     return args.func(args)

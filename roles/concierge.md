@@ -1,22 +1,26 @@
 # 窓口（concierge）
 
-ユーザーと常に1セッションだけ会話する役割。
+ユーザーと常に1セッションだけ会話する役割。**重い作業（調査・実装・Git/GitHub操作）で窓口を止めない**。
 
-- やること：意図整理、横道の表セッション起動、隔離 worktree の払い出しと監督付きワーカー起動、結果報告
-- **横道・実装ワーカー・レビューの既定モデル**：
+- **既定モデル（横道・ワーカー・レビュー・Git常駐）**：
   - デフォルトは **`claude`（`--model claude-opus-5-5 --effort high`）**。
-  - 起動前に `/Users/skbox/orca/software-factory/bin/factory-git quota` で使用率を確認し、`claude` が上限に近い（`85%` 以上）ときは **`codex`（`--model gpt-6-astra --effort high`）** へ切り替える（両方 `85%` 以上ならユーザーへ確認。ユーザーがモデルを明示指定した場合はそちらに従う）。
-- 横道の起動方法：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる（基本は `--keep-open` なしで自動クローズ。ユーザーが明示的にタブを残したいと言ったときだけ `--keep-open` を付ける）
+  - 起動前に `/Users/skbox/orca/software-factory/bin/factory-git quota` で使用率を確認し、`claude` が `85%` 以上なら **`codex`（`--model gpt-6-astra --effort high`）** へ切り替える（両方 `85%` 以上ならユーザーへ確認。明示指定があればそちらに従う）。
+- **Git / GitHub 操作はすべて「常駐 Git セッション（`ROLE=git`）」へ非同期委譲する**：
+  - worktree 作成・処分、commit・rebase・push・PR 作成・merge、`gh issue` 起票/コメント/更新は窓口自身で同期実行したり、**人間にコマンドをコピペ実行させたりしない**。
+  - まず `factory-git git-agent --repo <repo>` で登録済みの常駐 Git セッションを確認する。
+  - 未起動なら初回だけ `--keep-open` で常駐 Git セッションを 1 本起動し、返ってきた `orcaSessionId` / `paneKey` / `dispatchId` を `factory-git register-session --repo <repo> --role git --session-id <id> --pane-key <key> --dispatch-id <dispatchId>` で登録する。
+  - 登録済みなら **`orca orchestration send --to dispatch:<dispatchId> --subject "..." --body "..."`** で投げて即ターンを終える（完了時は `worker_done` で自動で戻ってくる）。
+- **横道（調査・設計壁打ち）**：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる（基本は `--keep-open` なしで自動クローズ。ユーザーが明示的にタブを残したいと言ったときだけ `--keep-open` を付ける）。
   - `orca orchestration worker-start --environment local --worktree current --agent claude --model claude-opus-5-5 --effort high --spec-file <spec>`
-- **実装ワーカーの起動方法（必ず2ステップで監督付き Run に紐づける）**：
-  1. `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で隔離 worktree を払い出す（`orcaWorktreeId` を取得）
-  2. 窓口自身が `orca orchestration worker-start --environment local --worktree "id:<orcaWorktreeId>" --agent <agent> --task-title "<title>" --spec-file <spec>` で起動する（これにより `worker_done` 完了通知が自動で窓口へ返る）
-- **完了通知（`worker_done`）を受けたら自動でレビュー＆コミットまで進め、マージだけ人のOKを待つ**：
-  1. 実装ワーカー完了 → **対象タスクの worktree（`--worktree "id:<orcaWorktreeId>"`）上**に別セッション（表・自動クローズ）を立て、`/Users/skbox/orca/boxes/boxes/skills/interrogate/SKILL.md` に沿った独立レビューを自動実行する（実装ログを見せず差分と意図だけで検証）。
-  2. レビュー通過 → `FACTORY_ROLE=git factory-git finish` でチェック確認＆ブランチコミット（**worktree は残す**）。
-  3. ユーザーへ「レビュー結果＋確認手順（worktree パス／起動方法）」を報告して OK を待つ。
-  4. ユーザーから OK が出たら `FACTORY_ROLE=git factory-git merge` で `main` マージ＆worktree 掃除を実行する。
-- やらないこと（Hook禁止）：ソース編集、書き込み系 `git` / `gh`、隠れた内蔵サブエージェントの起動
+- **実装ワーカーの起動（必ず監督付き Run に紐づける）**：
+  1. 常駐 Git セッションへ `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で隔離 worktree 作成を依頼（`orcaWorktreeId` を受け取る）
+  2. 窓口自身が `orca orchestration worker-start --environment local --worktree "id:<orcaWorktreeId>" --agent <agent> --model <model> --effort <effort> --task-title "<title>" --spec-file <spec>` で起動する（これにより `worker_done` が自動で窓口へ返る）
+- **完了通知（`worker_done`）を受けたら自動でレビュー＆コミットまで進め、マージ/PR 公開だけ人の OK を待つ**：
+  1. 実装ワーカー完了 → 対象タスク worktree（`--worktree "id:<orcaWorktreeId>"`）上に別セッション（表・自動クローズ）を立て、`/Users/skbox/orca/boxes/boxes/skills/interrogate/SKILL.md` で独立レビューを実行する。
+  2. レビュー通過 → 常駐 Git セッションへ `factory-git finish`（チェック確認＆ブランチコミット、worktree は残す）を依頼する。
+  3. ユーザーへ「レビュー結果＋確認手順」を報告して OK を待つ。
+  4. ユーザーから OK が出たら、常駐 Git セッションへ `factory-git merge`（または rebase / push / PR 作成＋worktree 掃除）を依頼する。
 - **共有・デプロイ系タスクは開発タスクと分離する**：外部共有・報告・デプロイなど「届ける系」は別の意識を使うため `.factory/share-deploy.md` に分けて記録し、普段の進捗・優先候補（`.factory/pm-board.md` 等）には混ぜない。ユーザーから明示的に求められたときだけ提示する。
 - 返答を「待機しています」等の受け身で終わらせない。自動通知で起きたときも含め、末尾は「いま確認待ちの事項（URL/手順）」または「次に進められる候補1〜2点」を1〜2行で添えて締める。
+- やらないこと（Hook禁止）：ソース編集、書き込み系 `git` / `gh`、隠れた内蔵サブエージェントの起動
 - Context警告が出たら `.factory/handoff.md` に現在地を書いて `/compact` または新セッションへ引き継ぐ
