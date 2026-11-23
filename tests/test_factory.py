@@ -267,6 +267,34 @@ class TestMinimalFactory(unittest.TestCase):
         q3 = fg.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 90}}, "codex": {"status": "ok", "weekly": {"usedPercent": 88}}})
         self.assertTrue(q3["askUser"])
 
+    def test_factory_card_renders_escaped_orca_visual(self) -> None:
+        card_bin = ROOT / "bin" / "factory-card"
+        out_dir = self.base / "scratch"
+        spec = {
+            "title": "判断待ち",
+            "decisions": [
+                {
+                    "title": "PR 出してよい？",
+                    "tag": "Blocker 0",
+                    "summary": ["#556 <script>alert(1)</script>"],
+                    "choices": [{"label": "出す", "reply": "PR出して", "recommended": True}, {"label": "待つ", "reply": "待って"}],
+                    "details": ["branch: sk-box/556"],
+                }
+            ],
+        }
+        res = subprocess.run(
+            [str(card_bin), "--repo", str(self.repo), "--out-dir", str(out_dir)],
+            input=json.dumps(spec),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(res.stdout)
+        self.assertTrue(data["directive"].startswith('::orca-visual{file="decision-card-'))
+        html_body = Path(data["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("<script>alert(1)</script>", html_body)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_body)
+
 
 if __name__ == "__main__":
     unittest.main()
