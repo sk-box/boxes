@@ -542,20 +542,31 @@ def handle_stop(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_session_start(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Inject local untracked role guide (e.g. `.factory/concierge-guide.md`) without touching repo AGENTS.md."""
-    if not ctx["factory_root"]:
+    """Inject shared role guide (`software-factory/roles/<role>.md`) + local repo guide (`.factory/<role>-guide.md`)."""
+    parts: list[str] = []
+    shared_guide = Path(__file__).resolve().parent.parent / "roles" / f"{ctx['role']}.md"
+    if shared_guide.is_file():
+        try:
+            txt = shared_guide.read_text(encoding="utf-8").strip()
+            if txt:
+                parts.append(txt)
+        except OSError:
+            pass
+    if ctx["factory_root"]:
+        fdir = Path(ctx["factory_root"]) / ".factory"
+        for fname in (f"{ctx['role']}-guide.md", "role-guide.md"):
+            p = fdir / fname
+            if p.is_file():
+                try:
+                    txt = p.read_text(encoding="utf-8").strip()
+                    if txt:
+                        parts.append(txt)
+                        break
+                except OSError:
+                    pass
+    if not parts:
         return {}
-    fdir = Path(ctx["factory_root"]) / ".factory"
-    for fname in (f"{ctx['role']}-guide.md", "role-guide.md"):
-        p = fdir / fname
-        if p.is_file():
-            try:
-                content = p.read_text(encoding="utf-8").strip()
-                if content:
-                    return {"injectSteps": [{"systemMessage": {"systemMessage": content}}]}
-            except OSError:
-                pass
-    return {}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n---\n\n".join(parts)}}]}
 
 
 def dispatch(raw: dict[str, Any], event_override: Optional[str] = None) -> dict[str, Any]:

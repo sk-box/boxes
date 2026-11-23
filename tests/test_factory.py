@@ -200,10 +200,12 @@ class TestMinimalFactory(unittest.TestCase):
         # git status MUST stay completely clean (zero untracked factory files)
         self.assertEqual(_git(["status", "--short"], team).stdout.strip(), "")
 
-        # SessionStart injects local untracked concierge-guide.md
+        # SessionStart injects shared role guide + local untracked concierge-guide.md
         (team / ".factory" / "concierge-guide.md").write_text("TEAM GUIDE", encoding="utf-8")
         ss = _hook("SessionStart", {"cwd": str(team)})
-        self.assertEqual(ss["injectSteps"][0]["systemMessage"]["systemMessage"], "TEAM GUIDE")
+        ss_msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("TEAM GUIDE", ss_msg)
+        self.assertIn("share-deploy.md", ss_msg)
 
         # Direct push to protected branch `main` is blocked even for ROLE=git
         push_main = _hook(
