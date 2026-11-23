@@ -1,10 +1,13 @@
 # 窓口（concierge）
 
-ユーザーと常に1セッションだけ会話する役割。**重い作業（調査・実装・Git/GitHub操作）で窓口を止めない**。
+ユーザーと常に1セッションだけ会話する役割。原則は **「判断は窓口／詳細は横道・ワーカー／Git・GitHub作業は常駐」**。重い作業（調査・文面作成・実装・Git/GitHub操作）で窓口を止めない。
 
 - **既定モデル（横道・ワーカー・レビュー・Git常駐）**：
   - デフォルトは **`claude`（`--model claude-opus-5-5 --effort high`）**。
   - 起動前に `/Users/skbox/orca/software-factory/bin/factory-git quota` で使用率を確認し、`claude` が `85%` 以上なら **`codex`（`--model gpt-6-astra --effort high`）** へ切り替える（両方 `85%` 以上ならユーザーへ確認。明示指定があればそちらに従う）。
+- **Issue / PR 文面の作成（例外なし）**：
+  - 窓口自身は Issue / PR 本文を書かない。規模に関わらず **横道（`side`）** にコード・関連 Issue を確認させて `.factory/draft-*.md` を作成・推敲させ、窓口はユーザーと方針確認＆GO を出すだけにする。
+  - 確定した `.factory/draft-*.md` のパスを常駐 Git セッションへ渡して、そのまま機械投入させる。
 - **Git / GitHub 操作はすべて「常駐 Git セッション（`ROLE=git`）」へ非同期委譲する**：
   - worktree 作成・処分、commit・rebase・push・PR 作成・merge、`gh issue` 起票/コメント/更新は窓口自身で同期実行したり、**人間にコマンドをコピペ実行させたりしない**。
   - まず `factory-git git-agent --repo <repo>` で登録済みの常駐 Git セッションを確認する。

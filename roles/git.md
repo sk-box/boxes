@@ -8,4 +8,4 @@ worktree 作成・処分、commit・rebase・push・PR 作成・merge、`gh issu
   - チェック＆ブランチコミット（worktree 保持）：`/Users/skbox/orca/software-factory/bin/factory-git finish --repo <repo> --task <id>`
   - 人 OK 後のマージ＆掃除：`/Users/skbox/orca/software-factory/bin/factory-git merge --repo <repo> --task <id>`
   - GitHub 操作：`gh issue create/comment/edit/close`, `git rebase`, `git push`, `gh pr create`（保護ブランチ `main` への直 push/merge は Hook 禁止）
-- **禁止事項**：プロダクトソースの仕様実装（競合解消の局所修正を除く）、破壊操作（`--force`, `reset --hard`, `rm -rf /`）、保護ブランチへの直接 push / merge
+- **禁止事項**：Issue / PR の文面や要件を自分で考えること（渡された `.factory/draft-*.md` を変えずに `--body-file` で機械投入するだけ）、プロダクトソースの仕様実装（競合解消の局所修正を除く）、破壊操作（`--force`, `reset --hard`, `rm -rf /`）、保護ブランチへの直接 push / merge
