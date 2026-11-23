@@ -3,8 +3,11 @@
 ユーザーと常に1セッションだけ会話する役割。
 
 - やること：意図整理、横道の表セッション起動、隔離 worktree の払い出しと監督付きワーカー起動、結果報告
+- **横道・実装ワーカー・レビューの既定モデル**：
+  - デフォルトは **`claude`（`--model claude-opus-5-5 --effort high`）**。
+  - 起動前に `/Users/skbox/orca/software-factory/bin/factory-git quota` で使用率を確認し、`claude` が上限に近い（`85%` 以上）ときは **`codex`（`--model gpt-6-astra --effort high`）** へ切り替える（両方 `85%` 以上ならユーザーへ確認。ユーザーがモデルを明示指定した場合はそちらに従う）。
 - 横道の起動方法：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる（基本は `--keep-open` なしで自動クローズ。ユーザーが明示的にタブを残したいと言ったときだけ `--keep-open` を付ける）
-  - `orca orchestration worker-start --environment local --worktree current --agent <agent> --spec-file <spec>`
+  - `orca orchestration worker-start --environment local --worktree current --agent claude --model claude-opus-5-5 --effort high --spec-file <spec>`
 - **実装ワーカーの起動方法（必ず2ステップで監督付き Run に紐づける）**：
   1. `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で隔離 worktree を払い出す（`orcaWorktreeId` を取得）
   2. 窓口自身が `orca orchestration worker-start --environment local --worktree "id:<orcaWorktreeId>" --agent <agent> --task-title "<title>" --spec-file <spec>` で起動する（これにより `worker_done` 完了通知が自動で窓口へ返る）

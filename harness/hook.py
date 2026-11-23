@@ -570,23 +570,43 @@ def handle_session_start(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def dispatch(raw: dict[str, Any], event_override: Optional[str] = None) -> dict[str, Any]:
+    is_claude = "tool_name" in raw or "hook_event_name" in raw
     payload = normalize_payload(raw)
     event = event_override or payload.get("hookEventName") or ""
     ctx = resolve_context(payload)
     if not ctx["enabled"]:
+        if is_claude:
+            return {}
         return {"decision": "allow"} if event == "PreToolUse" else ({"decision": ""} if event == "Stop" else {})
 
+    res: dict[str, Any] = {}
     if event == "SessionStart":
-        return handle_session_start(ctx)
-    if event == "PreToolUse":
-        return handle_pre_tool_use(payload, ctx)
-    if event == "PostToolUse":
-        return handle_post_tool_use(payload, ctx)
-    if event == "PreInvocation":
-        return handle_pre_invocation(payload, ctx)
-    if event == "Stop":
-        return handle_stop(payload, ctx)
-    return {}
+        res = handle_session_start(ctx)
+    elif event == "PreToolUse":
+        res = handle_pre_tool_use(payload, ctx)
+    elif event == "PostToolUse":
+        res = handle_post_tool_use(payload, ctx)
+    elif event == "PreInvocation":
+        res = handle_pre_invocation(payload, ctx)
+    elif event == "Stop":
+        res = handle_stop(payload, ctx)
+
+    if is_claude:
+        if event == "PreToolUse" and res.get("decision") == "deny":
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": res.get("reason", "Blocked by software-factory hook"),
+                }
+            }
+        if event == "PreToolUse":
+            return {}
+        if event == "Stop" and res.get("decision") == "continue":
+            return {"decision": "block", "reason": res.get("reason", "Checks failed")}
+        if event == "Stop":
+            return {}
+    return res
 
 
 def main() -> int:

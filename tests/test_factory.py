@@ -120,7 +120,9 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "write_file", "args": {"Path": str(wt / ".factory/role.json")}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest && git push origin HEAD"}}})["decision"], "deny")
-        self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "gh pr create"}})["decision"], "deny")
+        claude_deny = _hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "gh pr create"}})
+        self.assertEqual(claude_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertTrue((wt / ".claude" / "settings.local.json").is_file())
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status && git diff"}}})["decision"], "allow")
         # Regression: workers MUST be able to report completion / ask questions back to concierge
         self.assertEqual(
@@ -224,6 +226,26 @@ class TestMinimalFactory(unittest.TestCase):
         bad_merge = _fgit(["merge", "--repo", str(team), "--task", "560", "--into", "main"], check=False)
         self.assertNotEqual(bad_merge.returncode, 0)
         self.assertIn("protected branch", bad_merge.stderr)
+
+    def test_quota_defaults_to_claude_and_falls_back_to_codex(self) -> None:
+        sys.path.insert(0, str(ROOT / "git_ops"))
+        import factory_git as fg
+
+        # Under limit -> default claude opus 5.5 high
+        q1 = fg.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 20}}, "codex": {"status": "ok", "weekly": {"usedPercent": 5}}})
+        self.assertEqual(q1["recommended"]["agent"], "claude")
+        self.assertEqual(q1["recommended"]["model"], "claude-opus-5-5")
+        self.assertFalse(q1["askUser"])
+
+        # Claude >= 85% -> fallback to codex gpt-6-astra high
+        q2 = fg.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 90}}, "codex": {"status": "ok", "weekly": {"usedPercent": 15}}})
+        self.assertEqual(q2["recommended"]["agent"], "codex")
+        self.assertEqual(q2["recommended"]["model"], "gpt-6-astra")
+        self.assertFalse(q2["askUser"])
+
+        # Both >= 85% -> askUser=True
+        q3 = fg.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 90}}, "codex": {"status": "ok", "weekly": {"usedPercent": 88}}})
+        self.assertTrue(q3["askUser"])
 
 
 if __name__ == "__main__":

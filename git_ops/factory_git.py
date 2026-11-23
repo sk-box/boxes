@@ -59,6 +59,79 @@ def _extract_orca_wt(data: Any) -> tuple[Optional[str], Optional[str]]:
     return None, None
 
 
+DEFAULT_AGENT_PROFILES = {
+    "claude": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+    "codex": {"agent": "codex", "model": "gpt-6-astra", "effort": "high"},
+}
+QUOTA_SWITCH_THRESHOLD = 85
+
+
+def _provider_used_percent(rl: dict[str, Any]) -> Optional[int]:
+    if not isinstance(rl, dict) or rl.get("status") != "ok":
+        return None
+    vals = []
+    for k in ("session", "weekly"):
+        w = rl.get(k)
+        if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
+            vals.append(int(w["usedPercent"]))
+    return max(vals) if vals else 0
+
+
+def pick_worker_profile(rate_limits: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Default to Claude Opus 5.5 high; switch to Codex Astra high if Claude >= 85%."""
+    if rate_limits is None:
+        orca_bin = shutil.which("orca")
+        if orca_bin:
+            res = subprocess.run([orca_bin, "account", "list", "--json"], capture_output=True, text=True, check=False, timeout=15)
+            if res.returncode == 0:
+                try:
+                    rate_limits = json.loads(res.stdout).get("result", {}).get("rateLimits", {})
+                except json.JSONDecodeError:
+                    rate_limits = {}
+    rate_limits = rate_limits or {}
+
+    claude_pct = _provider_used_percent(rate_limits.get("claude", {}))
+    codex_pct = _provider_used_percent(rate_limits.get("codex", {}))
+
+    chosen = "claude"
+    ask_user = False
+    reason = "default (claude)"
+
+    if claude_pct is not None and claude_pct >= QUOTA_SWITCH_THRESHOLD:
+        if codex_pct is not None and codex_pct < QUOTA_SWITCH_THRESHOLD:
+            chosen = "codex"
+            reason = f"claude at {claude_pct}% (>= {QUOTA_SWITCH_THRESHOLD}%), falling back to codex ({codex_pct}%)"
+        else:
+            ask_user = True
+            reason = f"both claude ({claude_pct}%) and codex ({codex_pct}%) are near limit (>= {QUOTA_SWITCH_THRESHOLD}%)"
+    elif claude_pct is None and codex_pct is not None:
+        chosen = "codex"
+        reason = "claude quota unavailable, using codex"
+
+    prof = dict(DEFAULT_AGENT_PROFILES[chosen])
+    return {
+        "recommended": prof,
+        "flags": f"--agent {prof['agent']} --model {prof['model']} --effort {prof['effort']}",
+        "askUser": ask_user,
+        "reason": reason,
+        "usage": {"claudeUsedPercent": claude_pct, "codexUsedPercent": codex_pct},
+    }
+
+
+def _write_claude_local_hooks(target_dir: Path) -> None:
+    """Wire thin Claude Code local hooks (untracked) so Claude workers share the exact same hook gate."""
+    _save_json(
+        target_dir / ".claude" / "settings.local.json",
+        {
+            "hooks": {
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PreToolUse", "timeout": 15}]}],
+                "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PostToolUse", "timeout": 20}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": f"{HOOK_BIN} Stop", "timeout": 120}]}],
+            }
+        },
+    )
+
+
 def _append_ignore_lines(ignore_file: Path, lines: list[str]) -> None:
     ignore_file.parent.mkdir(parents=True, exist_ok=True)
     existing = ignore_file.read_text(encoding="utf-8") if ignore_file.is_file() else ""
@@ -109,9 +182,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         git_dir = Path(_run(["git", "rev-parse", "--git-common-dir"], cwd=repo).stdout.strip())
         if not git_dir.is_absolute():
             git_dir = (repo / git_dir).resolve()
-        _append_ignore_lines(git_dir / "info" / "exclude", [".factory/", "factory.json", ".agents/hooks.json"])
+        _append_ignore_lines(git_dir / "info" / "exclude", [".factory/", "factory.json", ".agents/hooks.json", ".claude/settings.local.json"])
     else:
-        _append_ignore_lines(repo / ".gitignore", [".factory/"])
+        _append_ignore_lines(repo / ".gitignore", [".factory/", ".claude/settings.local.json"])
 
     print(
         json.dumps(
@@ -183,6 +256,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if (repo / ".agents" / "hooks.json").is_file() and not (wt_path / ".agents" / "hooks.json").is_file():
         (wt_path / ".agents").mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo / ".agents" / "hooks.json", wt_path / ".agents" / "hooks.json")
+    _write_claude_local_hooks(wt_path)
 
     rec = {
         "taskId": task_id,
@@ -196,10 +270,18 @@ def cmd_start(args: argparse.Namespace) -> int:
         "startedAt": _now(),
     }
     if orca_wt_id:
-        agent = args.agent or "antigravity"
+        if args.agent and args.agent in DEFAULT_AGENT_PROFILES:
+            p = DEFAULT_AGENT_PROFILES[args.agent]
+            flags = f"--agent {p['agent']} --model {p['model']} --effort {p['effort']}"
+        elif args.agent:
+            flags = f"--agent {args.agent}"
+        else:
+            q = pick_worker_profile()
+            flags = q["flags"]
+            rec["quota"] = q
         rec["nextStep"] = (
             f'orca orchestration worker-start --environment local '
-            f'--worktree "id:{orca_wt_id}" --agent {agent} '
+            f'--worktree "id:{orca_wt_id}" {flags} '
             f'--task-title "{args.title}" --spec-file <spec-file>'
         )
     tasks[task_id] = rec
@@ -228,7 +310,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
 
     # 2. Stage & commit excluding runtime files (keep worktree & branch alive for human OK)
     _run(["git", "add", "-A"], cwd=wt_path)
-    _run(["git", "reset", "-q", "HEAD", "--", ".factory", ".agents/hooks.json"], cwd=wt_path, check=False)
+    _run(["git", "reset", "-q", "HEAD", "--", ".factory", ".agents/hooks.json", ".claude/settings.local.json"], cwd=wt_path, check=False)
     if not _run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip():
         raise SystemExit(f"No changes to commit in {wt_path}")
 
@@ -290,6 +372,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_quota(args: argparse.Namespace) -> int:
+    print(json.dumps(pick_worker_profile(), ensure_ascii=False, indent=2))
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(prog="factory-git", description="Minimal Git / Worktree layer for Software Factory")
     sub = p.add_subparsers(dest="command", required=True)
@@ -333,6 +420,9 @@ def main() -> int:
     p_st = sub.add_parser("status")
     p_st.add_argument("--repo", required=True)
     p_st.set_defaults(func=cmd_status)
+
+    p_q = sub.add_parser("quota", help="Inspect Orca rateLimits and show recommended agent/model flags")
+    p_q.set_defaults(func=cmd_quota)
 
     args = p.parse_args()
     return args.func(args)
