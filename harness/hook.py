@@ -116,6 +116,21 @@ def normalize_payload(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# A session says what it is with a short token on a line of its own in a prompt ("you are concierge" -> urc).
+ROLE_TOKENS = {"urc": "concierge", "urs": "side", "urw": "worker", "urg": "git"}
+ROLE_TOKEN_RE = re.compile(r"^[ \t>*`-]*/?(" + "|".join(ROLE_TOKENS) + r")[ \t`*]*$", re.I | re.M)  # typed bare or as a /command
+
+
+def _session_keys(payload: dict[str, Any]) -> list[str]:
+    keys = (
+        os.environ.get("ORCA_AGENT_SESSION_ID", "").strip(),
+        os.environ.get("ORCA_PANE_KEY", "").strip(),
+        str(payload.get("conversationId") or "").strip(),
+        str(payload.get("session_id") or "").strip(),
+    )
+    return [k for k in keys if k]
+
+
 def _agent_scratch_dirs(payload: dict[str, Any]) -> list[str]:
     """Each agent's own scratch area: Antigravity's conversation artifact dir, Claude Code's per-user temp root."""
     dirs = [os.path.realpath(payload["artifactDirectoryPath"])] if payload.get("artifactDirectoryPath") else []
@@ -139,13 +154,8 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
 
     session_role = None
     if isinstance(sessions, dict):
-        for sid in (
-            os.environ.get("ORCA_AGENT_SESSION_ID", "").strip(),
-            os.environ.get("ORCA_PANE_KEY", "").strip(),
-            str(payload.get("conversationId") or "").strip(),
-            str(payload.get("session_id") or "").strip(),
-        ):
-            if sid and sid in sessions:
+        for sid in _session_keys(payload):
+            if sid in sessions:
                 entry = sessions[sid]
                 r = entry.get("role") if isinstance(entry, dict) else entry
                 if isinstance(r, str) and r.lower() in ROLES:
@@ -159,6 +169,10 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
         role = session_role
     elif marker and str(marker.get("role", "")).lower() in ROLES:
         role = str(marker["role"]).lower()
+        if role == "concierge":
+            # The main checkout hosts many kinds of sessions. One is the concierge only when it says so (`urc`);
+            # an undeclared session there is plain work with no role restrictions.
+            role = "unassigned"
     else:
         role = "unassigned"
 
@@ -183,6 +197,7 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
         work_dir = os.path.join(factory_root, ".factory") if factory_root else None
 
     return {
+        "sessions_file": str(fdir / "sessions.json") if fdir else None,
         "work_dir": work_dir,
         "work_dir_configured": bool(work_rel),
         "enabled": bool(cfg_file or role != "unassigned"),
@@ -588,6 +603,58 @@ def handle_pre_invocation(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[
     return {"injectSteps": inject} if inject else {}
 
 
+def _first_prompts(payload: dict[str, Any]) -> str:
+    """The prompt text to scan for a role token: Claude/Codex pass it; Antigravity keeps it in the transcript."""
+    if payload.get("prompt"):
+        return str(payload["prompt"])
+    tp = str(payload.get("transcriptPath") or "")
+    full = tp.replace("transcript.jsonl", "transcript_full.jsonl")
+    for path in (full, tp):
+        if path and os.path.isfile(path):
+            out = []
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if '"USER_INPUT"' in line:
+                            try:
+                                out.append(str(json.loads(line).get("content") or ""))
+                            except json.JSONDecodeError:
+                                pass
+            except OSError:
+                pass
+            return "\n".join(out)
+    return ""
+
+
+def handle_role_declaration(payload: dict[str, Any], ctx: dict[str, Any]) -> list[str]:
+    """Register this session's role when a prompt carries a role token, and return the guide to inject."""
+    if not ctx.get("sessions_file"):
+        return []
+    keys = _session_keys(payload)
+    if not keys:
+        return []
+    if not payload.get("prompt") and ctx["role"] != "unassigned":
+        return []  # Antigravity: the transcript is only scanned until the session has a role
+    found = ROLE_TOKEN_RE.findall(_first_prompts(payload))
+    if not found:
+        return []
+    role = ROLE_TOKENS[found[-1].lower()]
+    path = Path(ctx["sessions_file"])
+    sessions = _load_json(path) or {}
+    current = sessions.get(keys[0])
+    if (current.get("role") if isinstance(current, dict) else current) == role:
+        return []
+    for k in keys:
+        sessions[k] = {**(sessions[k] if isinstance(sessions.get(k), dict) else {}), "role": role, "declaredAt": _now()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(sessions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        return []
+    guide = handle_session_start({**ctx, "role": role}).get("injectSteps", [])
+    return [f"このセッションの役割は `{role}` として登録された。"] + [g["systemMessage"]["systemMessage"] for g in guide]
+
+
 def handle_stop(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if not ROLES[ctx["role"]]["stop_gate"] or not ctx["checks"]:
         return {"decision": ""}
@@ -665,15 +732,20 @@ def dispatch(raw: dict[str, Any], event_override: Optional[str] = None) -> dict[
         res = handle_pre_tool_use(payload, ctx)
     elif event == "PostToolUse":
         res = handle_post_tool_use(payload, ctx)
-    elif event == "PreInvocation":
-        res = handle_pre_invocation(payload, ctx)
+    elif event in ("PreInvocation", "UserPromptSubmit"):
+        declared = handle_role_declaration(payload, ctx)
+        if declared:
+            ctx = resolve_context(payload)
+        res = handle_pre_invocation(payload, ctx) if event == "PreInvocation" else {}
+        if declared:
+            res = {"injectSteps": [{"systemMessage": {"systemMessage": m}} for m in declared] + res.get("injectSteps", [])}
     elif event == "Stop":
         res = handle_stop(payload, ctx)
 
     if is_claude:
-        if event == "SessionStart":
+        if event in ("SessionStart", "UserPromptSubmit"):
             text = "\n\n---\n\n".join(s["systemMessage"]["systemMessage"] for s in res.get("injectSteps", []))
-            return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}} if text else {}
+            return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}} if text else {}
         if event == "PreToolUse" and res.get("decision") == "deny":
             return {
                 "hookSpecificOutput": {

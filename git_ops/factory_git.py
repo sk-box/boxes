@@ -125,9 +125,13 @@ FACTORY_HOOK_EVENTS: dict[str, tuple[int, bool]] = {
     "PreToolUse": (15, True),
     "PostToolUse": (20, True),
     "PreInvocation": (10, False),
+    "UserPromptSubmit": (10, False),
     "Stop": (120, False),
 }
-CLAUDE_HOOK_EVENTS = [e for e in FACTORY_HOOK_EVENTS if e != "PreInvocation"]  # Claude Code has no PreInvocation event
+# Each agent has one event that fires per user prompt (where a session declares its role): Antigravity calls
+# it PreInvocation, Claude Code and Codex call it UserPromptSubmit.
+AGY_HOOK_EVENTS = [e for e in FACTORY_HOOK_EVENTS if e != "UserPromptSubmit"]
+CLAUDE_HOOK_EVENTS = [e for e in FACTORY_HOOK_EVENTS if e != "PreInvocation"]
 # Claude-only plugins that change behavior at session start. Switched off inside factory repos so a Claude
 # session gets the same environment as any other agent; rules worth keeping belong in roles/*.md.
 CLAUDE_PLUGINS_OFF = ["ponytail@ponytail", "i-have-adhd@i-have-adhd"]
@@ -153,6 +157,7 @@ def _wire_hooks(target_dir: Path) -> None:
     agy["software-factory"] = {
         e: ([{"matcher": "*", "hooks": [_hook_cmd(e)]}] if per_tool else [_hook_cmd(e)])
         for e, (_, per_tool) in FACTORY_HOOK_EVENTS.items()
+        if e in AGY_HOOK_EVENTS
     }
     _save_json(agy_path, agy)
 
@@ -496,16 +501,121 @@ def cmd_register_session(args: argparse.Namespace) -> int:
             sessions[key] = entry
     if args.role == "git":
         _save_json(repo / ".factory" / "git-agent.json", entry)
+        orca_bin = shutil.which("orca") if os.environ.get("FACTORY_ORCA_LIVE") != "0" else None
+        if orca_bin and args.session_id:
+            subprocess.run([orca_bin, "chat", "rename", "--session", args.session_id, "--name", f"Git 常駐 {repo.name}", "--json"], capture_output=True, text=True, timeout=20)
     _save_json(sfile, sessions)
     print(json.dumps(entry, ensure_ascii=False, indent=2))
     return 0
+
+
+def _live_orca_sessions() -> Optional[set[str]]:
+    """Session IDs Orca currently lists, or None when Orca cannot be asked (then nothing is assumed closed)."""
+    orca_bin = shutil.which("orca")
+    if not orca_bin or os.environ.get("FACTORY_ORCA_LIVE") == "0":
+        return None
+    try:
+        res = subprocess.run([orca_bin, "agent", "list", "--json"], capture_output=True, text=True, timeout=20)
+        return {str(a.get("orcaSessionId")) for a in json.loads(res.stdout)["result"]["agents"]}
+    except Exception:
+        return None
 
 
 def cmd_git_agent(args: argparse.Namespace) -> int:
     """Print registered resident Git/GitHub session info (or null if not started yet)."""
     repo = Path(args.repo).resolve()
     info = _load_json(repo / ".factory" / "git-agent.json", None)
-    print(json.dumps({"repo": str(repo), "gitAgent": info}, ensure_ascii=False, indent=2))
+    gone = None
+    live = _live_orca_sessions()
+    if info and live is not None and info.get("sessionId") not in live:
+        # The recorded session's tab was closed: report none so the concierge starts a fresh one.
+        gone, info = info, None
+    print(json.dumps({"repo": str(repo), "gitAgent": info, **({"closed": gone} if gone else {})}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_close_session(args: argparse.Namespace) -> int:
+    """Close the tab of a session this caller started with `worker-start` (a discussion seat, a kept-open side).
+
+    Orca only closes a worker whose Dispatch is still open. One that already reported is settled, so it is
+    given an empty follow-up first and that follow-up is stopped. Only the session that started it can do this.
+    """
+    orca_bin = shutil.which("orca")
+    if not orca_bin:
+        raise SystemExit("`orca` CLI not found on PATH.")
+
+    def stop(dispatch: str) -> dict[str, Any]:
+        res = subprocess.run([orca_bin, "orchestration", "worker-stop", "--dispatch", dispatch, "--json"], capture_output=True, text=True, timeout=30)
+        try:
+            return json.loads(res.stdout).get("result", {})
+        except json.JSONDecodeError:
+            raise SystemExit(f"worker-stop failed: {(res.stderr or res.stdout).strip()[:300]}")
+
+    out = stop(args.dispatch)
+    if out.get("alreadySettled"):
+        res = subprocess.run(
+            [orca_bin, "orchestration", "send", "--to", f"dispatch:{args.dispatch}", "--subject", "close", "--body", "このあとすぐ閉じます。何もせずに待ってください。報告は不要です。", "--json"],
+            capture_output=True, text=True, timeout=30,
+        )
+        try:
+            follow_up = json.loads(res.stdout)["result"]["dispatchId"]
+        except (json.JSONDecodeError, KeyError):
+            raise SystemExit(f"Could not reopen the session to close it: {(res.stderr or res.stdout).strip()[:300]}")
+        out = stop(follow_up)
+    print(json.dumps({"closed": out.get("processAction") == "closed_agent_terminal", "detail": out}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_takeover(args: argparse.Namespace) -> int:
+    """Run by a new concierge right after `urc`: retire the previous concierge and its resident Git session.
+
+    A resident Git session belongs to the concierge that started it, so it does not survive a concierge
+    change; the new concierge starts its own. Retired sessions are dropped from the role records and their
+    tabs are renamed so the user can tell which tab is the live concierge.
+    """
+    repo = Path(args.repo).resolve()
+    me = (args.session_id or os.environ.get("ORCA_AGENT_SESSION_ID", "")).strip()
+    if not me:
+        raise SystemExit("Cannot tell which session is taking over: pass --session-id or run inside an Orca session.")
+    sessions_path = repo / ".factory" / "sessions.json"
+    sessions = _load_dict(sessions_path)
+    role_of = lambda v: v.get("role") if isinstance(v, dict) else v
+    if role_of(sessions.get(me)) != "concierge":
+        raise SystemExit("This session has not declared itself the concierge. Send `urc` on a line of its own first.")
+
+    # The resident Git session is retired with its concierge: Orca only lets the session that started a
+    # worker give it tracked work (completion and "stopped without reporting" notices go to the starter).
+    retired = {k: role_of(v) for k, v in sessions.items() if k != me and role_of(v) in ("concierge", "git")}
+    for k in retired:
+        sessions.pop(k)
+    _save_json(sessions_path, sessions)
+    (repo / ".factory" / "git-agent.json").unlink(missing_ok=True)
+
+    orca_bin = shutil.which("orca") if os.environ.get("FACTORY_ORCA_LIVE") != "0" else None
+    if orca_bin:
+        # Neither tab can be closed from here (only the session that started one can), so both are renamed.
+        labels = {"concierge": "旧窓口", "git": "旧 Git 常駐"}
+        for sid, role in retired.items():
+            subprocess.run([orca_bin, "chat", "rename", "--session", sid, "--name", f"【終了】閉じてよい（{labels[role]}）", "--json"], capture_output=True, text=True, timeout=20)
+        subprocess.run([orca_bin, "chat", "rename", "--session", me, "--name", f"★窓口 {repo.name}", "--json"], capture_output=True, text=True, timeout=20)
+
+    tasks = _load_json(_tasks_file(repo), {})
+    cfg = _load_json(repo / "factory.json", {})
+    work_dir = (repo / str(cfg["workDir"])) if cfg.get("workDir") else (repo / ".factory")
+    print(
+        json.dumps(
+            {
+                "concierge": me,
+                "retired": retired,
+                "tabsForUserToClose": list(retired),
+                "handoff": str(work_dir / "handoff.md") if (work_dir / "handoff.md").is_file() else None,
+                # Workers started by the previous concierge report to it, not to this session.
+                "unfinishedTasks": {k: v.get("status") for k, v in tasks.items() if v.get("status") not in ("merged", "discarded")},
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -564,6 +674,15 @@ def main() -> int:
     p_reg.add_argument("--pane-key", default=None, help="ORCA_PANE_KEY")
     p_reg.add_argument("--dispatch-id", default=None, help="Orca orchestration dispatchId for `send --to dispatch:<id>`")
     p_reg.set_defaults(func=cmd_register_session)
+
+    p_close = sub.add_parser("close-session", help="Close the tab of a session you started with worker-start")
+    p_close.add_argument("--dispatch", required=True)
+    p_close.set_defaults(func=cmd_close_session)
+
+    p_take = sub.add_parser("takeover", help="New concierge: retire the previous concierge and its resident Git session")
+    p_take.add_argument("--repo", required=True)
+    p_take.add_argument("--session-id", default=None)
+    p_take.set_defaults(func=cmd_takeover)
 
     p_ga = sub.add_parser("git-agent", help="Show the registered resident Git/GitHub session for this repo")
     p_ga.add_argument("--repo", required=True)

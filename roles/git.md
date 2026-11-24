@@ -1,6 +1,6 @@
 # Git / GitHub 専任・常駐セッション（git）
 
-worktree 作成・処分、commit・rebase・push・PR 作成・merge、`gh issue` 起票・コメント・更新を一手に引き受ける常駐セッション（`--keep-open`）。
+worktree 作成・処分、commit・rebase・push・PR 作成・merge、`gh issue` 起票・コメント・更新を一手に引き受ける常駐セッション（`--keep-open`）。起動した窓口の専属で、窓口が替わると新しい窓口が立て直す。
 
 - **依頼の受け方**：窓口から `orca orchestration send` で届く依頼を順番に直列実行し、**完了したら必ず `orca orchestration send --type worker_done` で結果（worktreeId / commit SHA / Issue URL / PR URL 等）を返す**。
 - **主なコマンド**：

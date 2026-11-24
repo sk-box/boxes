@@ -16,13 +16,21 @@ HOOK = ROOT / "bin" / "factory-hook"
 FGIT = ROOT / "bin" / "factory-git"
 
 
+CONCIERGE = "concierge-session"
+
+
+def _declare(repo: Path, token: str = "urc", session: str = CONCIERGE) -> dict:
+    """What a user does in a fresh tab: type the role token as the first message."""
+    return _hook("UserPromptSubmit", {"cwd": str(repo), "hook_event_name": "UserPromptSubmit", "session_id": session, "prompt": token})
+
+
 def _git(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *cmd], cwd=str(cwd), capture_output=True, text=True, check=True)
 
 
 def _fgit(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
     # tests must not touch the real Codex config
-    return subprocess.run([str(FGIT), *args], capture_output=True, text=True, check=check, env={**os.environ, "FACTORY_CODEX_TRUST": "0"})
+    return subprocess.run([str(FGIT), *args], capture_output=True, text=True, check=check, env={**os.environ, "FACTORY_CODEX_TRUST": "0", "FACTORY_ORCA_LIVE": "0"})
 
 
 def _hook(event: str, payload: dict, env_extra: dict[str, str] | None = None) -> dict:
@@ -31,6 +39,10 @@ def _hook(event: str, payload: dict, env_extra: dict[str, str] | None = None) ->
     env.pop("FACTORY_ALLOWED_ROOT", None)
     if env_extra:
         env.update(env_extra)
+    env.pop("ORCA_AGENT_SESSION_ID", None) if not (env_extra and "ORCA_AGENT_SESSION_ID" in env_extra) else None
+    env.pop("ORCA_PANE_KEY", None) if not (env_extra and "ORCA_PANE_KEY" in env_extra) else None
+    if "conversationId" not in payload:
+        payload = {"session_id": CONCIERGE, **payload}  # tests speak as the declared concierge unless they say otherwise
     res = subprocess.run([str(HOOK), event], input=json.dumps(payload), capture_output=True, text=True, env=env, check=True)
     return json.loads(res.stdout)
 
@@ -54,6 +66,7 @@ class TestMinimalFactory(unittest.TestCase):
         _git(["add", "-A"], self.repo)
         _git(["commit", "-m", "init"], self.repo)
         _fgit(["init", str(self.repo), "--check", f"{sys.executable} -m unittest -q"])
+        _declare(self.repo)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -220,6 +233,7 @@ class TestMinimalFactory(unittest.TestCase):
             "--branch-prefix", "sk-box/",
             "--protected-branch", "main",
         ])
+        _declare(team)
         # git status MUST stay completely clean (zero untracked factory files)
         self.assertEqual(_git(["status", "--short"], team).stdout.strip(), "")
 
@@ -231,7 +245,7 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertIn("share-deploy.md", ss_msg)
 
         # A Claude Code session gets the same guide, in Claude's SessionStart output shape
-        cc = _hook("SessionStart", {"cwd": str(team), "hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"})
+        cc = _hook("SessionStart", {"cwd": str(team), "hook_event_name": "SessionStart", "source": "startup"})
         self.assertEqual(cc["hookSpecificOutput"]["hookEventName"], "SessionStart")
         self.assertEqual(cc["hookSpecificOutput"]["additionalContext"], ss_msg)
 
@@ -258,7 +272,7 @@ class TestMinimalFactory(unittest.TestCase):
         fg._wire_hooks(wt)
         rewritten = json.loads(cc_file.read_text(encoding="utf-8"))
         self.assertEqual(rewritten["permissions"], {"allow": ["Bash(ls:*)"]})
-        self.assertEqual(set(rewritten["hooks"]), {"SessionStart", "PreToolUse", "PostToolUse", "Stop"})
+        self.assertEqual(set(rewritten["hooks"]), {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"})
 
         (wt / "README.md").write_text("# updated\n", encoding="utf-8")
         _fgit(["finish", "--repo", str(team), "--task", "560"])
@@ -274,7 +288,7 @@ class TestMinimalFactory(unittest.TestCase):
             agy = json.loads((place / ".agents" / "hooks.json").read_text(encoding="utf-8"))["software-factory"]
             claude_cfg = json.loads((place / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
             # Claude Code has no PreInvocation event; every other factory event must be wired for both
-            self.assertEqual(set(agy) - {"PreInvocation"}, set(claude_cfg["hooks"]), place)
+            self.assertEqual(set(agy) - {"PreInvocation"}, set(claude_cfg["hooks"]) - {"UserPromptSubmit"}, place)
             codex = json.loads((place / ".codex" / "hooks.json").read_text(encoding="utf-8"))
             self.assertEqual(set(codex), {"hooks"})  # Codex rejects unknown top-level keys
             self.assertEqual(set(codex["hooks"]), set(claude_cfg["hooks"]), place)
@@ -300,6 +314,45 @@ class TestMinimalFactory(unittest.TestCase):
         ):
             res = _hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", **cmd_payload})
             self.assertEqual(res, {}, cmd_payload)
+
+    def test_a_session_is_what_it_declares(self) -> None:
+        edit = lambda sid: _hook("PreToolUse", {"cwd": str(self.repo), "hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Write", "tool_input": {"file_path": str(self.repo / "app.py")}})
+        start = lambda sid: _hook("SessionStart", {"cwd": str(self.repo), "hook_event_name": "SessionStart", "session_id": sid, "source": "startup"})
+
+        # an undeclared session in the main checkout is plain work: no guide, no role restrictions
+        self.assertEqual(start("plain"), {})
+        self.assertEqual(edit("plain"), {})
+
+        # typing the token makes it the concierge: the guide arrives with that prompt, and the role sticks
+        said = _declare(self.repo, "urc", "tab-1")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("窓口（concierge）", said)
+        self.assertEqual(edit("tab-1")["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("窓口（concierge）", start("tab-1")["hookSpecificOutput"]["additionalContext"])  # e.g. after compaction
+        self.assertEqual(_declare(self.repo, "続きお願い", "tab-1"), {})  # an ordinary prompt changes nothing
+
+        # a spawned session carries its token inside a longer spec; a word that merely contains it does not count
+        spec = "You are a dispatched worker.\n=== TASK ===\nurs\n主題：ナレッジの定義"
+        self.assertIn("横道（side）", _declare(self.repo, spec, "tab-2")["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(_declare(self.repo, "please check the urc value in ours", "tab-3"), {})
+
+        # Antigravity has no prompt in the hook input; the token is read from its transcript
+        tp = self.base / "transcript.jsonl"
+        tp.write_text(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nurc\n</USER_REQUEST>"}) + "\n", encoding="utf-8")
+        agy = _hook("PreInvocation", {"cwd": str(self.repo), "conversationId": "agy-1", "transcriptPath": str(tp)})
+        self.assertIn("窓口（concierge）", agy["injectSteps"][1]["systemMessage"]["systemMessage"])
+
+    def test_new_concierge_takes_over(self) -> None:
+        sessions = self.repo / ".factory" / "sessions.json"
+        _fgit(["register-session", "--repo", str(self.repo), "--role", "git", "--session-id", "old-git", "--dispatch-id", "ctx_1"])
+        # a new tab that has not said `urc` cannot take over
+        refused = _fgit(["takeover", "--repo", str(self.repo), "--session-id", "new-tab"], check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        _declare(self.repo, "urc", "new-tab")
+        out = json.loads(_fgit(["takeover", "--repo", str(self.repo), "--session-id", "new-tab"]).stdout)
+        # the previous concierge and its resident Git session are retired; only the new concierge remains
+        self.assertEqual(out["retired"], {CONCIERGE: "concierge", "old-git": "git"})
+        self.assertEqual({k: v["role"] for k, v in json.loads(sessions.read_text(encoding="utf-8")).items()}, {"new-tab": "concierge"})
+        self.assertIsNone(json.loads(_fgit(["git-agent", "--repo", str(self.repo)]).stdout)["gitAgent"])
 
     def test_work_documents_go_to_the_configured_folder(self) -> None:
         cfg_path = self.repo / "factory.json"

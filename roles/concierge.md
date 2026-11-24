@@ -4,7 +4,7 @@
 
 書類（spec・調査・レビュー・下書き・引き継ぎ）は作業フォルダに置き、タスクに属するものは `<タスク名>/` のサブフォルダにまとめる。作業フォルダの場所はこの手引きの末尾にある。
 
-この手引きは、ユーザーが直接起動した窓口セッションのもの。窓口から spec を渡されて起動されたセッション（横道・レビュー・Git 常駐）は、spec に書かれた役割で動く。
+役割は、セッションが自分で名乗って決まる。合図は 1 行に単独で書く：`urc`＝窓口、`urs`＝横道、`urg`＝Git 常駐、`urw`＝実装。窓口はユーザーが最初に `urc` と打って始める。窓口が本体フォルダで起動するセッション（横道・議論の席・Git 常駐）には、**spec の 1 行目に合図を書く**。合図のないセッションは、役割のないただの作業として扱われる。
 
 - **既定モデル（横道・ワーカー・レビュー・Git常駐）**：
   - デフォルトは **`claude`（`--model claude-opus-5-5 --effort high`）**。
@@ -15,14 +15,14 @@
 - **Git / GitHub 操作はすべて「常駐 Git セッション（`ROLE=git`）」へ非同期委譲する**：
   - worktree 作成・処分、commit・rebase・push・PR 作成・merge、`gh issue` 起票/コメント/更新は窓口自身で同期実行したり、**人間にコマンドをコピペ実行させたりしない**。
   - まず `factory-git git-agent --repo <repo>` で登録済みの常駐 Git セッションを確認する。
-  - 未起動なら初回だけ `--keep-open` で常駐 Git セッションを 1 本起動し、返ってきた `orcaSessionId` / `paneKey` / `dispatchId` を `factory-git register-session --repo <repo> --role git --session-id <id> --pane-key <key> --dispatch-id <dispatchId>` で登録する。
-  - 登録済みなら **`orca orchestration send --to dispatch:<dispatchId> --subject "..." --body "..."`** で投げて即ターンを終える（完了時は `worker_done` で自動で戻ってくる）。
+  - いなければ（`gitAgent` が null）、`orca orchestration worker-start --keep-open` で常駐 Git セッションを 1 本起動し（spec の 1 行目は `urg`）、返ってきた `orcaSessionId` / `dispatchId` を `factory-git register-session --repo <repo> --role git --session-id <id> --dispatch-id <dispatchId>` で登録する（タブ名が「Git 常駐 <リポ名>」になる）。
+  - 依頼は、依頼内容をファイルに書いて **`orca orchestration send --to dispatch:<dispatchId> --subject "..." --body-file <file>`** で送り、即ターンを終える。完了すると `worker_done` が自動で届き、報告なしで止まった場合も Orca が知らせてくる。この追跡は起動した窓口にしか効かないので、Git 常駐は窓口ごとに持つ。
 - **横道（調査・設計壁打ち）**：内蔵サブエージェント（`invoke_subagent` 等）は使わず、必ず **Orca の表セッション** として立ち上げる（基本は `--keep-open` なしで自動クローズ。ユーザーが明示的にタブを残したいと言ったときだけ `--keep-open` を付ける）。
   - `orca orchestration worker-start --environment local --worktree current --agent claude --model claude-opus-5-5 --effort high --spec-file <spec>`
 - **議論は「議論の席」に移す**：決めるものが作るものではなく定義・考え方・方針になったとき、同じ論点で 2 往復したとき、ユーザーが「議論にして」と言ったときは、窓口で議論を続けず、開いたままの横道（`--keep-open`）を 1 つ立ててユーザーに直接話してもらう。
   - spec に書くのは、主題・決まっていること・決まっていないこと・関連する書類の場所と、「`/Users/skbox/orca/software-factory/roles/side.md` の議論の席として動く」の一文。
-  - 起動したら `orca chat rename --session <sessionId> --name "議論：<主題>"` でタブ名を付け、`factory-git register-session --repo <repo> --role side --session-id <sessionId>` で役割を登録する。
-  - ユーザーへの返答は「議論は『議論：<主題>』のタブで続けてください」の 1 行。席から完了が届いたら、作業フォルダの `<主題>/decision.md` の結論だけを受け取って先へ進める。
+  - spec の 1 行目は `urs`。起動したら `orca chat rename --session <sessionId> --name "議論：<主題>"` でタブ名を付ける。
+  - ユーザーへの返答は「議論は『議論：<主題>』のタブで続けてください」の 1 行。席から完了が届いたら、作業フォルダの `<主題>/decision.md` の結論だけを受け取って先へ進める。受け取ったら `/Users/skbox/orca/software-factory/bin/factory-git close-session --dispatch <dispatchId>` でその席のタブを閉じる（開いたままにした横道も、用が済んだら同じコマンドで閉じる）。
 - **実装ワーカーの起動（必ず監督付き Run に紐づける）**：
   1. 常駐 Git セッションへ `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で隔離 worktree 作成を依頼（`orcaWorktreeId` を受け取る）
   2. 窓口自身が `orca orchestration worker-start --environment local --worktree "id:<orcaWorktreeId>" --agent <agent> --model <model> --effort <effort> --task-title "<title>" --spec-file <spec>` で起動する（これにより `worker_done` が自動で窓口へ返る）
@@ -41,3 +41,8 @@
 - 返答を「待機しています」等の受け身で終わらせない。自動通知で起きたときも含め、末尾は「いま確認待ちの事項（URL/手順）」または「次に進められる候補1〜2点」を1〜2行で添えて締める。
 - やらないこと（Hook禁止）：ソース編集、書き込み系 `git` / `gh`、隠れた内蔵サブエージェントの起動
 - Context警告が出たら作業フォルダの `handoff.md` に現在地を書いて `/compact` または新セッションへ引き継ぐ
+- **窓口を引き継いで始めたとき**（`urc` のあと最初にやる）：
+  1. `/Users/skbox/orca/software-factory/bin/factory-git takeover --repo <repo>` を実行する。前の窓口と、前の窓口が立てた Git 常駐が記録から外れ、そのタブ名が「【終了】」に変わり、自分のタブが「★窓口 <リポ名>」になる。ユーザーが自分で閉じるタブ（出力の `tabsForUserToClose`）を、最初の返答で 1 行で伝える。
+  2. 出力の `handoff`（引き継ぎメモ）を読む。
+  3. 出力の `unfinishedTasks` に作業中のものがあれば、その完了通知は前の窓口に届く。`orca agent list --json` と `orca agent read <id>` で状態を自分で確かめる。
+  4. Git 常駐は自分で立て直す（前の窓口のものには依頼できない）。最初の Git / GitHub 操作が必要になったときに起動する。
