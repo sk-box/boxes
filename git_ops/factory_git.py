@@ -118,18 +118,132 @@ def pick_worker_profile(rate_limits: Optional[dict[str, Any]] = None) -> dict[st
     }
 
 
-def _write_claude_local_hooks(target_dir: Path) -> None:
-    """Wire thin Claude Code local hooks (untracked) so Claude workers share the exact same hook gate."""
-    _save_json(
-        target_dir / ".claude" / "settings.local.json",
+# The factory hook events, defined once so no agent's wiring can drift from another's.
+# event -> (timeout seconds, fires once per tool call)
+FACTORY_HOOK_EVENTS: dict[str, tuple[int, bool]] = {
+    "SessionStart": (10, False),
+    "PreToolUse": (15, True),
+    "PostToolUse": (20, True),
+    "PreInvocation": (10, False),
+    "Stop": (120, False),
+}
+CLAUDE_HOOK_EVENTS = [e for e in FACTORY_HOOK_EVENTS if e != "PreInvocation"]  # Claude Code has no PreInvocation event
+# Claude-only plugins that change behavior at session start. Switched off inside factory repos so a Claude
+# session gets the same environment as any other agent; rules worth keeping belong in roles/*.md.
+CLAUDE_PLUGINS_OFF = ["ponytail@ponytail", "i-have-adhd@i-have-adhd"]
+
+
+def _hook_cmd(event: str) -> dict[str, Any]:
+    return {"type": "command", "command": f"{HOOK_BIN} {event}", "timeout": FACTORY_HOOK_EVENTS[event][0]}
+
+
+def _load_dict(path: Path) -> dict[str, Any]:
+    data = _load_json(path, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _wire_hooks(target_dir: Path) -> None:
+    """Wire the factory hook for every supported agent in `target_dir` (main repo or worktree).
+
+    Antigravity reads `.agents/hooks.json`; Claude Code reads `.claude/settings.local.json`; Codex reads `.codex/hooks.json`.
+    Both come from FACTORY_HOOK_EVENTS. Only our own entries are replaced; anything else in the files is kept.
+    """
+    agy_path = target_dir / ".agents" / "hooks.json"
+    agy = _load_dict(agy_path)
+    agy["software-factory"] = {
+        e: ([{"matcher": "*", "hooks": [_hook_cmd(e)]}] if per_tool else [_hook_cmd(e)])
+        for e, (_, per_tool) in FACTORY_HOOK_EVENTS.items()
+    }
+    _save_json(agy_path, agy)
+
+    claude_path = target_dir / ".claude" / "settings.local.json"
+    claude = _load_dict(claude_path)
+    if not isinstance(claude.get("hooks"), dict):
+        claude["hooks"] = {}
+    claude["hooks"].update(
         {
-            "hooks": {
-                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PreToolUse", "timeout": 15}]}],
-                "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PostToolUse", "timeout": 20}]}],
-                "Stop": [{"hooks": [{"type": "command", "command": f"{HOOK_BIN} Stop", "timeout": 120}]}],
-            }
-        },
+            e: [{"matcher": "*", "hooks": [_hook_cmd(e)]}] if FACTORY_HOOK_EVENTS[e][1] else [{"hooks": [_hook_cmd(e)]}]
+            for e in CLAUDE_HOOK_EVENTS
+        }
     )
+    # Codex CLI reads `.codex/hooks.json` (same shape as Claude's). Linked worktrees take the hook
+    # declarations from the main checkout, but still need their own `.codex/` directory to exist.
+    codex_path = target_dir / ".codex" / "hooks.json"
+    codex = {k: v for k, v in _load_dict(codex_path).items() if k in ("description", "hooks")}
+    if not isinstance(codex.get("hooks"), dict):
+        codex["hooks"] = {}
+    codex["hooks"].update({e: [{"hooks": [_hook_cmd(e)]}] for e in CLAUDE_HOOK_EVENTS})  # no matcher = every tool
+    _save_json(codex_path, codex)
+
+    if not isinstance(claude.get("enabledPlugins"), dict):
+        claude["enabledPlugins"] = {}
+    claude["enabledPlugins"].update({p: False for p in CLAUDE_PLUGINS_OFF})
+    _save_json(claude_path, claude)
+
+
+def _codex_rpc(calls: list[tuple[str, dict[str, Any]]], timeout: float = 40.0) -> list[dict[str, Any]]:
+    """Run JSON-RPC calls against `codex app-server` (the same API the Codex UI uses) and return the replies."""
+    import threading
+    import time
+
+    proc = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    lines: list[str] = []
+    threading.Thread(target=lambda: lines.extend(proc.stdout), daemon=True).start()  # type: ignore[arg-type]
+
+    def send(msg: dict[str, Any]) -> None:
+        proc.stdin.write(json.dumps(msg) + "\n")  # type: ignore[union-attr]
+        proc.stdin.flush()  # type: ignore[union-attr]
+
+    def wait(rid: int) -> dict[str, Any]:
+        end, seen = time.time() + timeout, 0
+        while time.time() < end:
+            for line in lines[seen:]:
+                seen += 1
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if msg.get("id") == rid:
+                    return msg
+            time.sleep(0.1)
+        raise TimeoutError(f"codex app-server did not answer request {rid}")
+
+    try:
+        send({"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "software-factory", "title": "software-factory", "version": "1"}}})
+        wait(0)
+        send({"method": "initialized"})
+        out = []
+        for i, (method, params) in enumerate(calls, start=1):
+            send({"id": i, "method": method, "params": params})
+            out.append(wait(i))
+        return out
+    finally:
+        proc.terminate()
+
+
+def _trust_codex_hooks(repo: Path) -> str:
+    """Tell Codex to trust this repo and the factory hooks in it, the way its own "Trust all" does.
+
+    Codex skips project hooks until the project and each hook are trusted. Worktrees share the main
+    checkout's trust, so this runs once per repo. Returns a short status for the init output.
+    """
+    if os.environ.get("FACTORY_CODEX_TRUST") == "0" or not shutil.which("codex"):
+        return "skipped"
+    try:
+        _codex_rpc([("config/batchWrite", {"edits": [{"keyPath": "projects", "value": {str(repo): {"trust_level": "trusted"}}, "mergeStrategy": "upsert"}], "reloadUserConfig": True})])
+        listed = _codex_rpc([("hooks/list", {"cwds": [str(repo)]})])[0]
+        ours = [
+            h
+            for entry in listed.get("result", {}).get("data", [])
+            for h in entry.get("hooks", [])
+            if str(h.get("command", "")).startswith(str(HOOK_BIN)) and h.get("sourcePath") == str(repo / ".codex" / "hooks.json")
+        ]
+        pending = {h["key"]: {"trusted_hash": h["currentHash"]} for h in ours if h.get("trustStatus") != "trusted"}
+        if pending:
+            _codex_rpc([("config/batchWrite", {"edits": [{"keyPath": "hooks.state", "value": pending, "mergeStrategy": "upsert"}], "reloadUserConfig": True})])
+        return f"trusted {len(ours)} hooks" if ours else "no factory hooks found by codex"
+    except Exception as exc:  # trust is best-effort: wiring still works for the other agents
+        return f"failed: {exc}"
 
 
 def _append_ignore_lines(ignore_file: Path, lines: list[str]) -> None:
@@ -157,6 +271,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "branchPrefix": args.branch_prefix,
                 "protectedBranches": args.protected_branch or [],
                 "checks": args.check or [],
+                **({"workDir": args.work_dir} if args.work_dir else {}),
             },
         )
 
@@ -165,26 +280,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         {"role": "concierge", "allowedRoot": str(repo), "mainRepoRoot": str(repo), "createdAt": _now()},
     )
 
-    _save_json(
-        repo / ".agents" / "hooks.json",
-        {
-            "software-factory": {
-                "SessionStart": [{"type": "command", "command": f"{HOOK_BIN} SessionStart", "timeout": 10}],
-                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PreToolUse", "timeout": 15}]}],
-                "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{HOOK_BIN} PostToolUse", "timeout": 20}]}],
-                "PreInvocation": [{"type": "command", "command": f"{HOOK_BIN} PreInvocation", "timeout": 10}],
-                "Stop": [{"type": "command", "command": f"{HOOK_BIN} Stop", "timeout": 120}],
-            }
-        },
-    )
+    _wire_hooks(repo)
 
     if args.local_only:
         git_dir = Path(_run(["git", "rev-parse", "--git-common-dir"], cwd=repo).stdout.strip())
         if not git_dir.is_absolute():
             git_dir = (repo / git_dir).resolve()
-        _append_ignore_lines(git_dir / "info" / "exclude", [".factory/", "factory.json", ".agents/hooks.json", ".claude/settings.local.json"])
+        _append_ignore_lines(git_dir / "info" / "exclude", [".factory/", "factory.json", ".agents/hooks.json", ".claude/settings.local.json", ".codex/hooks.json"])
     else:
-        _append_ignore_lines(repo / ".gitignore", [".factory/", ".claude/settings.local.json"])
+        _append_ignore_lines(repo / ".gitignore", [".factory/", ".claude/settings.local.json", ".codex/hooks.json"])
 
     print(
         json.dumps(
@@ -193,6 +297,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "repo": str(repo),
                 "config": str(cfg_path),
                 "localOnly": bool(args.local_only),
+                "codexTrust": _trust_codex_hooks(repo),
             },
             ensure_ascii=False,
             indent=2,
@@ -253,10 +358,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "startedAt": _now(),
         },
     )
-    if (repo / ".agents" / "hooks.json").is_file() and not (wt_path / ".agents" / "hooks.json").is_file():
-        (wt_path / ".agents").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(repo / ".agents" / "hooks.json", wt_path / ".agents" / "hooks.json")
-    _write_claude_local_hooks(wt_path)
+    _wire_hooks(wt_path)
 
     rec = {
         "taskId": task_id,
@@ -310,7 +412,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
 
     # 2. Stage & commit excluding runtime files (keep worktree & branch alive for human OK)
     _run(["git", "add", "-A"], cwd=wt_path)
-    _run(["git", "reset", "-q", "HEAD", "--", ".factory", ".agents/hooks.json", ".claude/settings.local.json"], cwd=wt_path, check=False)
+    _run(["git", "reset", "-q", "HEAD", "--", ".factory", ".agents/hooks.json", ".claude/settings.local.json", ".codex/hooks.json"], cwd=wt_path, check=False)
     if not _run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip():
         raise SystemExit(f"No changes to commit in {wt_path}")
 
@@ -419,6 +521,7 @@ def main() -> int:
     p_init.add_argument("--protected-branch", action="append", default=[])
     p_init.add_argument("--local-only", action="store_true", help="Exclude factory files via .git/info/exclude instead of .gitignore")
     p_init.add_argument("--check", action="append", default=[])
+    p_init.add_argument("--work-dir", help="Folder for work documents (specs, research, reviews), relative to the repo or absolute. Default: .factory/")
     p_init.set_defaults(func=cmd_init)
 
     p_start = sub.add_parser("start")

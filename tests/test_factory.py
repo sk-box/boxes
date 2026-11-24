@@ -21,7 +21,8 @@ def _git(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
 
 
 def _fgit(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(FGIT), *args], capture_output=True, text=True, check=check)
+    # tests must not touch the real Codex config
+    return subprocess.run([str(FGIT), *args], capture_output=True, text=True, check=check, env={**os.environ, "FACTORY_CODEX_TRUST": "0"})
 
 
 def _hook(event: str, payload: dict, env_extra: dict[str, str] | None = None) -> dict:
@@ -229,6 +230,11 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertIn("TEAM GUIDE", ss_msg)
         self.assertIn("share-deploy.md", ss_msg)
 
+        # A Claude Code session gets the same guide, in Claude's SessionStart output shape
+        cc = _hook("SessionStart", {"cwd": str(team), "hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"})
+        self.assertEqual(cc["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertEqual(cc["hookSpecificOutput"]["additionalContext"], ss_msg)
+
         # Direct push to protected branch `main` is blocked even for ROLE=git
         push_main = _hook(
             "PreToolUse",
@@ -241,11 +247,79 @@ class TestMinimalFactory(unittest.TestCase):
         t = json.loads(_fgit(["start", "--repo", str(team), "--task", "560", "--title", "fix auth"]).stdout)
         self.assertEqual(t["branch"], "sk-box/560-fix-auth")
         wt = Path(t["worktreePath"])
+
+        # Claude local hooks include SessionStart, and rewriting them keeps other local settings
+        cc_file = wt / ".claude" / "settings.local.json"
+        self.assertIn("SessionStart", json.loads(cc_file.read_text(encoding="utf-8"))["hooks"])
+        cc_file.write_text(json.dumps({"permissions": {"allow": ["Bash(ls:*)"]}}), encoding="utf-8")
+        sys.path.insert(0, str(ROOT / "git_ops"))
+        import factory_git as fg
+
+        fg._wire_hooks(wt)
+        rewritten = json.loads(cc_file.read_text(encoding="utf-8"))
+        self.assertEqual(rewritten["permissions"], {"allow": ["Bash(ls:*)"]})
+        self.assertEqual(set(rewritten["hooks"]), {"SessionStart", "PreToolUse", "PostToolUse", "Stop"})
+
         (wt / "README.md").write_text("# updated\n", encoding="utf-8")
         _fgit(["finish", "--repo", str(team), "--task", "560"])
         bad_merge = _fgit(["merge", "--repo", str(team), "--task", "560", "--into", "main"], check=False)
         self.assertNotEqual(bad_merge.returncode, 0)
         self.assertIn("protected branch", bad_merge.stderr)
+
+    def test_same_factory_for_every_agent(self) -> None:
+        """The main repo and a worktree get the same hook wiring for Antigravity and Claude, and the hook decides the same."""
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-9", "--title", "parity"]).stdout)
+        wt = Path(t["worktreePath"])
+        for place in (self.repo, wt):
+            agy = json.loads((place / ".agents" / "hooks.json").read_text(encoding="utf-8"))["software-factory"]
+            claude_cfg = json.loads((place / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+            # Claude Code has no PreInvocation event; every other factory event must be wired for both
+            self.assertEqual(set(agy) - {"PreInvocation"}, set(claude_cfg["hooks"]), place)
+            codex = json.loads((place / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(codex), {"hooks"})  # Codex rejects unknown top-level keys
+            self.assertEqual(set(codex["hooks"]), set(claude_cfg["hooks"]), place)
+            # Claude-only behavior plugins are off inside a factory repo
+            self.assertEqual(claude_cfg["enabledPlugins"], {"ponytail@ponytail": False, "i-have-adhd@i-have-adhd": False})
+
+        outside = str(self.repo / "app.py")
+        agy_deny = _hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "write_file", "args": {"Path": outside}}})
+        claude_deny = _hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": outside}})
+        self.assertEqual(agy_deny["decision"], "deny")
+        # Codex edits through apply_patch; the same path rule applies to the paths inside the patch
+        patch = lambda path: {"cwd": str(wt), "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": {"command": f"*** Begin Patch\n*** Update File: {path}\n@@\n+x\n*** End Patch"}}
+        self.assertEqual(_hook("PreToolUse", patch(outside))["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(_hook("PreToolUse", patch("app.py")), {})
+        self.assertEqual(claude_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Each agent may write to its own scratch area; device redirects and read-only git are not writes
+        scratch = os.path.realpath(f"/tmp/claude-{os.getuid()}") + "/proj/session/scratchpad/note.md"
+        for cmd_payload in (
+            {"tool_name": "Write", "tool_input": {"file_path": scratch}},
+            {"tool_name": "Bash", "tool_input": {"command": "cat <<'EOF' > /dev/fd/1\nhi\nEOF"}},
+            {"tool_name": "Bash", "tool_input": {"command": "git check-ignore -v app.py"}},
+        ):
+            res = _hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", **cmd_payload})
+            self.assertEqual(res, {}, cmd_payload)
+
+    def test_work_documents_go_to_the_configured_folder(self) -> None:
+        cfg_path = self.repo / "factory.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["workDir"] = "notes/work"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        work = os.path.realpath(self.repo / "notes" / "work")
+
+        def write(cwd: Path, path: str) -> dict:
+            return _hook("PreToolUse", {"cwd": str(cwd), "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
+
+        # concierge: work folder is writable, source still is not
+        self.assertEqual(write(self.repo, f"{work}/T-1/spec.md"), {})
+        self.assertEqual(write(self.repo, str(self.repo / "app.py"))["hookSpecificOutput"]["permissionDecision"], "deny")
+        # a worker or reviewer in a worktree writes its report to the same folder in the main repo
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-1", "--title", "docs"]).stdout)
+        self.assertEqual(write(Path(t["worktreePath"]), f"{work}/T-1/review.md"), {})
+        # every session is told where the folder is
+        guide = _hook("SessionStart", {"cwd": str(self.repo)})["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(work, guide)
 
     def test_quota_defaults_to_claude_and_falls_back_to_codex(self) -> None:
         sys.path.insert(0, str(ROOT / "git_ops"))

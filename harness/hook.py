@@ -34,7 +34,7 @@ WRITE_TOOLS = {
 SHELL_TOOLS = {"run_command", "bash", "shell", "exec"}
 HIDDEN_SUBAGENT_TOOLS = {"invoke_subagent", "run_workflow", "swarm", "task", "agent"}
 
-GIT_READONLY = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe"}
+GIT_READONLY = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe", "check-ignore"}
 GIT_BRANCH_READONLY_FLAGS = {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--show-current", "--contains", "--merged", "--no-merged"}
 GH_READONLY = {"status", "auth status", "pr view", "pr list", "pr diff", "pr checks", "issue view", "issue list", "repo view"}
 ORCA_SPAWN_SUBCMDS = {"worktree", "agent", "orchestration"}
@@ -116,6 +116,14 @@ def normalize_payload(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _agent_scratch_dirs(payload: dict[str, Any]) -> list[str]:
+    """Each agent's own scratch area: Antigravity's conversation artifact dir, Claude Code's per-user temp root."""
+    dirs = [os.path.realpath(payload["artifactDirectoryPath"])] if payload.get("artifactDirectoryPath") else []
+    if hasattr(os, "getuid"):
+        dirs.append(os.path.realpath(f"/tmp/claude-{os.getuid()}"))
+    return dirs
+
+
 def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
     cwd = payload.get("cwd") or ""
     ws = payload.get("workspacePaths") or []
@@ -166,12 +174,22 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
     if mode not in ("audit", "enforce"):
         mode = "enforce"
 
+    # Where work documents (specs, research, reviews, drafts, handoff) go. `workDir` in factory.json is
+    # relative to the main repo (or absolute); without it, documents stay in `.factory/` as before.
+    work_rel = (cfg or {}).get("workDir")
+    if work_rel and main_repo:
+        work_dir: Optional[str] = os.path.realpath(os.path.join(main_repo, os.path.expanduser(str(work_rel))))
+    else:
+        work_dir = os.path.join(factory_root, ".factory") if factory_root else None
+
     return {
+        "work_dir": work_dir,
+        "work_dir_configured": bool(work_rel),
         "enabled": bool(cfg_file or role != "unassigned"),
         "role": role,
         "mode": mode,
         "allowed_root": os.path.realpath(allowed_root) if allowed_root else None,
-        "artifact_dir": os.path.realpath(payload["artifactDirectoryPath"]) if payload.get("artifactDirectoryPath") else None,
+        "scratch_dirs": _agent_scratch_dirs(payload),
         "factory_root": factory_root,
         "main_repo": main_repo,
         "checks": checks,
@@ -199,8 +217,12 @@ def _check_write_path(raw_path: str, ctx: dict[str, Any]) -> Optional[tuple[str,
             if norm.endswith("/" + prot):
                 return ("RBAC", f"[RBAC:{role}] Protected harness file cannot be modified: {prot}. Alternative: leave harness files untouched.")
 
-    # Always allow Antigravity's own conversation artifact directory for reports/notes
-    if ctx.get("artifact_dir") and _is_within(resolved, ctx["artifact_dir"]):
+    # Every agent may write to its own scratch area (same allowance for all agents)
+    if any(_is_within(resolved, d) for d in ctx.get("scratch_dirs") or []):
+        return None
+
+    # Every role may write work documents into the configured work folder
+    if ctx.get("work_dir_configured") and _is_within(resolved, ctx["work_dir"]):
         return None
 
     if spec["worktree_bound"] and ctx["allowed_root"]:
@@ -216,6 +238,20 @@ def _check_write_path(raw_path: str, ctx: dict[str, Any]) -> Optional[tuple[str,
             )
             return ("RBAC", f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). Alternative: {alt}")
 
+    return None
+
+
+PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$", re.M)
+
+
+def _check_patch_paths(text: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """Codex edits files through `apply_patch`; the target paths are inside the patch text."""
+    if "*** Begin Patch" not in text:
+        return None
+    for path in PATCH_PATH_RE.findall(text):
+        err = _check_write_path(path, ctx)
+        if err:
+            return err
     return None
 
 
@@ -411,7 +447,7 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
 
         for m in REDIRECT_RE.finditer(_strip_quoted_literals(seg)):
             target = m.group(2).strip("'\"")
-            if target in ("/dev/null", "&1", "&2") or target.endswith(":"):
+            if target in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "&1", "&2") or target.startswith("/dev/fd/") or target.endswith(":"):
                 continue
             err = _check_write_path(target, ctx)
             if err:
@@ -453,10 +489,12 @@ def handle_pre_tool_use(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             err = _check_write_path(p, ctx)
             if err:
                 break
+    elif name == "apply_patch":
+        err = _check_patch_paths(str(args.get("command") or ""), ctx)
     elif name in SHELL_TOOLS:
         cmd = args.get("CommandLine") or args.get("command") or ""
         if isinstance(cmd, str) and cmd.strip():
-            err = _check_shell(cmd, ctx)
+            err = _check_patch_paths(cmd, ctx) or _check_shell(cmd, ctx)
 
     if not err:
         return {"decision": "allow"}
@@ -554,7 +592,7 @@ def handle_stop(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if not ROLES[ctx["role"]]["stop_gate"] or not ctx["checks"]:
         return {"decision": ""}
 
-    exec_num = int(payload.get("executionNum") or 0)
+    exec_num = MAX_STOP_RETRIES if payload.get("stop_hook_active") else int(payload.get("executionNum") or 0)
     if exec_num >= MAX_STOP_RETRIES:
         return {"decision": ""}
 
@@ -602,6 +640,11 @@ def handle_session_start(ctx: dict[str, Any]) -> dict[str, Any]:
                     pass
     if not parts:
         return {}
+    if ctx.get("work_dir"):
+        note = f"作業フォルダ（spec・調査・レビュー・下書き・引き継ぎの置き場）：`{ctx['work_dir']}`"
+        if ctx.get("work_dir_configured"):
+            note += "\n`.factory/` は工場の状態ファイル専用で、書類は置かない。"
+        parts.append(note)
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n---\n\n".join(parts)}}]}
 
 
@@ -628,6 +671,9 @@ def dispatch(raw: dict[str, Any], event_override: Optional[str] = None) -> dict[
         res = handle_stop(payload, ctx)
 
     if is_claude:
+        if event == "SessionStart":
+            text = "\n\n---\n\n".join(s["systemMessage"]["systemMessage"] for s in res.get("injectSteps", []))
+            return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}} if text else {}
         if event == "PreToolUse" and res.get("decision") == "deny":
             return {
                 "hookSpecificOutput": {
