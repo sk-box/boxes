@@ -570,9 +570,11 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(write(self.repo, f"{work}/share-deploy.md"), {})
         self.assertEqual(write(self.repo, f"{work}/decisions/auth.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/spec.md"), {})
+        self.assertEqual(write(self.repo, f"{work}/active/T-1/spec.html"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/draft.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/report.md"), {})
         self.assertEqual(deny(write(self.repo, f"{work}/T-1/spec.md")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/random.html")), "deny")
         self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/git-finish2.md")), "deny")
         self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/run-trial.ts")), "deny")
         self.assertEqual(deny(write(self.repo, f"{work}/random.json")), "deny")
@@ -588,6 +590,7 @@ class TestMinimalFactory(unittest.TestCase):
         wt = Path(t["worktreePath"])
         _declare(wt, "urw")  # a worker is a worker because it says so, not because of the folder
         self.assertEqual(write(wt, f"{work}/active/T-1/review.md"), {})
+        self.assertEqual(write(wt, f"{work}/active/T-1/spec.html"), {})
         self.assertEqual(write(wt, f"/tmp/factory/{self.repo.name}/probe.json"), {})
         self.assertEqual(deny(write(wt, f"{work}/active/T-1/probe.json")), "deny")
         self.assertEqual(deny(write(wt, str(wt / ".factory" / "report.md"))), "deny")  # reports go to the work folder
@@ -597,6 +600,7 @@ class TestMinimalFactory(unittest.TestCase):
         active_t1 = Path(work) / "active" / "T-1"
         active_t1.mkdir(parents=True, exist_ok=True)
         (active_t1 / "spec.md").write_text("urw\n", encoding="utf-8")
+        (active_t1 / "spec.html").write_text("<!doctype html>\n", encoding="utf-8")
         closed = json.loads(_fgit(["close-task", "--repo", str(self.repo), "--task", "T-1", "--pr", "https://example/pr/1"]).stdout)
         self.assertEqual(closed["status"], "merged")
         self.assertTrue(closed["workCleanedUp"])
