@@ -45,6 +45,7 @@ GIT_READONLY = {
     "merge-base",
     "ls-files",
     "ls-tree",
+    "ls-remote",
     "cat-file",
     "for-each-ref",
     "shortlog",
@@ -190,10 +191,12 @@ def _is_allowed_work_file(resolved: str, work_dir: str) -> bool:
 
 
 def _agent_scratch_dirs(payload: dict[str, Any], main_repo: Optional[str] = None) -> list[str]:
-    """Each agent's own scratch area plus the repo's `/tmp/factory/<repo>` ephemeral dir."""
+    """Each agent's own scratch area, Orca's inline-visual chat-scratch dir, and `/tmp/factory/<repo>`."""
     dirs = [os.path.realpath(payload["artifactDirectoryPath"])] if payload.get("artifactDirectoryPath") else []
     if hasattr(os, "getuid"):
         dirs.append(os.path.realpath(f"/tmp/claude-{os.getuid()}"))
+    orca_visual_scratch = os.path.realpath(os.path.expanduser("~/Library/Application Support/orca/chat-scratch"))
+    dirs.append(orca_visual_scratch)
     tmp_dir = _factory_tmp_dir(main_repo)
     if tmp_dir:
         dirs.append(tmp_dir)
@@ -621,6 +624,78 @@ def _expand_vars(target: str, cmd: str) -> str:
     return target
 
 
+DISCUSSION_CTX_RE = re.compile(
+    r"^[ \t]*(?:#{1,4}[ \t]*|[-*][ \t]*)?(?:\*\*)?(?:ここまでの経緯|これまでの経緯|直前までの経緯|経緯（ここまでの往復）|これまでの往復)(?:\*\*)?[ \t]*(?:[：:][ \t]*(.*))?$",
+    re.M,
+)
+
+
+def _flag_value(toks: list[str], name: str) -> Optional[str]:
+    for i, t in enumerate(toks):
+        if t == name and i + 1 < len(toks):
+            return toks[i + 1]
+        if t.startswith(name + "="):
+            return t.split("=", 1)[1]
+    return None
+
+
+def _has_nonempty_discussion_context(spec_text: str) -> bool:
+    """True when the spec has a `ここまでの経緯` section (heading or bullet) with actual body text."""
+    for m in DISCUSSION_CTX_RE.finditer(spec_text):
+        inline = (m.group(1) or "").strip()
+        if len(inline) >= 10:
+            return True
+        rest = spec_text[m.end() :]
+        body_lines: list[str] = []
+        for line in rest.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                break
+            if s:
+                body_lines.append(s)
+        if len("".join(body_lines)) >= 10:
+            return True
+    return False
+
+
+def _check_worker_start_spec(toks: list[str], ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """Enforce spec invariants on `orca orchestration worker-start`:
+
+    1. First non-empty line must be a role token (`urw`/`urs`/`urg`) so the started session actually gets its role.
+    2. Discussion seats must include a non-empty `ここまでの経緯` section so they don't start off-topic.
+    """
+    task_title = _flag_value(toks, "--task-title") or ""
+    spec_file = _flag_value(toks, "--spec-file")
+    spec_text = _flag_value(toks, "--spec") or ""
+    if spec_file and spec_file != "-":
+        p = Path(spec_file if os.path.isabs(spec_file) else os.path.join(ctx["cwd"] or os.getcwd(), spec_file))
+        if p.is_file():
+            try:
+                spec_text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return None
+    if not spec_text:
+        return None
+    first_line = next((line for line in spec_text.splitlines() if line.strip()), "")
+    if not ROLE_TOKEN_RE.match(first_line):
+        return (
+            "SPEC-GATE",
+            f"[SPEC-GATE:{ctx['role']}] `worker-start` の spec 1 行目に役割の合図（`urw` / `urs` / `urg`）がない。"
+            "Alternative: 1 行目を単独の合図にする（実装=`urw`、横道・レビュー・議論の席=`urs`、Git 常駐=`urg`）。",
+        )
+    is_discussion = ("議論の席" in spec_text) or task_title.startswith("議論：") or task_title.startswith("議論:")
+    if not is_discussion:
+        return None
+    if _has_nonempty_discussion_context(spec_text):
+        return None
+    return (
+        "SPEC-GATE",
+        f"[SPEC-GATE:{ctx['role']}] 議論の席を起動する spec に「ここまでの経緯」が書かれていない。"
+        "Alternative: spec に `## ここまでの経緯` 節を追加し、直前までの往復（ユーザーの直近発言・引っかかりの核心・本題と副産物の区別。"
+        "事前の往復がない初回立ち上げならその旨）を書いてから起動する。",
+    )
+
+
 def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
     role = ctx["role"]
     spec = ROLES[role]
@@ -673,6 +748,10 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
                     f"[RBAC:{role}] `{cmd_label}` is prohibited for `{role}`. "
                     "Alternative: use `orca orchestration send` / `ask` / `reply` to report back to the concierge.",
                 )
+            if sub == "orchestration" and sub2 == "worker-start":
+                spec_err = _check_worker_start_spec(toks, ctx)
+                if spec_err:
+                    return spec_err
 
         for m in REDIRECT_RE.finditer(_strip_quoted_literals(seg)):
             target = _expand_vars(m.group(2).strip("'\""), cmd)
@@ -804,10 +883,14 @@ def handle_pre_invocation(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[
                     and (size - int(prev.get("bytes", 0))) < CTX_COOLDOWN_DELTA_BYTES
                 )
                 if not suppress:
+                    handoff_spec = (
+                        "Write ONLY 4 items in `handoff.md` (overwrite whole file, ~40 lines, no completed history or shared rules): "
+                        "(1) waiting on user confirmation, (2) active tasks & next step, (3) user decisions not yet reflected, (4) cleanup needed."
+                    )
                     if level == "handoff":
-                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context threshold exceeded ({size:,}B / {lines} steps). Rewrite the work folder's `handoff.md` (current state only, one screen) and run `/compact` or hand off to a fresh session."
+                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context threshold exceeded ({size:,}B / {lines} steps). {handoff_spec} Then run `/compact` or hand off to a fresh session."
                     else:
-                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context growing ({size:,}B / {lines} steps). Offload side tasks and keep the work folder's `handoff.md` current."
+                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context growing ({size:,}B / {lines} steps). Offload side tasks and keep `handoff.md` current. {handoff_spec}"
                     inject.append({"systemMessage": {"systemMessage": msg}})
                     if state_path:
                         try:

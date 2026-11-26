@@ -213,7 +213,11 @@ update();
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(prog="factory-card", description="Render Orca inline decision-card HTML")
+    p = argparse.ArgumentParser(
+        prog="factory-card",
+        description="Render Orca inline decision-card HTML",
+        epilog='JSON schema: {"title": "...", "decisions": [{"title": "...", "tag": "...", "summary": ["..."], "choices": [{"label": "...", "reply": "...", "recommended": true}], "details": ["..."]}]}',
+    )
     p.add_argument("--repo", default=None, help="Target repo path (used to read .factory/tasks.json counts)")
     p.add_argument("--input", default=None, help="JSON spec file (default: stdin)")
     p.add_argument("--out-dir", default=None, help="Output dir (default: $ORCA_CHAT_SCRATCH_DIR)")

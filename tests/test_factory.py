@@ -94,12 +94,19 @@ class TestMinimalFactory(unittest.TestCase):
                 "toolCall": {
                     "name": "run_command",
                     "args": {
-                        "CommandLine": 'orca orchestration worker-start --spec "Check count >=2 -> return JSON;\nno git commit inside spec"'
+                        "CommandLine": 'orca orchestration worker-start --spec "urs\nCheck count >=2 -> return JSON;\nno git commit inside spec"'
                     },
                 },
             },
         )
         self.assertEqual(quoted_ok["decision"], "allow")
+        # Spec without a role token on line 1 is blocked by SPEC-GATE
+        no_token = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": 'orca orchestration worker-start --spec "just do something"'}}},
+        )
+        self.assertEqual(no_token["decision"], "deny")
+        self.assertIn("SPEC-GATE", no_token["reason"])
 
         # Regression: rm -rf /tmp/bench is safe, while rm -rf / and rm -rf ~ remain blocked
         self.assertEqual(
@@ -487,6 +494,65 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(ga["sessionId"], "orca-git-real-2")
         self.assertEqual(ga["orcaSessionId"], "orca-git-real-2")
         self.assertEqual(ga["terminalId"], "structworker-uuid-2")
+
+    def test_discussion_seat_requires_prior_context_and_allows_inline_visual_scratch(self) -> None:
+        bash = lambda cmd, role_env=None: _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}},
+            role_env,
+        )
+        # Missing "ここまでの経緯" -> blocked by SPEC-GATE (reproduces the real plusone failure)
+        bad_spec = self.base / "bad-discussion.md"
+        bad_spec.write_text(
+            "urs\n# 議論の席：レポート媒体ひも付けのDB設計\n"
+            "## 主題\nレポート媒体のひも付け\n## 決まっていないこと\nlookupの持ち方\n"
+            "`/Users/skbox/orca/software-factory/roles/side.md` の議論の席として動く。\n",
+            encoding="utf-8",
+        )
+        res_bad = bash(f'orca orchestration worker-start --worktree current --keep-open --task-title "議論：DB設計" --spec-file "{bad_spec}"')
+        self.assertEqual(res_bad["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("SPEC-GATE", res_bad["hookSpecificOutput"]["permissionDecisionReason"])
+
+        # Empty "ここまでの経緯" heading -> also blocked
+        empty_spec = self.base / "empty-discussion.md"
+        empty_spec.write_text(
+            "urs\n# 議論の席：DB設計\n## ここまでの経緯\n\n## 決まっていないこと\nテーブル分離\n",
+            encoding="utf-8",
+        )
+        res_empty = bash(f'orca orchestration worker-start --worktree current --keep-open --spec-file "{empty_spec}"')
+        self.assertEqual(res_empty["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Substantive "ここまでの経緯" (heading or inline bullet) -> allowed
+        good_spec = self.base / "good-discussion.md"
+        good_spec.write_text(
+            "urs\n# 議論の席：レポート媒体ひも付けのDB設計\n"
+            "## ここまでの経緯\n"
+            "- 窓口で2往復議論。本題はsourceを1テーブルに混ぜる危うさ vs 媒体別固有テーブルの分離（Lookupは副産物）。\n"
+            "`/Users/skbox/orca/software-factory/roles/side.md` の議論の席として動く。\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(bash(f'orca orchestration worker-start --worktree current --keep-open --task-title "議論：DB設計" --spec-file "{good_spec}"'), {})
+        self.assertEqual(
+            bash('orca orchestration worker-start --worktree current --keep-open --spec "urs\n議論の席として動く\n- **ここまでの経緯**：初回立ち上げ（事前の往復なし、主題から入る）"'),
+            {},
+        )
+
+        # Ordinary non-discussion side spec does not require "ここまでの経緯"
+        research_spec = self.base / "research.md"
+        research_spec.write_text("urs\n# 調査：既存APIの呼び出し箇所を確認\n", encoding="utf-8")
+        self.assertEqual(bash(f'orca orchestration worker-start --worktree current --spec-file "{research_spec}"'), {})
+
+        # Read-only `git ls-remote` and Orca inline visual chat-scratch writes are allowed for `side`
+        self.assertEqual(bash("git ls-remote origin dev", {"FACTORY_ROLE": "side"}), {})
+        visual_html = os.path.expanduser("~/Library/Application Support/orca/chat-scratch/test-session/er-diagram.html")
+        self.assertEqual(
+            _hook(
+                "PreToolUse",
+                {"cwd": str(self.repo), "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": visual_html}},
+                {"FACTORY_ROLE": "side"},
+            ),
+            {},
+        )
 
     def test_work_documents_go_to_the_configured_folder(self) -> None:
         cfg_path = self.repo / "factory.json"

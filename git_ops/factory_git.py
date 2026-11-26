@@ -609,7 +609,7 @@ def _live_orca_sessions() -> Optional[set[str]]:
 
 
 def cmd_git_agent(args: argparse.Namespace) -> int:
-    """Print registered resident Git/GitHub session info (or null if not started yet)."""
+    """Print registered resident Git/GitHub session info (or null + nextStep if not started yet)."""
     repo = Path(args.repo).resolve()
     info = _load_json(repo / ".factory" / "git-agent.json", None)
     gone = None
@@ -619,7 +619,19 @@ def cmd_git_agent(args: argparse.Namespace) -> int:
         if sid not in live:
             # The recorded session's tab was closed: report none so the concierge starts a fresh one.
             gone, info = info, None
-    print(json.dumps({"repo": str(repo), "gitAgent": info, **({"closed": gone} if gone else {})}, ensure_ascii=False, indent=2))
+    out: dict[str, Any] = {"repo": str(repo), "gitAgent": info, **({"closed": gone} if gone else {})}
+    tmp_dir = f"/tmp/factory/{repo.name}"
+    if info and info.get("dispatchId"):
+        out["sendExample"] = f'orca orchestration send --to dispatch:{info["dispatchId"]} --subject "<subject>" --body-file "{tmp_dir}/<request>.md"'
+    else:
+        q = pick_worker_profile()
+        spec_path = f"{tmp_dir}/git-resident.md"
+        out["nextStep"] = [
+            f'mkdir -p "{tmp_dir}" && printf "urg\\n" > "{spec_path}"',
+            f'orca orchestration worker-start --environment local --worktree current --keep-open {q["flags"]} --task-title "Git 常駐 {repo.name}" --spec-file "{spec_path}"',
+            f'/Users/skbox/orca/software-factory/bin/factory-git register-session --repo "{repo}" --role git --dispatch-id <dispatchId>',
+        ]
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -761,6 +773,12 @@ def cmd_takeover(args: argparse.Namespace) -> int:
                 "handoff": _handoff_info(work_dir / "handoff.md") or _handoff_info(repo / ".factory" / "handoff.md"),
                 # Workers started by the previous concierge report to it, not to this session.
                 "unfinishedTasks": {k: v.get("status") for k, v in tasks.items() if v.get("status") not in ("merged", "discarded")},
+                "nextSteps": [
+                    "Tell the user in 1 line which tabs in `tabsForUserToClose` can be closed.",
+                    "Read `handoff` (if `warnings` is non-empty, verify live state and rewrite `handoff.md` with only 4 items: waiting on user, active tasks & next step, unreflected decisions, cleanup needed).",
+                    "If `unfinishedTasks` is non-empty, check live worker state via `orca agent list --json` and `orca agent read <id>` (their notifications went to the old concierge).",
+                    "Start a fresh resident Git session when needed by running `factory-git git-agent --repo <repo>` and following `nextStep`.",
+                ],
             },
             ensure_ascii=False,
             indent=2,
