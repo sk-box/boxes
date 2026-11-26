@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,13 +35,35 @@ WRITE_TOOLS = {
 SHELL_TOOLS = {"run_command", "bash", "shell", "exec"}
 HIDDEN_SUBAGENT_TOOLS = {"invoke_subagent", "run_workflow", "swarm", "task", "agent"}
 
-GIT_READONLY = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "grep", "describe", "check-ignore"}
+GIT_READONLY = {
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "rev-list",
+    "merge-base",
+    "ls-files",
+    "ls-tree",
+    "cat-file",
+    "for-each-ref",
+    "shortlog",
+    "diff-tree",
+    "blame",
+    "grep",
+    "describe",
+    "check-ignore",
+}
 GIT_BRANCH_READONLY_FLAGS = {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--show-current", "--contains", "--merged", "--no-merged"}
 GH_READONLY = {"status", "auth status", "pr view", "pr list", "pr diff", "pr checks", "issue view", "issue list", "repo view"}
 ORCA_SPAWN_SUBCMDS = {"worktree", "agent", "orchestration"}
 ORCA_ORCH_REPORT_SUBCMDS = {"send", "ask", "reply", "worker-done", "inbox", "check", "worker-show", "worker-list", "task-list"}
 
-PROTECTED_PATHS = (".factory/role.json", ".factory/config.json", ".agents/hooks.json")
+# The factory's own wiring. No session edits these by hand: `factory-git` writes them.
+PROTECTED_PATHS = (".factory/role.json", ".factory/config.json", ".agents/hooks.json", ".claude/settings.local.json", ".codex/hooks.json", "factory.json")
+REPO_RULES = "project-rule.md"  # the one file in `.factory/` a session may write: rules that hold only in this repo
+WORK_ROOT_FILES = {"handoff.md", "share-deploy.md"}
+WORK_ACTIVE_FILES = {"spec.md", "review.md", "draft.md", "report.md"}
 
 DANGEROUS_PATTERNS = (
     r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b\s+(?:/(?:\s|$|\*)|~(?:/|\s|$)|\$HOME(?:/|\s|$)|/\*)",
@@ -60,7 +83,7 @@ ROLES: dict[str, dict[str, Any]] = {
 
 CHAIN_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
-REDIRECT_RE = re.compile(r"(?:^|\s)(?:[0-9]*)(>>?)\s*([^\s;&|=<>]+)")
+REDIRECT_RE = re.compile(r"(?:^|\s)(?:[0-9]*)(>>?)\s*([^\s;&|=<>()]+)")
 
 CTX_WARN_BYTES, CTX_HANDOFF_BYTES = 600_000, 1_000_000
 CTX_WARN_LINES, CTX_HANDOFF_LINES = 400, 650
@@ -118,24 +141,62 @@ def normalize_payload(raw: dict[str, Any]) -> dict[str, Any]:
 
 # A session says what it is with a short token on a line of its own in a prompt ("you are concierge" -> urc).
 ROLE_TOKENS = {"urc": "concierge", "urs": "side", "urw": "worker", "urg": "git"}
-ROLE_TOKEN_RE = re.compile(r"^[ \t>*`-]*/?(" + "|".join(ROLE_TOKENS) + r")[ \t`*]*$", re.I | re.M)  # typed bare or as a /command
+ROLE_TOKEN_RE = re.compile(r"^[ \t>*`-]*[/$]?(" + "|".join(ROLE_TOKENS) + r")[ \t`*]*$", re.I | re.M)  # bare, /command or $skill
+
+
+def _own_ids(payload: dict[str, Any]) -> list[str]:
+    """IDs that belong to this very session and to nothing it starts."""
+    ids = (str(payload.get("conversationId") or "").strip(), str(payload.get("session_id") or "").strip())
+    return [i for i in ids if i]
+
+
+def _orca_ids() -> list[str]:
+    """Orca's IDs for the tab. Every process started under the tab inherits them, so they do not identify a session."""
+    ids = (os.environ.get("ORCA_AGENT_SESSION_ID", "").strip(), os.environ.get("ORCA_PANE_KEY", "").strip())
+    return [i for i in ids if i]
 
 
 def _session_keys(payload: dict[str, Any]) -> list[str]:
-    keys = (
-        os.environ.get("ORCA_AGENT_SESSION_ID", "").strip(),
-        os.environ.get("ORCA_PANE_KEY", "").strip(),
-        str(payload.get("conversationId") or "").strip(),
-        str(payload.get("session_id") or "").strip(),
-    )
-    return [k for k in keys if k]
+    """Keys to look a session's role up by.
+
+    An agent's own session ID comes first and, when there is one, alone: a test or product code that starts
+    another agent CLI from inside this session passes Orca's IDs on to it, and that child is not a factory
+    session. Orca's IDs are used only when the agent gives no ID of its own.
+    """
+    return _own_ids(payload) or _orca_ids()
 
 
-def _agent_scratch_dirs(payload: dict[str, Any]) -> list[str]:
-    """Each agent's own scratch area: Antigravity's conversation artifact dir, Claude Code's per-user temp root."""
+def _factory_tmp_dir(main_repo: Optional[str]) -> Optional[str]:
+    """Per-repo ephemeral scratch area under `/tmp/factory/<repo>` (disposable messages, specs, trial scripts/data)."""
+    if not main_repo:
+        return None
+    return os.path.realpath(os.path.join("/tmp/factory", Path(main_repo).name))
+
+
+def _is_allowed_work_file(resolved: str, work_dir: str) -> bool:
+    """Only well-defined factory working files belong in `workDir`; everything disposable goes to `/tmp/factory/<repo>/`."""
+    try:
+        rel = os.path.relpath(resolved, os.path.realpath(work_dir))
+    except ValueError:
+        return False
+    parts = Path(rel).parts
+    if len(parts) == 1:
+        return parts[0] in WORK_ROOT_FILES
+    if len(parts) == 2 and parts[0] == "decisions":
+        return parts[1].endswith(".md") and not parts[1].startswith(".")
+    if len(parts) == 3 and parts[0] == "active":
+        return bool(parts[1]) and not parts[1].startswith(".") and parts[2] in WORK_ACTIVE_FILES
+    return False
+
+
+def _agent_scratch_dirs(payload: dict[str, Any], main_repo: Optional[str] = None) -> list[str]:
+    """Each agent's own scratch area plus the repo's `/tmp/factory/<repo>` ephemeral dir."""
     dirs = [os.path.realpath(payload["artifactDirectoryPath"])] if payload.get("artifactDirectoryPath") else []
     if hasattr(os, "getuid"):
         dirs.append(os.path.realpath(f"/tmp/claude-{os.getuid()}"))
+    tmp_dir = _factory_tmp_dir(main_repo)
+    if tmp_dir:
+        dirs.append(tmp_dir)
     return dirs
 
 
@@ -161,19 +222,23 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(r, str) and r.lower() in ROLES:
                     session_role = r.lower()
                     break
+        if session_role is None:
+            # A resident session registered by hand (`factory-git register-session`) is known only by Orca's ID.
+            for sid in _orca_ids():
+                entry = sessions.get(sid)
+                if isinstance(entry, dict) and "registeredAt" in entry and "declaredAt" not in entry and str(entry.get("role", "")).lower() in ROLES:
+                    session_role = str(entry["role"]).lower()
+                    break
 
     env_role = os.environ.get("FACTORY_ROLE", "").strip().lower()
     if env_role in ROLES:
         role = env_role
     elif session_role in ROLES:
         role = session_role
-    elif marker and str(marker.get("role", "")).lower() in ROLES:
-        role = str(marker["role"]).lower()
-        if role == "concierge":
-            # The main checkout hosts many kinds of sessions. One is the concierge only when it says so (`urc`);
-            # an undeclared session there is plain work with no role restrictions.
-            role = "unassigned"
     else:
+        # A role comes only from the session saying what it is (`urc` / `urs` / `urg` / `urw`). The folder does
+        # not give one: main checkouts host many kinds of sessions, and in a worktree the product's own code and
+        # tests start agent CLIs (an LLM call through `codex`, `claude -p`, `agy -p`) that are not factory workers.
         role = "unassigned"
 
     allowed_root = (
@@ -200,11 +265,12 @@ def resolve_context(payload: dict[str, Any]) -> dict[str, Any]:
         "sessions_file": str(fdir / "sessions.json") if fdir else None,
         "work_dir": work_dir,
         "work_dir_configured": bool(work_rel),
+        "tmp_dir": f"/tmp/factory/{Path(main_repo).name}" if main_repo else None,
         "enabled": bool(cfg_file or role != "unassigned"),
         "role": role,
         "mode": mode,
         "allowed_root": os.path.realpath(allowed_root) if allowed_root else None,
-        "scratch_dirs": _agent_scratch_dirs(payload),
+        "scratch_dirs": _agent_scratch_dirs(payload, main_repo),
         "factory_root": factory_root,
         "main_repo": main_repo,
         "checks": checks,
@@ -219,6 +285,46 @@ def _target_paths(args: dict[str, Any]) -> list[str]:
         for k in ("Path", "path", "TargetFile", "file_path", "filePath", "AbsolutePath")
         if isinstance(args.get(k), str) and args[k].strip()
     ]
+
+
+ENGINE_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+
+def _git_out(cwd: str, *args: str) -> Optional[str]:
+    try:
+        res = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def _needs_a_worker(resolved: str, ctx: dict[str, Any]) -> Optional[str]:
+    """Why this path is not the concierge's to edit, or None when it is.
+
+    Off limits: the factory's own code, and files a factory repo tracks (or would track) in its main
+    checkout or any of its worktrees. A nested repo of its own, an ignored file or a path outside every
+    factory repo is not product source.
+    """
+    if _is_within(resolved, ENGINE_ROOT):
+        return "工場そのもののファイルは、工場を保守するセッションが直す"
+    probe = os.path.dirname(resolved)
+    while probe and not os.path.isdir(probe):
+        probe = os.path.dirname(probe)
+    top = _git_out(probe, "rev-parse", "--show-toplevel") if probe else None
+    if not top:
+        return None  # not inside any git repo
+    common = _git_out(top, "rev-parse", "--path-format=absolute", "--git-common-dir") or ""
+    main_checkout = os.path.dirname(os.path.realpath(common)) if common else top
+    if not os.path.isfile(os.path.join(main_checkout, "factory.json")):
+        return None  # a repo the factory does not manage (e.g. a local records repo)
+    try:
+        ignored = subprocess.run(["git", "-C", top, "check-ignore", "-q", resolved], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ignored = False
+    if ignored:
+        return None
+    mine = os.path.realpath(main_checkout) == os.path.realpath(ctx.get("main_repo") or ctx["factory_root"])
+    return "リポが追跡するソースは、ワーカー・レビュー・コミットを通す" if mine else "ほかの工場リポのソースは、そのリポの窓口の担当"
 
 
 def _check_write_path(raw_path: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
@@ -236,21 +342,55 @@ def _check_write_path(raw_path: str, ctx: dict[str, Any]) -> Optional[tuple[str,
     if any(_is_within(resolved, d) for d in ctx.get("scratch_dirs") or []):
         return None
 
-    # Every role may write work documents into the configured work folder
+    # `.factory/` holds the factory's state. Once documents have their own folder, the only file a session
+    # writes there is the repo's own rules; everything else in it is written by `factory-git` and the hook.
+    if ctx.get("work_dir_configured"):
+        for root in {ctx.get("factory_root"), ctx.get("main_repo")} - {None}:
+            fdir = os.path.realpath(os.path.join(root, ".factory"))
+            if _is_within(resolved, fdir):
+                if resolved == os.path.join(os.path.realpath(os.path.join(ctx.get("main_repo") or root, ".factory")), REPO_RULES):
+                    return None
+                return (
+                    "RBAC",
+                    f"[RBAC:{role}] `.factory/` は工場の状態ファイル専用で、書き込めない（{resolved}）。"
+                    f"Alternative: 書類（spec・調査・レビュー・引き継ぎ）は作業フォルダ `{ctx['work_dir']}` に書く。"
+                    f"このリポにしかない決まりだけは `.factory/{REPO_RULES}` に書ける。",
+                )
+
+    # Every role may write well-defined factory documents into the configured work folder;
+    # anything else (disposable git messages, launcher specs, trial scripts, raw JSON/HTML) belongs in `/tmp/factory/<repo>/`.
     if ctx.get("work_dir_configured") and _is_within(resolved, ctx["work_dir"]):
-        return None
+        if role == "unassigned" or _is_allowed_work_file(resolved, ctx["work_dir"]):
+            return None
+        tmp_hint = ctx.get("tmp_dir") or "/tmp/factory"
+        return (
+            "RBAC",
+            f"[RBAC:{role}] 作業フォルダ `{ctx['work_dir']}` に置けるのは決まった工場ファイルだけ（{resolved}）。"
+            f"Alternative: 置いてよいのは `handoff.md`、`share-deploy.md`、`decisions/<主題>.md`、`active/<task>/{{spec,review,draft,report}}.md` のみ。"
+            f"Git 依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML は一時置き場 `{tmp_hint}` に書く。",
+        )
 
     if spec["worktree_bound"] and ctx["allowed_root"]:
         if not _is_within(resolved, ctx["allowed_root"]):
             return ("RBAC", f"[RBAC:{role}] Path outside assigned worktree: {resolved}. Alternative: edit only files under {ctx['allowed_root']}.")
 
+    if role == "concierge" and ctx["factory_root"] and not _is_within(resolved, os.path.join(ctx["factory_root"], ".factory")):
+        # The concierge is kept away from what must go through a worker, review and commit: the repo's own
+        # source. Everything else (local records, notes git ignores, shared files outside the repo) it edits itself.
+        why = _needs_a_worker(resolved, ctx)
+        if why:
+            return ("RBAC", f"[RBAC:concierge] {why}（{resolved}）。Alternative: 実装はワーカーに渡す（`factory-git start`）。リポが追跡していないファイルと、リポの外のファイルは窓口が自分で編集できる。")
+        return None
+
     if spec["factory_only_write"] and ctx["factory_root"]:
         if not _is_within(resolved, os.path.join(ctx["factory_root"], ".factory")):
             alt = (
-                "Write specs/notes under `.factory/` and delegate coding to a worker via `factory-git start`."
+                "Write specs/notes in the work folder and delegate coding to a worker via `factory-git start`."
                 if role == "concierge"
-                else "Write notes/specs only under `.factory/`."
+                else "Write notes/specs only in the work folder."
             )
+            if ctx.get("work_dir_configured"):
+                alt += f" Work folder: {ctx['work_dir']}"
             return ("RBAC", f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). Alternative: {alt}")
 
     return None
@@ -351,11 +491,72 @@ def _strip_quoted_literals(seg: str) -> str:
     return "".join(out)
 
 
+HEREDOC_DELIM_RE = re.compile(r"(-?)\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([^\s;&|()<>]+)|([A-Za-z_][A-Za-z0-9_.-]*))")
+
+
+def _heredoc_delims_on_line(line: str) -> list[tuple[str, bool]]:
+    """Find unquoted `<<DELIM` / `<<-DELIM` heredoc openers on a single shell line (skipping `<<<` herestrings)."""
+    found: list[tuple[str, bool]] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and line[i : i + 2] == "<<" and line[i : i + 3] != "<<<":
+            m = HEREDOC_DELIM_RE.match(line, i + 2)
+            if m:
+                delim = next((g for g in m.groups()[1:] if g), "")
+                if delim:
+                    found.append((delim, m.group(1) == "-"))
+                    i = m.end()
+                    continue
+        i += 1
+    return found
+
+
+def _strip_heredoc_bodies(cmd: str) -> str:
+    """Remove heredoc body lines while keeping command lines (and any `> target` on them) intact."""
+    if "<<" not in cmd:
+        return cmd
+    out: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    for line in cmd.splitlines(keepends=True):
+        if pending:
+            delim, strip_tabs = pending[0]
+            body_line = line.rstrip("\r\n")
+            if strip_tabs:
+                body_line = body_line.lstrip("\t")
+            if body_line == delim:
+                pending.pop(0)
+            continue
+        out.append(line)
+        pending.extend(_heredoc_delims_on_line(line))
+    return "".join(out)
+
+
 def _command_segments(cmd: str) -> list[str]:
     out: list[str] = []
     queue = [cmd]
     while queue:
-        cur = queue.pop(0)
+        cur = _strip_heredoc_bodies(queue.pop(0))
         for m in SUBSHELL_RE.finditer(cur):
             inner = m.group(1) or m.group(2)
             if inner:
@@ -405,6 +606,19 @@ def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
     if sub == "branch":
         return all(t in GIT_BRANCH_READONLY_FLAGS for t in rest)
     return False
+
+
+ASSIGN_RE = re.compile(r"(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+
+
+def _expand_vars(target: str, cmd: str) -> str:
+    """Expand `$NAME` / `${NAME}` in a redirect target from assignments in the same command, then the environment."""
+    if "$" not in target:
+        return target
+    known = {**os.environ, **{m.group(1): m.group(2).strip("\"'") for m in ASSIGN_RE.finditer(cmd)}}
+    for _ in range(3):  # assignments may refer to each other (P=$S/probe)
+        target = re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", lambda m: known.get(m.group(1), m.group(0)), target)
+    return target
 
 
 def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
@@ -461,7 +675,9 @@ def _check_shell(cmd: str, ctx: dict[str, Any]) -> Optional[tuple[str, str]]:
                 )
 
         for m in REDIRECT_RE.finditer(_strip_quoted_literals(seg)):
-            target = m.group(2).strip("'\"")
+            target = _expand_vars(m.group(2).strip("'\""), cmd)
+            if "$" in target:
+                continue  # a variable the hook cannot resolve: its target is unknown, so it is not judged
             if target in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "&1", "&2") or target.startswith("/dev/fd/") or target.endswith(":"):
                 continue
             err = _check_write_path(target, ctx)
@@ -589,9 +805,9 @@ def handle_pre_invocation(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[
                 )
                 if not suppress:
                     if level == "handoff":
-                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context threshold exceeded ({size:,}B / {lines} steps). Write current state to `.factory/handoff.md` and run `/compact` or hand off to a fresh session."
+                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context threshold exceeded ({size:,}B / {lines} steps). Rewrite the work folder's `handoff.md` (current state only, one screen) and run `/compact` or hand off to a fresh session."
                     else:
-                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context growing ({size:,}B / {lines} steps). Offload side tasks and keep `.factory/handoff.md` ready."
+                        msg = f"[CONTEXT-GUARD:{ctx['role']}] Context growing ({size:,}B / {lines} steps). Offload side tasks and keep the work folder's `handoff.md` current."
                     inject.append({"systemMessage": {"systemMessage": msg}})
                     if state_path:
                         try:
@@ -644,13 +860,36 @@ def handle_role_declaration(payload: dict[str, Any], ctx: dict[str, Any]) -> lis
     current = sessions.get(keys[0])
     if (current.get("role") if isinstance(current, dict) else current) == role:
         return []
-    for k in keys:
-        sessions[k] = {**(sessions[k] if isinstance(sessions.get(k), dict) else {}), "role": role, "declaredAt": _now()}
+    orca = (_orca_ids() or [""])[0]
+    for k in dict.fromkeys(keys + _orca_ids()):  # Orca's IDs too: `factory-git` commands know the session by them
+        sessions[k] = {**(sessions[k] if isinstance(sessions.get(k), dict) else {}), "role": role, "orca": orca, "declaredAt": _now()}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(sessions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except OSError:
         return []
+    if role == "git" and orca:
+        # `worker-start` returns a `structworker_*` handle, not `orcaSessionId`. The git session itself knows
+        # its true Orca session ID, so record it in `git-agent.json` and rename the tab here.
+        ga_path = path.parent / "git-agent.json"
+        existing = _load_json(ga_path) or {}
+        if existing.get("dispatchId") and not existing.get("orcaSessionId"):
+            updated = {**existing, "role": "git", "sessionId": orca, "orcaSessionId": orca}
+            if existing.get("sessionId") and existing.get("sessionId") != orca and not existing.get("terminalId"):
+                updated["terminalId"] = existing["sessionId"]
+            try:
+                ga_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                sessions[orca] = {**(sessions.get(orca) if isinstance(sessions.get(orca), dict) else {}), "dispatchId": existing["dispatchId"], "orcaSessionId": orca}
+                path.write_text(json.dumps(sessions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        orca_bin = shutil.which("orca") if os.environ.get("FACTORY_ORCA_LIVE") != "0" else None
+        repo_name = Path(ctx.get("main_repo") or ctx.get("factory_root") or path.parent.parent).name
+        if orca_bin and repo_name:
+            try:
+                subprocess.run([orca_bin, "chat", "rename", "--session", orca, "--name", f"Git 常駐 {repo_name}", "--json"], capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
     guide = handle_session_start({**ctx, "role": role}).get("injectSteps", [])
     return [f"このセッションの役割は `{role}` として登録された。"] + [g["systemMessage"]["systemMessage"] for g in guide]
 
@@ -683,7 +922,7 @@ def handle_stop(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_session_start(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Inject shared role guide (`software-factory/roles/<role>.md`) + local repo guide (`.factory/<role>-guide.md`)."""
+    """Inject the shared role guide (`software-factory/roles/<role>.md`) and this repo's own rules (`.factory/project-rule.md`)."""
     parts: list[str] = []
     shared_guide = Path(__file__).resolve().parent.parent / "roles" / f"{ctx['role']}.md"
     if shared_guide.is_file():
@@ -693,24 +932,38 @@ def handle_session_start(ctx: dict[str, Any]) -> dict[str, Any]:
                 parts.append(txt)
         except OSError:
             pass
-    if ctx["factory_root"]:
-        fdir = Path(ctx["factory_root"]) / ".factory"
-        for fname in (f"{ctx['role']}-guide.md", "role-guide.md"):
-            p = fdir / fname
-            if p.is_file():
-                try:
-                    txt = p.read_text(encoding="utf-8").strip()
-                    if txt:
-                        parts.append(txt)
-                        break
-                except OSError:
-                    pass
+    # How to write for the reader is the same for every role, so it lives in one file next to the role guides.
+    reply = Path(__file__).resolve().parent.parent / "roles" / "reply.md"
+    if parts and reply.is_file():
+        try:
+            parts.append(reply.read_text(encoding="utf-8").strip())
+        except OSError:
+            pass
+
+    # Rules that hold only in this repo live in one file in the main checkout, whatever the role. It is
+    # named for what it holds: a file called "<role>-guide" invited copies of the shared guide, which then
+    # went stale when the shared guide changed.
+    repo_root = ctx.get("main_repo") or ctx.get("factory_root")
+    if parts and repo_root:
+        p = Path(repo_root) / ".factory" / "project-rule.md"
+        try:
+            txt = p.read_text(encoding="utf-8").strip() if p.is_file() else ""
+        except OSError:
+            txt = ""
+        if txt:
+            parts.append("## このリポだけの決まり（上の共通の手引きと食い違うときは、こちらを優先する）\n\n" + txt)
     if not parts:
         return {}
     if ctx.get("work_dir"):
-        note = f"作業フォルダ（spec・調査・レビュー・下書き・引き継ぎの置き場）：`{ctx['work_dir']}`"
         if ctx.get("work_dir_configured"):
-            note += "\n`.factory/` は工場の状態ファイル専用で、書類は置かない。"
+            tmp_hint = ctx.get("tmp_dir") or "/tmp/factory"
+            note = (
+                f"作業フォルダ：`{ctx['work_dir']}`（置いてよいのは `handoff.md`、`share-deploy.md`、`decisions/<主題>.md`、`active/<task>/{{spec,review,draft,report}}.md` のみ）\n"
+                f"一時置き場：`{tmp_hint}`（Git 常駐への依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
+                "`.factory/` は工場の状態ファイル専用で、書類は置かない（このリポだけの決まり `.factory/project-rule.md` のみ可）。"
+            )
+        else:
+            note = f"作業フォルダ（spec・調査・レビュー・下書き・引き継ぎの置き場）：`{ctx['work_dir']}`"
         parts.append(note)
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n---\n\n".join(parts)}}]}
 

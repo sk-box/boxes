@@ -130,6 +130,7 @@ class TestMinimalFactory(unittest.TestCase):
         # worker: edits inside worktree only, blocks git/gh/outside/tamper (incl. Claude payload)
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-1", "--title", "Mul"]).stdout)
         wt = Path(t["worktreePath"])
+        _declare(wt, "urw")  # a worker is a worker because it says so, not because of the folder
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "edit_file", "args": {"Path": str(wt / "app.py")}}})["decision"], "allow")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "write_file", "args": {"Path": str(wt / ".factory/role.json")}}})["decision"], "deny")
@@ -138,8 +139,8 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual(claude_deny["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertTrue((wt / ".claude" / "settings.local.json").is_file())
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status && git diff"}}})["decision"], "allow")
-        # Regression: read-only git (worktree list, ls-tree, branch --show-current) and artifactDirectoryPath writes must be allowed
-        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git worktree list && git ls-tree -r HEAD && git branch --show-current"}}})["decision"], "allow")
+        # Regression: read-only git (worktree list, ls-tree, branch --show-current, merge-base) and artifactDirectoryPath writes must be allowed
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git worktree list && git ls-tree -r HEAD && git branch --show-current && git merge-base main HEAD"}}})["decision"], "allow")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(wt), "toolCall": {"name": "run_command", "args": {"CommandLine": "git branch new-branch"}}})["decision"], "deny")
         art_dir = self.base / "brain" / "conv-1"
         art_dir.mkdir(parents=True)
@@ -155,7 +156,7 @@ class TestMinimalFactory(unittest.TestCase):
             "deny",
         )
         self.assertEqual(
-            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}}}, {"ORCA_AGENT_SESSION_ID": "orca-git-sess-1"})["decision"],
+            _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}}, "session_id": "git-own-id"}, {"ORCA_AGENT_SESSION_ID": "orca-git-sess-1"})["decision"],
             "allow",
         )
         # Regression: workers MUST be able to report completion / ask questions back to concierge
@@ -171,6 +172,7 @@ class TestMinimalFactory(unittest.TestCase):
     def test_audit_mode_context_guard_and_stop_gate(self) -> None:
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-2", "--title", "Gates"]).stdout)
         wt = Path(t["worktreePath"])
+        _declare(wt, "urw")  # a worker is a worker because it says so, not because of the folder
 
         # Stop gate rejects failing test, accepts after fix
         (wt / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
@@ -200,6 +202,7 @@ class TestMinimalFactory(unittest.TestCase):
     def test_e2e_start_edit_finish_merge_cleanup(self) -> None:
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-3", "--title", "Add mul"]).stdout)
         wt = Path(t["worktreePath"])
+        _declare(wt, "urw")  # a worker is a worker because it says so, not because of the folder
         (wt / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
 
         # 1. finish runs checks and commits on branch while keeping worktree open for review
@@ -237,11 +240,14 @@ class TestMinimalFactory(unittest.TestCase):
         # git status MUST stay completely clean (zero untracked factory files)
         self.assertEqual(_git(["status", "--short"], team).stdout.strip(), "")
 
-        # SessionStart injects shared role guide + local untracked concierge-guide.md
-        (team / ".factory" / "concierge-guide.md").write_text("TEAM GUIDE", encoding="utf-8")
+        # SessionStart injects the shared role guide + this repo's own rules (local, untracked)
+        (team / ".factory" / "project-rule.md").write_text("TEAM GUIDE", encoding="utf-8")
         ss = _hook("SessionStart", {"cwd": str(team)})
         ss_msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("TEAM GUIDE", ss_msg)
+        # every role gets the same writing principles, between its role guide and the repo's own rules
+        self.assertLess(ss_msg.index("# 窓口（concierge）"), ss_msg.index("# 伝え方（全役割共通）"))
+        self.assertLess(ss_msg.index("# 伝え方（全役割共通）"), ss_msg.index("TEAM GUIDE"))
         self.assertIn("share-deploy.md", ss_msg)
 
         # A Claude Code session gets the same guide, in Claude's SessionStart output shape
@@ -261,6 +267,7 @@ class TestMinimalFactory(unittest.TestCase):
         t = json.loads(_fgit(["start", "--repo", str(team), "--task", "560", "--title", "fix auth"]).stdout)
         self.assertEqual(t["branch"], "sk-box/560-fix-auth")
         wt = Path(t["worktreePath"])
+        _declare(wt, "urw")  # a worker is a worker because it says so, not because of the folder
 
         # Claude local hooks include SessionStart, and rewriting them keeps other local settings
         cc_file = wt / ".claude" / "settings.local.json"
@@ -284,6 +291,7 @@ class TestMinimalFactory(unittest.TestCase):
         """The main repo and a worktree get the same hook wiring for Antigravity and Claude, and the hook decides the same."""
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-9", "--title", "parity"]).stdout)
         wt = Path(t["worktreePath"])
+        _declare(wt, "urw")  # a worker is a worker because it says so, not because of the folder
         for place in (self.repo, wt):
             agy = json.loads((place / ".agents" / "hooks.json").read_text(encoding="utf-8"))["software-factory"]
             claude_cfg = json.loads((place / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
@@ -332,7 +340,9 @@ class TestMinimalFactory(unittest.TestCase):
 
         # a spawned session carries its token inside a longer spec; a word that merely contains it does not count
         spec = "You are a dispatched worker.\n=== TASK ===\nurs\n主題：ナレッジの定義"
-        self.assertIn("横道（side）", _declare(self.repo, spec, "tab-2")["hookSpecificOutput"]["additionalContext"])
+        side_ctx = _declare(self.repo, spec, "tab-2")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("横道（side）", side_ctx)
+        self.assertIn("# 伝え方（全役割共通）", side_ctx)
         self.assertEqual(_declare(self.repo, "please check the urc value in ours", "tab-3"), {})
 
         # Antigravity has no prompt in the hook input; the token is read from its transcript
@@ -354,6 +364,130 @@ class TestMinimalFactory(unittest.TestCase):
         self.assertEqual({k: v["role"] for k, v in json.loads(sessions.read_text(encoding="utf-8")).items()}, {"new-tab": "concierge"})
         self.assertIsNone(json.loads(_fgit(["git-agent", "--repo", str(self.repo)]).stdout)["gitAgent"])
 
+    def test_concierge_edits_everything_but_product_source(self) -> None:
+        write = lambda path: _hook("PreToolUse", {"cwd": str(self.repo), "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": str(path)}})
+        denied = lambda r: r.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-5", "--title", "src"]).stdout)
+        (self.repo / ".gitignore").write_text((self.repo / ".gitignore").read_text(encoding="utf-8") + "records/\n", encoding="utf-8")
+        records = self.base / "records-repo"
+        records.mkdir()
+        _git(["init", "-b", "main"], records)
+
+        # product source goes through a worker: tracked files, new files the repo would track, any worktree, the factory itself
+        self.assertTrue(denied(write(self.repo / "app.py")))
+        self.assertTrue(denied(write(self.repo / "new_module.py")))
+        self.assertTrue(denied(write(Path(t["worktreePath"]) / "app.py")))
+        self.assertTrue(denied(write(ROOT / "roles" / "concierge.md")))
+        # everything else is the concierge's own to edit on the spot
+        self.assertFalse(denied(write(self.repo / "records" / "sent-log.txt")))  # ignored by the repo
+        self.assertFalse(denied(write(records / "customers.txt")))  # a separate repo the factory does not manage
+        self.assertFalse(denied(write(self.base / "shared-skill" / "SKILL.md")))  # outside every repo
+
+    def test_delete_branch_only_when_nothing_is_lost(self) -> None:
+        delete = lambda name, *extra: _fgit(["delete-branch", "--repo", str(self.repo), "--branch", name, *extra], check=False)
+
+        # squash-merged: the same change is on main as a different commit, so `git branch -d` would refuse
+        _git(["checkout", "-q", "-b", "squashed"], self.repo)
+        (self.repo / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n", encoding="utf-8")
+        _git(["commit", "-qam", "add sub"], self.repo)
+        _git(["checkout", "-q", "main"], self.repo)
+        _git(["merge", "-q", "--squash", "squashed"], self.repo)
+        _git(["commit", "-qm", "add sub (squashed)"], self.repo)
+        self.assertNotEqual(subprocess.run(["git", "branch", "-d", "squashed"], cwd=self.repo, capture_output=True).returncode, 0)
+        self.assertTrue(json.loads(delete("squashed").stdout)["deleted"])
+
+        # unmerged work: refused, with what would be lost; deleted only on an explicit discard
+        _git(["checkout", "-q", "-b", "abandoned"], self.repo)
+        (self.repo / "draft.py").write_text("x = 1\n", encoding="utf-8")
+        _git(["add", "draft.py"], self.repo)
+        _git(["commit", "-qm", "draft"], self.repo)
+        _git(["checkout", "-q", "main"], self.repo)
+        refused = delete("abandoned")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(json.loads(refused.stdout)["wouldLose"]["filesThatDifferFromBase"], ["draft.py"])
+        self.assertIn("abandoned", _git(["branch", "--list"], self.repo).stdout)
+        self.assertTrue(json.loads(delete("abandoned", "--discard").stdout)["deleted"])
+        # the base branch itself is never deleted
+        self.assertNotEqual(delete("main").returncode, 0)
+
+    def test_agent_clis_started_by_product_code_are_not_factory_sessions(self) -> None:
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-7", "--title", "llm"]).stdout)
+        wt = Path(t["worktreePath"])
+        worker_env = {"ORCA_AGENT_SESSION_ID": "orca-tab-of-the-worker"}
+        said = _hook("UserPromptSubmit", {"cwd": str(wt), "hook_event_name": "UserPromptSubmit", "session_id": "worker-own", "prompt": "urw"}, worker_env)
+        self.assertIn("ワーカー（worker）", said["hookSpecificOutput"]["additionalContext"])
+        (wt / "test_app.py").write_text("raise SystemExit(1)\n", encoding="utf-8")  # checks now fail
+
+        # the worker itself is held to the checks when it stops
+        self.assertEqual(_hook("Stop", {"cwd": str(wt), "hook_event_name": "Stop", "session_id": "worker-own"}, worker_env)["decision"], "block")
+        # a test or the product's own code calls an LLM through an agent CLI: same folder, same Orca tab, another session.
+        # It gets no role guide, is not held to the checks, and is not restricted.
+        child = lambda event, **extra: _hook(event, {"cwd": str(wt), "hook_event_name": event, "session_id": "llm-call-from-a-test", **extra}, worker_env)
+        self.assertEqual(child("SessionStart", source="startup"), {})
+        self.assertEqual(child("UserPromptSubmit", prompt="次の記録から事実を JSON で返して"), {})
+        self.assertEqual(child("Stop"), {})
+        self.assertEqual(child("PreToolUse", tool_name="Write", tool_input={"file_path": str(self.repo / "app.py")}), {})
+
+    def test_redirect_to_a_variable_path_is_resolved(self) -> None:
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-8", "--title", "probe"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw")
+        bash = lambda cmd: _hook("PreToolUse", {"cwd": str(wt), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}})
+        scratch = os.path.realpath(f"/tmp/claude-{os.getuid()}") + "/p/s/scratchpad"
+        self.assertEqual(bash(f"S={scratch}; P=$S/probe; echo x > $P/checks.log"), {})  # resolves to the scratch area
+        self.assertEqual(bash(f"O={self.repo}; echo x > $O/app.py")["hookSpecificOutput"]["permissionDecision"], "deny")  # resolves outside the worktree
+        self.assertEqual(bash("echo x > $UNKNOWN_FACTORY_TEST_VAR/out.log"), {})  # cannot be resolved: not judged
+
+    def test_heredoc_bodies_and_subshell_dev_null_are_not_false_redirections(self) -> None:
+        bash = lambda cmd, role_env=None: _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}},
+            role_env,
+        )
+        # Markdown blockquotes inside heredocs (top-level or inside $(...)) must not be treated as `> target`
+        self.assertEqual(bash("cat <<'EOF' > .factory/note.md\n> STEP 1\n> できた\nEOF"), {})
+        self.assertEqual(bash('orca orchestration send --to dispatch:ctx_1 --subject hi --body "$(cat <<\'EOF\'\n> できた\nEOF\n)"'), {})
+        # A real redirect on the heredoc header line to a forbidden file is STILL blocked
+        self.assertEqual(bash("cat <<'EOF' > app.py\nhello\nEOF")["hookSpecificOutput"]["permissionDecision"], "deny")
+        # Subshell redirects to /dev/null must not capture the closing `)` as `/dev/null)` or `/dev/null))`
+        self.assertEqual(bash("echo $(git status 2>/dev/null)", {"FACTORY_ROLE": "git"}), {})
+        self.assertEqual(bash("((git status 2>/dev/null))", {"FACTORY_ROLE": "git"}), {})
+        # Real write inside a subshell is STILL blocked
+        self.assertEqual(bash("(echo x > app.py)")["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_git_agent_resolves_true_orca_session_id_in_either_order(self) -> None:
+        sys.path.insert(0, str(ROOT / "git_ops"))
+        import factory_git as fg
+
+        # Order 1: `urg` declares first (knowing its true ORCA_AGENT_SESSION_ID), then concierge registers with a structworker handle
+        _hook(
+            "UserPromptSubmit",
+            {"cwd": str(self.repo), "hook_event_name": "UserPromptSubmit", "session_id": "claude-git-1", "prompt": "urg"},
+            {"ORCA_AGENT_SESSION_ID": "orca-git-real-1", "FACTORY_ORCA_LIVE": "0"},
+        )
+        sessions = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            fg._resolve_git_orca_session_id(sessions, "structworker-uuid-1", "ctx_1", {"orca-git-real-1"}),
+            "orca-git-real-1",
+        )
+        # Once claimed by ctx_1, a newer dispatch (ctx_2) whose `urg` has not declared yet must NOT steal orca-git-real-1
+        sessions["orca-git-real-1"]["dispatchId"] = "ctx_1"
+        self.assertIsNone(fg._resolve_git_orca_session_id(sessions, "structworker-uuid-2", "ctx_2", {"orca-git-real-1"}))
+
+        # Order 2: concierge registers first (with structworker handle), then `urg` declares and backfills `orcaSessionId`
+        ga_path = self.repo / ".factory" / "git-agent.json"
+        ga_path.write_text(json.dumps({"role": "git", "dispatchId": "ctx_2", "sessionId": "structworker-uuid-2"}), encoding="utf-8")
+        _hook(
+            "UserPromptSubmit",
+            {"cwd": str(self.repo), "hook_event_name": "UserPromptSubmit", "session_id": "claude-git-2", "prompt": "urg"},
+            {"ORCA_AGENT_SESSION_ID": "orca-git-real-2", "FACTORY_ORCA_LIVE": "0"},
+        )
+        ga = json.loads(ga_path.read_text(encoding="utf-8"))
+        self.assertEqual(ga["dispatchId"], "ctx_2")
+        self.assertEqual(ga["sessionId"], "orca-git-real-2")
+        self.assertEqual(ga["orcaSessionId"], "orca-git-real-2")
+        self.assertEqual(ga["terminalId"], "structworker-uuid-2")
+
     def test_work_documents_go_to_the_configured_folder(self) -> None:
         cfg_path = self.repo / "factory.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -364,15 +498,47 @@ class TestMinimalFactory(unittest.TestCase):
         def write(cwd: Path, path: str) -> dict:
             return _hook("PreToolUse", {"cwd": str(cwd), "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
 
-        # concierge: work folder is writable, source still is not
-        self.assertEqual(write(self.repo, f"{work}/T-1/spec.md"), {})
+        # concierge: only fixed factory work files are writable inside workDir; arbitrary/disposable files go to /tmp/factory/<repo>
+        deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
+        self.assertEqual(write(self.repo, f"{work}/handoff.md"), {})
+        self.assertEqual(write(self.repo, f"{work}/share-deploy.md"), {})
+        self.assertEqual(write(self.repo, f"{work}/decisions/auth.md"), {})
+        self.assertEqual(write(self.repo, f"{work}/active/T-1/spec.md"), {})
+        self.assertEqual(write(self.repo, f"{work}/active/T-1/draft.md"), {})
+        self.assertEqual(write(self.repo, f"{work}/active/T-1/report.md"), {})
+        self.assertEqual(deny(write(self.repo, f"{work}/T-1/spec.md")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/git-finish2.md")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/run-trial.ts")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/random.json")), "deny")
+        self.assertEqual(write(self.repo, f"/tmp/factory/{self.repo.name}/git-finish.md"), {})
+        self.assertEqual(write(self.repo, f"/tmp/factory/{self.repo.name}/run-trial.ts"), {})
         self.assertEqual(write(self.repo, str(self.repo / "app.py"))["hookSpecificOutput"]["permissionDecision"], "deny")
-        # a worker or reviewer in a worktree writes its report to the same folder in the main repo
+        # `.factory/` is the factory's state: the only file a session may write there is the repo's own rules
+        self.assertEqual(deny(write(self.repo, str(self.repo / ".factory" / "handoff.md"))), "deny")
+        self.assertEqual(deny(write(self.repo, str(self.repo / ".factory" / "tasks.json"))), "deny")
+        self.assertEqual(write(self.repo, str(self.repo / ".factory" / "project-rule.md")), {})
+        # a worker or reviewer in a worktree writes its report to active/<task>/review.md, and disposable scratch to /tmp/factory/<repo>
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-1", "--title", "docs"]).stdout)
-        self.assertEqual(write(Path(t["worktreePath"]), f"{work}/T-1/review.md"), {})
-        # every session is told where the folder is
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw")  # a worker is a worker because it says so, not because of the folder
+        self.assertEqual(write(wt, f"{work}/active/T-1/review.md"), {})
+        self.assertEqual(write(wt, f"/tmp/factory/{self.repo.name}/probe.json"), {})
+        self.assertEqual(deny(write(wt, f"{work}/active/T-1/probe.json")), "deny")
+        self.assertEqual(deny(write(wt, str(wt / ".factory" / "report.md"))), "deny")  # reports go to the work folder
+        self.assertEqual(deny(write(wt, str(wt / ".claude" / "settings.local.json"))), "deny")  # wiring is not hand-edited
+        self.assertEqual(write(wt, str(wt / "app.py")), {})
+        # closing a task removes workDir/active/<task>/ automatically
+        active_t1 = Path(work) / "active" / "T-1"
+        active_t1.mkdir(parents=True, exist_ok=True)
+        (active_t1 / "spec.md").write_text("urw\n", encoding="utf-8")
+        closed = json.loads(_fgit(["close-task", "--repo", str(self.repo), "--task", "T-1", "--pr", "https://example/pr/1"]).stdout)
+        self.assertEqual(closed["status"], "merged")
+        self.assertTrue(closed["workCleanedUp"])
+        self.assertFalse(active_t1.exists())
+        # every session is told both the work folder and the disposable tmp folder
         guide = _hook("SessionStart", {"cwd": str(self.repo)})["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn(work, guide)
+        self.assertIn(f"/tmp/factory/{self.repo.name}", guide)
 
     def test_quota_defaults_to_claude_and_falls_back_to_codex(self) -> None:
         sys.path.insert(0, str(ROOT / "git_ops"))

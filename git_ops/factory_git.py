@@ -391,6 +391,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             f'--worktree "id:{orca_wt_id}" {flags} '
             f'--task-title "{args.title}" --spec-file <spec-file>'
         )
+        rec["specFirstLine"] = "urw  (the spec must start with this line, or the session is not treated as a worker)"
     tasks[task_id] = rec
     _save_json(_tasks_file(repo), tasks)
     print(json.dumps(rec, ensure_ascii=False, indent=2))
@@ -432,6 +433,19 @@ def cmd_finish(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cleanup_active_work_dir(repo: Path, cfg: dict[str, Any], task_id: str) -> bool:
+    """Remove `workDir/active/<task_id>` when a task is completed or discarded."""
+    work_rel = cfg.get("workDir")
+    if not work_rel or not task_id or "/" in task_id or "\\" in task_id or task_id in (".", ".."):
+        return False
+    work_dir = Path(os.path.realpath(os.path.join(str(repo), os.path.expanduser(str(work_rel)))))
+    target = work_dir / "active" / task_id
+    if target.is_dir():
+        shutil.rmtree(target)
+        return True
+    return False
+
+
 def cmd_merge(args: argparse.Namespace) -> int:
     """Merge a `ready_for_merge` task into target branch and clean up worktree (call after human OK)."""
     repo = Path(args.repo).resolve()
@@ -453,6 +467,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
     _run(["git", "merge", "--no-ff", task["branch"], "-m", f"Merge {task['branch']}: {task['title']}"], cwd=repo)
 
     cleaned = False
+    work_cleaned = False
     if not args.keep_worktree:
         orca_bin = shutil.which("orca")
         if task.get("mode") == "orca" and orca_bin and task.get("orcaWorktreeId"):
@@ -461,11 +476,40 @@ def cmd_merge(args: argparse.Namespace) -> int:
             _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo, check=False)
         _run(["git", "branch", "-d", task["branch"]], cwd=repo, check=False)
         cleaned = True
+        work_cleaned = _cleanup_active_work_dir(repo, cfg, args.task)
 
     task["status"] = "merged"
     task["mergedInto"] = target
     task["cleanedUp"] = cleaned
+    if work_cleaned:
+        task["workCleanedUp"] = True
     task["mergedAt"] = _now()
+    _save_json(_tasks_file(repo), tasks)
+    print(json.dumps(task, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_close_task(args: argparse.Namespace) -> int:
+    """Mark a task merged (e.g. after a GitHub PR merge) or discarded, and remove its `workDir/active/<task>/` folder."""
+    repo = Path(args.repo).resolve()
+    cfg = _load_json(repo / "factory.json", {})
+    tasks = _load_json(_tasks_file(repo), {})
+    task = tasks.get(args.task)
+    if not task:
+        raise SystemExit(f"Unknown task: {args.task}")
+
+    work_cleaned = _cleanup_active_work_dir(repo, cfg, args.task)
+    task["status"] = "discarded" if args.discard else "merged"
+    if not args.discard:
+        task["mergedInto"] = args.into or cfg.get("defaultBranch", "main")
+        task["mergedAt"] = _now()
+    if args.pr:
+        task["pr"] = args.pr
+    if args.merge_sha:
+        task["mergeCommitSha"] = args.merge_sha
+    task["cleanedUp"] = True
+    if work_cleaned:
+        task["workCleanedUp"] = True
     _save_json(_tasks_file(repo), tasks)
     print(json.dumps(task, ensure_ascii=False, indent=2))
     return 0
@@ -484,26 +528,69 @@ def cmd_quota(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_git_orca_session_id(
+    sessions: dict[str, Any], given_sid: Optional[str], dispatch_id: Optional[str], live: Optional[set[str]]
+) -> Optional[str]:
+    """Resolve a real `orcaSessionId` for a resident git session.
+
+    `orca orchestration worker-start` returns a `structworker_*` handle rather than the chat tab's
+    `orcaSessionId`. If the caller passed that handle (or omitted `--session-id`), look up the newest live
+    `git` session that declared `urg` in `sessions.json` and is not already bound to another dispatch.
+    """
+    if live is None:
+        return given_sid
+    if given_sid and given_sid in live:
+        return given_sid
+    claimed_elsewhere: set[str] = set()
+    for k, v in sessions.items():
+        if not isinstance(v, dict) or v.get("role") != "git":
+            continue
+        did = v.get("dispatchId")
+        if did and did != dispatch_id:
+            claimed_elsewhere.add(str(v.get("orca") or v.get("orcaSessionId") or k).strip())
+    candidates: list[tuple[str, str]] = []
+    for k, v in sessions.items():
+        if not isinstance(v, dict) or v.get("role") != "git":
+            continue
+        orca_id = str(v.get("orca") or v.get("orcaSessionId") or k).strip()
+        if orca_id and orca_id in live and orca_id not in claimed_elsewhere:
+            ts = str(v.get("declaredAt") or v.get("registeredAt") or "")
+            candidates.append((ts, orca_id))
+    if candidates:
+        candidates.sort()
+        return candidates[-1][1]
+    return None
+
+
 def cmd_register_session(args: argparse.Namespace) -> int:
     """Register an Orca session/pane ID in `.factory/sessions.json` (e.g. resident ROLE=git agent)."""
     repo = Path(args.repo).resolve()
     sfile = repo / ".factory" / "sessions.json"
     sessions = _load_json(sfile, {})
-    entry = {
+    live = _live_orca_sessions() if args.role == "git" else None
+    orca_sid = _resolve_git_orca_session_id(sessions, args.session_id, args.dispatch_id, live) if args.role == "git" else args.session_id
+    entry: dict[str, Any] = {
         "role": args.role,
         "dispatchId": args.dispatch_id,
-        "sessionId": args.session_id,
+        "sessionId": orca_sid or args.session_id,
         "paneKey": args.pane_key,
         "registeredAt": _now(),
     }
-    for key in (args.session_id, args.pane_key):
+    if args.role == "git":
+        if orca_sid and (live is None or orca_sid in live):
+            entry["orcaSessionId"] = orca_sid
+        if args.session_id and orca_sid and args.session_id != orca_sid:
+            entry["terminalId"] = args.session_id
+    for key in (args.session_id, orca_sid, args.pane_key):
         if key:
-            sessions[key] = entry
+            prev = sessions.get(key)
+            sessions[key] = {**(prev if isinstance(prev, dict) else {}), **entry}
     if args.role == "git":
         _save_json(repo / ".factory" / "git-agent.json", entry)
         orca_bin = shutil.which("orca") if os.environ.get("FACTORY_ORCA_LIVE") != "0" else None
-        if orca_bin and args.session_id:
-            subprocess.run([orca_bin, "chat", "rename", "--session", args.session_id, "--name", f"Git 常駐 {repo.name}", "--json"], capture_output=True, text=True, timeout=20)
+        rename_target = entry.get("orcaSessionId") or args.session_id
+        if orca_bin and rename_target:
+            subprocess.run([orca_bin, "chat", "rename", "--session", rename_target, "--name", f"Git 常駐 {repo.name}", "--json"], capture_output=True, text=True, timeout=20)
     _save_json(sfile, sessions)
     print(json.dumps(entry, ensure_ascii=False, indent=2))
     return 0
@@ -527,10 +614,57 @@ def cmd_git_agent(args: argparse.Namespace) -> int:
     info = _load_json(repo / ".factory" / "git-agent.json", None)
     gone = None
     live = _live_orca_sessions()
-    if info and live is not None and info.get("sessionId") not in live:
-        # The recorded session's tab was closed: report none so the concierge starts a fresh one.
-        gone, info = info, None
+    if info and live is not None:
+        sid = info.get("orcaSessionId") or info.get("sessionId")
+        if sid not in live:
+            # The recorded session's tab was closed: report none so the concierge starts a fresh one.
+            gone, info = info, None
     print(json.dumps({"repo": str(repo), "gitAgent": info, **({"closed": gone} if gone else {})}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_delete_branch(args: argparse.Namespace) -> int:
+    """Delete a local branch only when nothing would be lost, and say what would be lost otherwise.
+
+    `git branch -d` refuses branches whose PR was squash-merged, and agents are not allowed to force-delete.
+    A branch is safe to drop when its tip commit still lives on another branch or remote, or when merging it
+    into the default branch would change nothing. Anything else is unmerged work: a person decides (`--discard`).
+    """
+    repo = Path(args.repo).resolve()
+    cfg = _load_json(repo / "factory.json", {})
+    base = args.base or cfg.get("defaultBranch") or "main"
+    branch = args.branch
+    git = lambda *a: _run(["git", *a], cwd=repo, check=False)
+
+    if git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+        raise SystemExit(f"No such local branch: {branch}")
+    if branch == base or branch in set(cfg.get("protectedBranches") or []):
+        raise SystemExit(f"Refusing to delete `{branch}`: it is the base or a protected branch.")
+    if f"branch refs/heads/{branch}\n" in git("worktree", "list", "--porcelain").stdout + "\n":
+        raise SystemExit(f"Refusing to delete `{branch}`: it is checked out in a worktree.")
+
+    kept_by = [r for r in git("for-each-ref", "--contains", branch, "--format=%(refname:short)").stdout.split() if r not in (branch, "origin")]
+    merged = git("merge-tree", "--write-tree", base, branch)
+    no_op = merged.returncode == 0 and merged.stdout.split()[:1] == [git("rev-parse", f"{base}^{{tree}}").stdout.strip()]
+    reason = f"its commits are still on {kept_by[0]}" if kept_by else (f"merging it into {base} changes nothing" if no_op else None)
+
+    lost: dict[str, Any] = {}
+    if not reason:
+        fork = git("merge-base", base, branch).stdout.strip()
+        changed = git("diff", "--name-only", fork, branch).stdout.split("\n")
+        lost = {
+            "commitsNotIn": base,
+            "commits": git("log", "--format=%h %ad %s", "--date=short", f"{base}..{branch}").stdout.strip().split("\n"),
+            "filesThatDifferFromBase": [f for f in changed if f and git("diff", "--quiet", base, branch, "--", f).returncode != 0],
+        }
+        if not args.discard:
+            print(json.dumps({"deleted": False, "branch": branch, "wouldLose": lost, "next": "This is unmerged work. Delete it only when the user says to discard it: rerun with --discard."}, ensure_ascii=False, indent=2))
+            return 1
+
+    res = git("branch", "-D", branch)
+    if res.returncode != 0:
+        raise SystemExit(f"git could not delete `{branch}`: {res.stderr.strip()}")
+    print(json.dumps({"deleted": True, "branch": branch, "because": reason or "discarded on request", **({"discarded": lost} if lost else {})}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -566,6 +700,20 @@ def cmd_close_session(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handoff_info(path: Path) -> Optional[dict[str, Any]]:
+    """Where the handoff note is, and whether it can be trusted: an old or bloated note misleads the next concierge."""
+    if not path.is_file():
+        return None
+    age_h = (dt.datetime.now().timestamp() - path.stat().st_mtime) / 3600
+    lines = len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
+    warnings = []
+    if age_h > 3:
+        warnings.append(f"written {age_h:.0f} hours ago: check the current state yourself before relying on it")
+    if lines > 60:
+        warnings.append(f"{lines} lines: it should be one screen of current state, rewrite it once you have taken over")
+    return {"path": str(path), "ageHours": round(age_h, 1), "lines": lines, "warnings": warnings}
+
+
 def cmd_takeover(args: argparse.Namespace) -> int:
     """Run by a new concierge right after `urc`: retire the previous concierge and its resident Git session.
 
@@ -585,7 +733,8 @@ def cmd_takeover(args: argparse.Namespace) -> int:
 
     # The resident Git session is retired with its concierge: Orca only lets the session that started a
     # worker give it tracked work (completion and "stopped without reporting" notices go to the starter).
-    retired = {k: role_of(v) for k, v in sessions.items() if k != me and role_of(v) in ("concierge", "git")}
+    mine = lambda k, v: k == me or (isinstance(v, dict) and v.get("orca") == me)  # one session is recorded under several IDs
+    retired = {k: role_of(v) for k, v in sessions.items() if not mine(k, v) and role_of(v) in ("concierge", "git")}
     for k in retired:
         sessions.pop(k)
     _save_json(sessions_path, sessions)
@@ -608,7 +757,8 @@ def cmd_takeover(args: argparse.Namespace) -> int:
                 "concierge": me,
                 "retired": retired,
                 "tabsForUserToClose": list(retired),
-                "handoff": str(work_dir / "handoff.md") if (work_dir / "handoff.md").is_file() else None,
+                # repos that moved their documents out of `.factory/` may still have the last note there
+                "handoff": _handoff_info(work_dir / "handoff.md") or _handoff_info(repo / ".factory" / "handoff.md"),
                 # Workers started by the previous concierge report to it, not to this session.
                 "unfinishedTasks": {k: v.get("status") for k, v in tasks.items() if v.get("status") not in ("merged", "discarded")},
             },
@@ -660,6 +810,15 @@ def main() -> int:
     p_mrg.add_argument("--keep-worktree", action="store_true")
     p_mrg.set_defaults(func=cmd_merge)
 
+    p_ct = sub.add_parser("close-task", help="Mark a PR-merged or discarded task closed and delete its workDir/active/<task> folder")
+    p_ct.add_argument("--repo", required=True)
+    p_ct.add_argument("--task", required=True)
+    p_ct.add_argument("--into", default=None)
+    p_ct.add_argument("--pr", default=None)
+    p_ct.add_argument("--merge-sha", default=None)
+    p_ct.add_argument("--discard", action="store_true")
+    p_ct.set_defaults(func=cmd_close_task)
+
     p_st = sub.add_parser("status")
     p_st.add_argument("--repo", required=True)
     p_st.set_defaults(func=cmd_status)
@@ -674,6 +833,13 @@ def main() -> int:
     p_reg.add_argument("--pane-key", default=None, help="ORCA_PANE_KEY")
     p_reg.add_argument("--dispatch-id", default=None, help="Orca orchestration dispatchId for `send --to dispatch:<id>`")
     p_reg.set_defaults(func=cmd_register_session)
+
+    p_del = sub.add_parser("delete-branch", help="Delete a local branch only when nothing would be lost")
+    p_del.add_argument("--repo", required=True)
+    p_del.add_argument("--branch", required=True)
+    p_del.add_argument("--base", default=None, help="Branch to compare against (default: factory.json defaultBranch)")
+    p_del.add_argument("--discard", action="store_true", help="Delete even though unmerged work would be lost (only on the user's say-so)")
+    p_del.set_defaults(func=cmd_delete_branch)
 
     p_close = sub.add_parser("close-session", help="Close the tab of a session you started with worker-start")
     p_close.add_argument("--dispatch", required=True)
