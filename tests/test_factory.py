@@ -255,7 +255,7 @@ class TestMinimalFactory(unittest.TestCase):
         # every role gets the same writing principles, between its role guide and the repo's own rules
         self.assertLess(ss_msg.index("# 窓口（concierge）"), ss_msg.index("# 伝え方（全役割共通）"))
         self.assertLess(ss_msg.index("# 伝え方（全役割共通）"), ss_msg.index("TEAM GUIDE"))
-        self.assertIn("share-deploy.md", ss_msg)
+        self.assertNotIn("share-deploy.md", ss_msg)
 
         # A Claude Code session gets the same guide, in Claude's SessionStart output shape
         cc = _hook("SessionStart", {"cwd": str(team), "hook_event_name": "SessionStart", "source": "startup"})
@@ -567,7 +567,7 @@ class TestMinimalFactory(unittest.TestCase):
         # concierge: only fixed factory work files are writable inside workDir; arbitrary/disposable files go to /tmp/factory/<repo>
         deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
         self.assertEqual(write(self.repo, f"{work}/handoff.md"), {})
-        self.assertEqual(write(self.repo, f"{work}/share-deploy.md"), {})
+        self.assertEqual(deny(write(self.repo, f"{work}/share-deploy.md")), "deny")
         self.assertEqual(write(self.repo, f"{work}/decisions/auth.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/spec.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/spec.html"), {})

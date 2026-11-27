@@ -63,7 +63,7 @@ ORCA_ORCH_REPORT_SUBCMDS = {"send", "ask", "reply", "worker-done", "inbox", "che
 # The factory's own wiring. No session edits these by hand: `factory-git` writes them.
 PROTECTED_PATHS = (".factory/role.json", ".factory/config.json", ".agents/hooks.json", ".claude/settings.local.json", ".codex/hooks.json", "factory.json")
 REPO_RULES = "project-rule.md"  # the one file in `.factory/` a session may write: rules that hold only in this repo
-WORK_ROOT_FILES = {"handoff.md", "share-deploy.md"}
+WORK_ROOT_FILES = {"handoff.md"}
 WORK_ACTIVE_FILES = {"spec.md", "spec.html", "review.md", "draft.md", "report.md"}
 
 DANGEROUS_PATTERNS = (
@@ -369,7 +369,7 @@ def _check_write_path(raw_path: str, ctx: dict[str, Any]) -> Optional[tuple[str,
         return (
             "RBAC",
             f"[RBAC:{role}] 作業フォルダ `{ctx['work_dir']}` に置けるのは決まった工場ファイルだけ（{resolved}）。"
-            f"Alternative: 置いてよいのは `handoff.md`、`share-deploy.md`、`decisions/<主題>.md`、`active/<task>/{{spec.md,spec.html,review.md,draft.md,report.md}}` のみ。"
+            f"Alternative: 置いてよいのは `handoff.md`、`decisions/<主題>.md`、`active/<task>/{{spec.md,spec.html,review.md,draft.md,report.md}}` のみ。"
             f"Git 依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML は一時置き場 `{tmp_hint}` に書く。",
         )
 
@@ -1041,7 +1041,7 @@ def handle_session_start(ctx: dict[str, Any]) -> dict[str, Any]:
         if ctx.get("work_dir_configured"):
             tmp_hint = ctx.get("tmp_dir") or "/tmp/factory"
             note = (
-                f"作業フォルダ：`{ctx['work_dir']}`（置いてよいのは `handoff.md`、`share-deploy.md`、`decisions/<主題>.md`、`active/<task>/{{spec.md,spec.html,review.md,draft.md,report.md}}` のみ）\n"
+                f"作業フォルダ：`{ctx['work_dir']}`（置いてよいのは `handoff.md`、`decisions/<主題>.md`、`active/<task>/{{spec.md,spec.html,review.md,draft.md,report.md}}` のみ）\n"
                 f"一時置き場：`{tmp_hint}`（Git 常駐への依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
                 "`.factory/` は工場の状態ファイル専用で、書類は置かない（このリポだけの決まり `.factory/project-rule.md` のみ可）。"
             )
