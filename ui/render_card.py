@@ -15,7 +15,7 @@ import os
 import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -50,18 +50,28 @@ def render_html(spec: dict[str, Any], counts: dict[str, int]) -> str:
         summary_html = "<br>".join(_esc(line) for line in summary_lines)
 
         choices = dec.get("choices") or []
-        choice_btns: list[str] = []
-        for c_idx, ch in enumerate(choices):
+        norm_choices: list[tuple[str, str, Optional[bool]]] = []
+        for ch in choices:
             if isinstance(ch, str):
-                label, reply, rec = ch, f"{idx}は「{ch}」で進めて。", c_idx == 0
+                norm_choices.append((ch, f"{idx}は「{ch}」で進めて。", None))
             else:
                 label = str(ch.get("label") or "")
                 reply = str(ch.get("reply") or f"{idx}は「{label}」で進めて。")
-                rec = bool(ch.get("recommended", c_idx == 0))
-            if c_idx == 0 or (rec and gid not in defaults):
+                rec_val = bool(ch["recommended"]) if "recommended" in ch else None
+                norm_choices.append((label, reply, rec_val))
+
+        explicit_rec = next((i for i, (_, _, r) in enumerate(norm_choices) if r is True), None)
+        any_explicit = any(r is not None for _, _, r in norm_choices)
+        default_idx = explicit_rec if explicit_rec is not None else 0
+
+        choice_btns: list[str] = []
+        for c_idx, (label, reply, rec_val) in enumerate(norm_choices):
+            is_rec = (rec_val is True) if any_explicit else (c_idx == 0)
+            is_sel = c_idx == default_idx
+            if is_sel:
                 defaults[gid] = reply
-            sel_cls = " selected" if defaults.get(gid) == reply and (rec or c_idx == 0) else ""
-            rec_html = ' <span class="rec">(推奨)</span>' if rec else ""
+            sel_cls = " selected" if is_sel else ""
+            rec_html = ' <span class="rec">(推奨)</span>' if is_rec else ""
             choice_btns.append(
                 f'<button class="choice-btn{sel_cls}" data-val="{_esc(reply)}">{_esc(label)}{rec_html}</button>'
             )

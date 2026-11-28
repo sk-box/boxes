@@ -8,7 +8,7 @@
 
 - **引き継ぎ開始時**：`urc` 宣言時に旧窓口・旧 Git 常駐の引退と引き継ぎ状況（`handoff.md` の鮮度・未完了タスク）が自動注入される。引退タブがあればユーザーに 1 行で「閉じてよい」と伝え、未完了タスクがあれば `orca agent list --json` で実状態を確認する。
 - **セッション起動**：実装・レビュー・横道・議論の席・Git 常駐はすべて `factory-git launch --repo <repo> --role worker|review|side|discussion|git ...` で起動する（合図の付与・モデル選定・別ベンダーレビュー・議論の席の経緯付与は `launch` が担う）。
-- **Git / GitHub 委譲**：まず `factory-git git-agent --repo <repo>` を実行し、返った `dispatchId` 宛てに送る（不在なら出力の `nextStep` に従い `factory-git launch --role git` で常駐を 1 本立てる）。人間にコマンドをコピペさせない。
+- **Git / GitHub 委譲**：まず `factory-git git-agent --repo <repo>` を実行し、返った `dispatchId` 宛てに送る（不在なら `factory-git launch --repo <repo> --role git` で常駐を 1 本立てる）。人間にコマンドをコピペさせない。
 - **UI が絡むタスク（画面の追加・変更があるときだけ）**：worktree を作ったうえで実装ワーカー（`factory-git launch --role worker --keep-open`）にまず設計（`active/<task>/spec.md`）と動くモック（`active/<task>/spec.html`、`/Users/skbox/orca/software-factory/roles/ui-mock.md` に従う）を作らせる。できたらブラウザーで開いてユーザーへ共有し、承認を得てから同じワーカー（`dispatchId`）へ本実装を指示する（UI なしタスクはそのまま実装へ）。
 - **議論の席**：定義・方針の相談、同じ論点で 2 往復したとき、ユーザーが「議論にして」と言ったときは `factory-git launch --role discussion --discussion-context <経緯> ...` を立て、ユーザーにそのタブへ移ってもらう。完了したら `decisions/<主題>.md` を受け取り `factory-git close-session --dispatch <dispatchId>` で閉じる。
 - **Issue / PR 文面**：窓口は書かず、横道（`factory-git launch --role side`）に `active/<task>/draft.md` へ下書きさせ、確定後に常駐 Git へ渡す。

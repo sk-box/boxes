@@ -146,8 +146,8 @@ def start_task(
     cfg = layout.load_config(repo)
     tasks = load_tasks(repo)
 
-    if task_id in tasks and tasks[task_id].get("status") == "open":
-        raise SystemExit(f"Task already open: {task_id}")
+    if task_id in tasks and tasks[task_id].get("status") not in CLOSED_STATUSES:
+        raise SystemExit(f"Task already active (`{tasks[task_id].get('status')}`): {task_id}")
 
     prefix = str(cfg.get("branchPrefix", "factory/"))
     base = base_branch or cfg.get("defaultBranch") or "HEAD"
@@ -214,13 +214,21 @@ def finish_task(
         raise SystemExit(f"Unknown task: {task_id}")
 
     wt_path = Path(task["worktreePath"])
+    cur_branch = _run(["git", "branch", "--show-current"], cwd=wt_path, check=False).stdout.strip()
+    expected_branch = str(task.get("branch") or "")
+    if expected_branch and cur_branch != expected_branch:
+        raise SystemExit(
+            f"Worktree `{wt_path}` is on `{cur_branch or '(detached HEAD)'}`, expected branch `{expected_branch}`."
+        )
+
     checks = list(checks_override) if checks_override else list(task.get("checks") or cfg.get("checks") or [])
 
     run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     for cmd in checks:
         res = subprocess.run(cmd, shell=True, cwd=str(wt_path), env=run_env, capture_output=True, text=True, timeout=120)
         if res.returncode != 0:
-            raise SystemExit(f"Check failed (`{cmd}`):\n{(res.stderr or res.stdout).strip()[-1000:]}")
+            out = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-1000:]
+            raise SystemExit(f"Check failed (`{cmd}`):\n{out}")
 
     _run(["git", "add", "-A"], cwd=wt_path)
     if not _run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip():
@@ -250,35 +258,51 @@ def _remove_worktree(repo: Path, task: dict[str, Any]) -> bool:
     return removed
 
 
-def _check_branch_loss(repo: Path, branch: str, base: str, wt_path: Optional[Path]) -> tuple[Optional[str], dict[str, Any]]:
+def _uncommitted_files(wt_path: Optional[Path]) -> list[str]:
+    if not wt_path or not wt_path.is_dir():
+        return []
+    st = _run(["git", "status", "--porcelain"], cwd=wt_path, check=False).stdout.strip()
+    return [ln for ln in st.splitlines() if ln.strip()]
+
+
+def _check_branch_loss(repo: Path, branch: str, base: str, wt_path: Optional[Path], outcome: str) -> tuple[Optional[str], dict[str, Any]]:
     """Return `(safe_reason, would_lose)`. If `safe_reason` is non-None, deleting loses nothing."""
     git = lambda *a: _run(["git", *a], cwd=repo, check=False)
 
-    uncommitted: list[str] = []
-    if wt_path and wt_path.is_dir():
-        st = _run(["git", "status", "--porcelain"], cwd=wt_path, check=False).stdout.strip()
-        if st:
-            uncommitted = [ln for ln in st.splitlines() if ln.strip()]
-
+    uncommitted = _uncommitted_files(wt_path)
     branch_exists = git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
     if not branch_exists:
         if uncommitted:
             return None, {"uncommittedFiles": uncommitted}
         return "branch already removed", {}
 
-    kept_by = [r for r in git("for-each-ref", "--contains", branch, "--format=%(refname:short)").stdout.split() if r not in (branch, "origin")]
+    in_base = git("merge-base", "--is-ancestor", branch, base).returncode == 0
     merged = git("merge-tree", "--write-tree", base, branch)
     base_tree = git("rev-parse", f"{base}^{{tree}}").stdout.strip()
     no_op = merged.returncode == 0 and merged.stdout.split()[:1] == [base_tree]
 
-    if not uncommitted and (kept_by or no_op):
-        reason = f"its commits are still on {kept_by[0]}" if kept_by else f"merging it into {base} changes nothing"
-        return reason, {}
+    # Exclude the branch itself and its own remote-tracking refs (`refs/remotes/*/<branch>`).
+    kept_by: list[str] = []
+    if outcome == "discarded":
+        for full_ref in git("for-each-ref", "--contains", branch, "--format=%(refname)").stdout.split():
+            if full_ref == f"refs/heads/{branch}":
+                continue
+            if full_ref.startswith("refs/remotes/") and (full_ref.endswith(f"/{branch}") or full_ref.endswith("/HEAD")):
+                continue
+            kept_by.append(full_ref.removeprefix("refs/heads/").removeprefix("refs/remotes/"))
+
+    if not uncommitted:
+        if in_base:
+            return f"its commits are in {base}", {}
+        if no_op:
+            return f"merging it into {base} changes nothing", {}
+        if kept_by:
+            return f"its commits are still on {kept_by[0]}", {}
 
     lost: dict[str, Any] = {}
     if uncommitted:
         lost["uncommittedFiles"] = uncommitted
-    if not (kept_by or no_op):
+    if not (in_base or no_op or kept_by):
         fork = git("merge-base", base, branch).stdout.strip()
         changed = git("diff", "--name-only", fork, branch).stdout.splitlines() if fork else []
         commits = [c for c in git("log", "--format=%h %ad %s", "--date=short", f"{base}..{branch}").stdout.strip().splitlines() if c]
@@ -302,7 +326,7 @@ def close_task(
     """Close a task via one unified lifecycle transition (`merged-local` | `merged-pr` | `discarded`).
 
     Always cleans up worktree, branch, and `docs_dir/active/<task>` (unless `keep_worktree=True` on local merge).
-    Refuses to drop unmerged/uncommitted work on `merged-pr` or `discarded` unless `force=True`.
+    Refuses to drop unmerged/uncommitted work unless `force=True`.
     """
     if outcome not in ("merged-local", "merged-pr", "discarded"):
         raise SystemExit(f"Unknown outcome: {outcome}")
@@ -324,8 +348,27 @@ def close_task(
             raise SystemExit(f"Task `{task_id}` is `{task.get('status')}`; run `factory-git finish` first.")
         if target in protected:
             raise SystemExit(f"Refusing to merge directly into protected branch `{target}`. Open a PR after explicit approval.")
-        _run(["git", "checkout", target], cwd=repo)
-        _run(["git", "merge", "--no-ff", branch, "-m", f"Merge {branch}: {task['title']}"], cwd=repo)
+
+        uncommitted = _uncommitted_files(wt_path)
+        if uncommitted and not force:
+            return 1, {
+                "closed": False,
+                "taskId": task_id,
+                "branch": branch,
+                "outcome": outcome,
+                "wouldLose": {"uncommittedFiles": uncommitted},
+                "next": "Worktree has uncommitted changes. Re-run `factory-git finish` first, or pass --force to discard them.",
+            }
+
+        co = _run(["git", "checkout", target], cwd=repo, check=False)
+        if co.returncode != 0:
+            raise SystemExit(f"git checkout `{target}` failed: {((co.stderr or '') + chr(10) + (co.stdout or '')).strip()[:600]}")
+
+        mg = _run(["git", "merge", "--no-ff", branch, "-m", f"Merge {branch}: {task['title']}"], cwd=repo, check=False)
+        if mg.returncode != 0:
+            _run(["git", "merge", "--abort"], cwd=repo, check=False)
+            detail = ((mg.stderr or "") + "\n" + (mg.stdout or "")).strip()[:800]
+            raise SystemExit(f"git merge `{branch}` into `{target}` failed (aborted cleanly):\n{detail}")
 
         branch_deleted = False
         worktree_removed = False
@@ -343,7 +386,7 @@ def close_task(
         return 0, {**task, "outcome": outcome, "worktreeRemoved": worktree_removed, "branchDeleted": branch_deleted, "docsCleaned": docs_cleaned}
 
     # `merged-pr` or `discarded`: verify nothing is unexpectedly lost BEFORE touching worktree/branch
-    safe_reason, would_lose = _check_branch_loss(repo, branch, target, wt_path)
+    safe_reason, would_lose = _check_branch_loss(repo, branch, target, wt_path, outcome)
     if not safe_reason and not force:
         return 1, {
             "closed": False,

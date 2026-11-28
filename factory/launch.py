@@ -104,7 +104,8 @@ def pick_worker_profile(
     base_for_review = prefer_opposite_of if prefer_opposite_of in DEFAULT_AGENT_PROFILES else chosen
     other = "codex" if base_for_review == "claude" else "claude"
     other_pct = codex_pct if other == "codex" else claude_pct
-    if other_pct is None or other_pct < QUOTA_SWITCH_THRESHOLD:
+    no_quota_data = claude_pct is None and codex_pct is None
+    if no_quota_data or (other_pct is not None and other_pct < QUOTA_SWITCH_THRESHOLD):
         rev_key = other
     else:
         rev_key = base_for_review
@@ -139,7 +140,18 @@ def _read_text_or_file(value: str) -> str:
 
 
 def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Optional[str]) -> str:
-    body = raw_spec.strip()
+    lines = raw_spec.strip().splitlines()
+    # Validate any leading role token BEFORE inserting discussion headings so mismatches cannot slip through.
+    first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+    if first_idx is not None:
+        existing_role = sessions.parse_role_token(lines[first_idx])
+        if existing_role is not None:
+            expected_role = sessions.ROLE_TOKENS[token]
+            if existing_role != expected_role:
+                raise SystemExit(f"Spec starts with role token for `{existing_role}`, expected `{expected_role}` ({token}).")
+            lines = lines[first_idx + 1 :]
+    body = "\n".join(lines).strip()
+
     if role == "discussion":
         if not discussion_context or not discussion_context.strip():
             raise SystemExit("`--discussion-context` is required for `--role discussion` (pass a file path or summary of prior discussion).")
@@ -150,16 +162,7 @@ def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Opti
             ctx_block = f"## ここまでの経緯\n{ctx_text}"
             body = f"{ctx_block}\n\n{body}" if body else ctx_block
 
-    lines = body.splitlines()
-    first_non_empty = next((ln for ln in lines if ln.strip()), "")
-    if first_non_empty:
-        existing_role = sessions.parse_role_token(first_non_empty)
-        if existing_role is not None:
-            expected_role = sessions.ROLE_TOKENS[token]
-            if existing_role != expected_role:
-                raise SystemExit(f"Spec starts with role token for `{existing_role}`, expected `{expected_role}` ({token}).")
-            return body + "\n"
-    return (f"{token}\n{body}\n" if body else f"{token}\n")
+    return f"{token}\n{body}\n" if body else f"{token}\n"
 
 
 def launch_session(
@@ -270,7 +273,23 @@ def launch_session(
         tasks.record_worker_agent(repo, task_id, prof["agent"])
 
     try:
-        info["orca"] = json.loads(res.stdout)
+        orca_out = json.loads(res.stdout)
+        info["orca"] = orca_out
     except json.JSONDecodeError:
+        orca_out = None
         info["stdout"] = res.stdout.strip()
+
+    if role == "git" and isinstance(orca_out, dict):
+        result_obj = orca_out.get("result") if isinstance(orca_out.get("result"), dict) else orca_out
+        dispatch_id = result_obj.get("dispatchId")
+        session_id = result_obj.get("orcaSessionId") or result_obj.get("sessionId")
+        pane_key = result_obj.get("paneKey")
+        if dispatch_id or session_id:
+            info["registered"] = sessions.register_session(
+                repo,
+                role="git",
+                session_id=str(session_id) if session_id else None,
+                pane_key=str(pane_key) if pane_key else None,
+                dispatch_id=str(dispatch_id) if dispatch_id else None,
+            )
     return info

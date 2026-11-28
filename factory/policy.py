@@ -3,8 +3,8 @@
 Hides:
 - Which tools are write tools, shell tools, and hidden subagent tools
 - Path rules for protected wiring, `.factory/` state, `docs_dir`, worktree boundaries, and managed repos
-- Shell command checks (destructive safety, git/gh gates, blocking raw `orca orchestration worker-start`,
-  and redirection target validation)
+- Shell command checks via standard `shlex` tokenization:
+  destructive safety, git/gh gates, `factory-git` role gate, `LAUNCH-GATE`, and redirection targets
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from factory import layout
 from factory.agents import Event, Verdict
@@ -65,19 +65,17 @@ GH_READONLY = frozenset({"status", "auth status", "pr view", "pr list", "pr diff
 ORCA_SPAWN_SUBCMDS = frozenset({"worktree", "agent", "orchestration"})
 ORCA_ORCH_REPORT_SUBCMDS = frozenset({"send", "ask", "reply", "worker-done", "inbox", "check", "worker-show", "worker-list", "task-list"})
 
-DANGEROUS_PATTERNS = (
-    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b\s+(?:/(?:\s|$|\*)|~(?:/|\s|$)|\$HOME(?:/|\s|$)|/\*)",
-    r"\bgit\s+push\b.*(--force|-f\b|--force-with-lease)",
-    r"\bgit\s+reset\s+--hard\b",
-    r"\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d\b",
-    r"\bgit\s+branch\s+-D\b",
-)
+FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "git-agent"})
+FGIT_ORCH_SUBCMDS = frozenset({"launch", "close-session", "register-session"})
+FGIT_GIT_WRITE_SUBCMDS = frozenset({"init", "start", "finish", "close"})
 
 PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$", re.M)
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
-REDIRECT_RE = re.compile(r"(?:^|\s)(?:[0-9]*)(>>?)\s*([^\s;&|=<>()]+)")
 HEREDOC_DELIM_RE = re.compile(r"(-?)\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([^\s;&|()<>]+)|([A-Za-z_][A-Za-z0-9_.-]*))")
 ASSIGN_RE = re.compile(r"(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+
+SEGMENT_SEPS = frozenset({"&&", "||", ";", "|", "|&", "&", "(", ")", "\n"})
+REDIRECT_OPS = frozenset({">", ">>", "&>", "&>>", ">|"})
 
 
 @dataclass(frozen=True)
@@ -105,7 +103,7 @@ def _needs_a_worker(resolved: str, ctx: PolicyContext) -> Optional[str]:
     if not top or not main_checkout:
         return None
     if not layout.config_path(main_checkout).is_file():
-        return None  # a repo the factory does not manage
+        return None
     try:
         ignored = subprocess.run(["git", "-C", str(top), "check-ignore", "-q", resolved], capture_output=True, timeout=5).returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -143,17 +141,17 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     if any(layout.is_within(resolved, d) for d in ctx.scratch_dirs):
         return None
 
-    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md`)
+    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` for non-worker roles)
     for root in {ctx.worktree_root, ctx.main_repo}:
         fdir = os.path.realpath(os.path.join(str(root), ".factory"))
         if layout.is_within(resolved, fdir):
-            if resolved == os.path.realpath(str(layout.project_rule_path(ctx.main_repo))):
+            if role != "worker" and resolved == os.path.realpath(str(layout.project_rule_path(ctx.main_repo))):
                 return None
             return (
                 "RBAC",
                 f"[RBAC:{label}] `.factory/` は工場の状態ファイル専用で、書き込めない（{resolved}）。"
                 f"Alternative: 書類（spec・調査・レビュー・引き継ぎ）は作業フォルダ `{ctx.docs_dir}` に書く。"
-                f"このリポにしかない決まりだけは `.factory/{layout.REPO_RULES}` に書ける。",
+                f"このリポにしかない決まりだけは `.factory/{layout.REPO_RULES}` に書ける（worker 除く）。",
             )
 
     if role is None:
@@ -170,7 +168,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
         if why:
             return (
                 "RBAC",
-                f"[RBAC:concierge] {why}（{resolved}）。Alternative: 実装はワーカーに渡す（`factory-git start`）。"
+                f"[RBAC:concierge] {why}（{resolved}）。Alternative: 常駐 Git で worktree を作り、`factory-git launch` でワーカーへ渡す。"
                 "リポが追跡していないファイルと、リポの外のファイルは窓口が自分で編集できる。",
             )
         return None
@@ -193,85 +191,6 @@ def _check_patch_paths(text: str, ctx: PolicyContext) -> Optional[tuple[str, str
         if err:
             return err
     return None
-
-
-def _split_unquoted_chains(cmd: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    i = 0
-    n = len(cmd)
-    while i < n:
-        ch = cmd[i]
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_single:
-            buf.append(ch)
-            escaped = True
-            i += 1
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_single and not in_double:
-            if cmd[i : i + 2] in ("&&", "||"):
-                seg = "".join(buf).strip()
-                if seg:
-                    parts.append(seg)
-                buf = []
-                i += 2
-                continue
-            if ch in (";", "|", "\n"):
-                seg = "".join(buf).strip()
-                if seg:
-                    parts.append(seg)
-                buf = []
-                i += 1
-                continue
-        buf.append(ch)
-        i += 1
-    seg = "".join(buf).strip()
-    if seg:
-        parts.append(seg)
-    return parts
-
-
-def _strip_quoted_literals(seg: str) -> str:
-    out: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    for ch in seg:
-        if escaped:
-            out.append(" " if (in_single or in_double) else ch)
-            escaped = False
-            continue
-        if ch == "\\" and not in_single:
-            escaped = True
-            out.append(" " if in_double else ch)
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            out.append(" ")
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            out.append(" ")
-            continue
-        out.append(" " if (in_single or in_double) else ch)
-    return "".join(out)
 
 
 def _heredoc_delims_on_line(line: str) -> list[tuple[str, bool]]:
@@ -330,8 +249,21 @@ def _strip_heredoc_bodies(cmd: str) -> str:
     return "".join(out)
 
 
-def _command_segments(cmd: str) -> list[str]:
-    out: list[str] = []
+def _shlex_tokens(text: str) -> list[str]:
+    """Tokenize a shell snippet with POSIX quote handling and operator splitting."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return text.split()
+
+
+def _parse_command_segments(cmd: str) -> list[tuple[list[str], list[str]]]:
+    """Return `[(cmd_tokens, redirect_targets), ...]` across chains, newlines, and subshells."""
+    segments: list[tuple[list[str], list[str]]] = []
     queue = [cmd]
     while queue:
         cur = _strip_heredoc_bodies(queue.pop(0))
@@ -339,17 +271,55 @@ def _command_segments(cmd: str) -> list[str]:
             inner = m.group(1) or m.group(2)
             if inner:
                 queue.append(inner)
-        for seg in _split_unquoted_chains(cur):
-            if seg:
-                out.append(seg)
-    return out
+
+        raw_tokens = _shlex_tokens(cur)
+        cur_cmd: list[str] = []
+        cur_redirects: list[str] = []
+        i = 0
+        n = len(raw_tokens)
+        while i < n:
+            tok = raw_tokens[i]
+            if tok in SEGMENT_SEPS or all(c in "\n;" for c in tok):
+                if cur_cmd or cur_redirects:
+                    segments.append((cur_cmd, cur_redirects))
+                    cur_cmd, cur_redirects = [], []
+                i += 1
+                continue
+            if tok in REDIRECT_OPS:
+                if i + 1 < n:
+                    nxt = raw_tokens[i + 1]
+                    if nxt == "&" and i + 2 < n:
+                        i += 3  # e.g. `2> & 1`
+                        continue
+                    cur_redirects.append(nxt)
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok == ">&":
+                if i + 1 < n:
+                    nxt = raw_tokens[i + 1]
+                    if not (nxt.isdigit() or nxt == "-"):
+                        cur_redirects.append(nxt)
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok in ("<", "<<", "<<<", "<&"):
+                i += 2 if i + 1 < n else 1
+                continue
+            # Drop standalone fd number directly preceding a redirect operator (e.g. `2` before `>`).
+            if tok.isdigit() and i + 1 < n and raw_tokens[i + 1] in (REDIRECT_OPS | {">&", "<", "<&"}):
+                i += 1
+                continue
+            cur_cmd.append(tok)
+            i += 1
+        if cur_cmd or cur_redirects:
+            segments.append((cur_cmd, cur_redirects))
+    return segments
 
 
-def _tokens(seg: str) -> list[str]:
-    try:
-        toks = shlex.split(seg)
-    except ValueError:
-        toks = seg.split()
+def _strip_cmd_prefixes(toks: list[str]) -> list[str]:
     i = 0
     while i < len(toks):
         t = toks[i]
@@ -360,18 +330,25 @@ def _tokens(seg: str) -> list[str]:
     return toks[i:]
 
 
-def _git_subcmd_and_rest(toks: list[str]) -> tuple[Optional[str], list[str]]:
+def _git_subcmd_and_rest(toks: list[str]) -> tuple[Optional[str], list[str], Optional[str]]:
     i = 1
     with_val = {"-C", "-c", "--git-dir", "--work-tree"}
+    git_c: Optional[str] = None
     while i < len(toks):
         if toks[i] in with_val:
+            if toks[i] == "-C" and i + 1 < len(toks):
+                git_c = toks[i + 1]
             i += 2
+            continue
+        if toks[i].startswith("-C") and len(toks[i]) > 2:
+            git_c = toks[i][2:]
+            i += 1
             continue
         if toks[i].startswith("-"):
             i += 1
             continue
-        return toks[i], toks[i + 1 :]
-    return None, []
+        return toks[i], toks[i + 1 :], git_c
+    return None, [], git_c
 
 
 def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
@@ -386,6 +363,97 @@ def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
     return False
 
 
+def _is_destructive_rm(toks: list[str]) -> bool:
+    if os.path.basename(toks[0]) != "rm":
+        return False
+    has_r = False
+    has_f = False
+    targets: list[str] = []
+    for t in toks[1:]:
+        if t == "--":
+            continue
+        if t.startswith("--"):
+            if t == "--recursive":
+                has_r = True
+            elif t == "--force":
+                has_f = True
+            continue
+        if t.startswith("-") and len(t) > 1:
+            if "r" in t or "R" in t:
+                has_r = True
+            if "f" in t:
+                has_f = True
+            continue
+        targets.append(t)
+    if not (has_r and has_f):
+        return False
+    for tgt in targets:
+        if tgt in ("/", "/*", "~", "~/", "$HOME", "$HOME/", "${HOME}", "${HOME}/") or tgt.startswith("~/*"):
+            return True
+    return False
+
+
+def _is_destructive_git(sub: Optional[str], rest: list[str]) -> bool:
+    if sub == "reset" and "--hard" in rest:
+        return True
+    if sub == "branch" and "-D" in rest:
+        return True
+    if sub == "clean":
+        has_f = any(t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t) for t in rest)
+        has_d = any(t.startswith("-") and not t.startswith("--") and "d" in t for t in rest)
+        if has_f and has_d:
+            return True
+    if sub == "push":
+        for t in rest:
+            if t in ("--force", "-f", "--force-with-lease") or t.startswith("--force-with-lease="):
+                return True
+            if not t.startswith("-") and t.startswith("+"):
+                return True
+    return False
+
+
+def _push_targets_protected(rest: list[str], git_c: Optional[str], ctx: PolicyContext) -> Optional[str]:
+    if not ctx.protected_branches:
+        return None
+    protected = set(ctx.protected_branches)
+    # Extract non-flag positional args: [remote, refspec...]
+    pos: list[str] = []
+    skip_next = False
+    for t in rest:
+        if skip_next:
+            skip_next = False
+            continue
+        if t in ("--repo", "-o", "--push-option", "--receive-pack", "--exec"):
+            skip_next = True
+            continue
+        if t.startswith("-"):
+            continue
+        pos.append(t)
+
+    refspecs = pos[1:] if len(pos) >= 2 else []
+    for ref in refspecs:
+        dest = ref.split(":", 1)[1] if ":" in ref else ref
+        dest = dest.lstrip("+")
+        if dest.startswith("refs/heads/"):
+            dest = dest[len("refs/heads/") :]
+        if dest in protected:
+            return dest
+
+    # Bare `git push` or `git push origin` pushes the current checked-out branch
+    if not refspecs:
+        check_cwd = git_c or ctx.cwd or str(ctx.worktree_root)
+        if not os.path.isabs(check_cwd):
+            check_cwd = os.path.join(ctx.cwd or os.getcwd(), check_cwd)
+        try:
+            res = subprocess.run(["git", "-C", check_cwd, "branch", "--show-current"], capture_output=True, text=True, timeout=5)
+            cur = res.stdout.strip() if res.returncode == 0 else ""
+            if cur in protected:
+                return cur
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
 def _expand_vars(target: str, cmd: str) -> str:
     if "$" not in target:
         return target
@@ -395,74 +463,98 @@ def _expand_vars(target: str, cmd: str) -> str:
     return target
 
 
+def _factory_git_subcmd(toks: list[str]) -> Optional[str]:
+    exe = os.path.basename(toks[0])
+    if exe == "factory-git":
+        return toks[1] if len(toks) > 1 else ""
+    if exe.startswith("python") and len(toks) >= 2 and os.path.basename(toks[1]) == "factory_git.py":
+        return toks[2] if len(toks) > 2 else ""
+    return None
+
+
 def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
     role = ctx.role
     label = ctx.role_label
     can_git_write = role in ("git", None)
     can_orca_spawn = role in ("concierge", "git", None)
 
-    for pat in DANGEROUS_PATTERNS:
-        if re.search(pat, cmd):
-            return ("SAFETY", f"[SAFETY:{label}] Destructive command blocked. Alternative: use a non-destructive command or ask the user explicitly.")
+    for raw_cmd_toks, redirects in _parse_command_segments(cmd):
+        toks = _strip_cmd_prefixes(raw_cmd_toks)
+        if toks:
+            if _is_destructive_rm(toks):
+                return ("SAFETY", f"[SAFETY:{label}] Destructive command blocked. Alternative: use a non-destructive command or ask the user explicitly.")
 
-    for seg in _command_segments(cmd):
-        toks = _tokens(seg)
-        if not toks:
-            continue
-        exe = os.path.basename(toks[0])
+            exe = os.path.basename(toks[0])
 
-        if exe == "git":
-            sub, rest = _git_subcmd_and_rest(toks)
-            if sub == "push" and ctx.protected_branches:
-                for pb in ctx.protected_branches:
-                    if any(t == pb or t.endswith(f":{pb}") for t in toks[2:]):
+            if exe == "git":
+                sub, rest, git_c = _git_subcmd_and_rest(toks)
+                if _is_destructive_git(sub, rest):
+                    return ("SAFETY", f"[SAFETY:{label}] Destructive command blocked. Alternative: use a non-destructive command or ask the user explicitly.")
+                if sub == "push":
+                    pb = _push_targets_protected(rest, git_c, ctx)
+                    if pb:
                         return (
                             "SAFETY",
                             f"[SAFETY:{label}] Direct push to protected branch `{pb}` is blocked. "
                             "Alternative: push to a feature branch and open a PR after explicit approval.",
                         )
-            if not _is_git_readonly(sub, rest) and not can_git_write:
-                return (
-                    "GIT-GATE",
-                    f"[GIT-GATE:{label}] `git {sub}` is restricted to the resident Git/GitHub session (ROLE=git). "
-                    "Alternative: use read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch --show-current`) "
-                    "or delegate write operations to the resident Git session via `orca orchestration send` (never ask the human to copy-paste commands).",
-                )
+                if not _is_git_readonly(sub, rest) and not can_git_write:
+                    return (
+                        "GIT-GATE",
+                        f"[GIT-GATE:{label}] `git {sub}` is restricted to the resident Git/GitHub session (ROLE=git). "
+                        "Alternative: use read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch --show-current`) "
+                        "or delegate write operations to the resident Git session via `orca orchestration send`.",
+                    )
 
-        if exe == "gh":
-            s1 = toks[1] if len(toks) > 1 else ""
-            pair = f"{s1} {toks[2]}".strip() if len(toks) > 2 else s1
-            if s1 not in GH_READONLY and pair not in GH_READONLY and not can_git_write:
-                return (
-                    "GIT-GATE",
-                    f"[GIT-GATE:{label}] `gh {pair}` is restricted to the resident Git/GitHub session (ROLE=git). "
-                    "Alternative: delegate `gh issue` / `gh pr` write operations to the resident Git session via `orca orchestration send`.",
-                )
+            if exe == "gh":
+                s1 = toks[1] if len(toks) > 1 else ""
+                pair = f"{s1} {toks[2]}".strip() if len(toks) > 2 else s1
+                if s1 not in GH_READONLY and pair not in GH_READONLY and not can_git_write:
+                    return (
+                        "GIT-GATE",
+                        f"[GIT-GATE:{label}] `gh {pair}` is restricted to the resident Git/GitHub session (ROLE=git). "
+                        "Alternative: delegate `gh issue` / `gh pr` write operations to the resident Git session via `orca orchestration send`.",
+                    )
 
-        if exe in ("orca", "orca-dev"):
-            sub = toks[1] if len(toks) > 1 else ""
-            sub2 = toks[2] if len(toks) > 2 else ""
-            is_report = sub == "orchestration" and sub2 in ORCA_ORCH_REPORT_SUBCMDS
-            if sub in ORCA_SPAWN_SUBCMDS and not is_report and not can_orca_spawn:
-                cmd_label = f"orca {sub} {sub2}".strip()
-                return (
-                    "RBAC",
-                    f"[RBAC:{label}] `{cmd_label}` is prohibited for `{label}`. "
-                    "Alternative: use `orca orchestration send` / `ask` / `reply` to report back to the concierge.",
-                )
-            if role is not None and sub == "orchestration" and sub2 == "worker-start":
-                return (
-                    "LAUNCH-GATE",
-                    f"[LAUNCH-GATE:{label}] Do not invoke raw `orca orchestration worker-start` directly. "
-                    f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|review|side|discussion|git ...` "
-                    "so the role token, opposite-vendor reviewer, and discussion context are wired deterministically.",
-                )
+            fgit_sub = _factory_git_subcmd(toks)
+            if fgit_sub is not None and role is not None and fgit_sub not in FGIT_READONLY_SUBCMDS:
+                if fgit_sub in FGIT_ORCH_SUBCMDS and not can_orca_spawn:
+                    return (
+                        "RBAC",
+                        f"[RBAC:{label}] `factory-git {fgit_sub}` is prohibited for `{label}`. "
+                        "Alternative: report back to the concierge via `orca orchestration send`.",
+                    )
+                if fgit_sub in FGIT_GIT_WRITE_SUBCMDS and not can_git_write:
+                    return (
+                        "GIT-GATE",
+                        f"[GIT-GATE:{label}] `factory-git {fgit_sub}` is restricted to the resident Git session (ROLE=git). "
+                        "Alternative: delegate worktree/commit/close operations to the resident Git session via `orca orchestration send`.",
+                    )
 
-        for m in REDIRECT_RE.finditer(_strip_quoted_literals(seg)):
-            target = _expand_vars(m.group(2).strip("'\""), cmd)
+            if exe in ("orca", "orca-dev"):
+                sub = toks[1] if len(toks) > 1 else ""
+                sub2 = toks[2] if len(toks) > 2 else ""
+                is_report = sub == "orchestration" and sub2 in ORCA_ORCH_REPORT_SUBCMDS
+                if sub in ORCA_SPAWN_SUBCMDS and not is_report and not can_orca_spawn:
+                    cmd_label = f"orca {sub} {sub2}".strip()
+                    return (
+                        "RBAC",
+                        f"[RBAC:{label}] `{cmd_label}` is prohibited for `{label}`. "
+                        "Alternative: use `orca orchestration send` / `ask` / `reply` to report back to the concierge.",
+                    )
+                if role is not None and sub == "orchestration" and sub2 == "worker-start":
+                    return (
+                        "LAUNCH-GATE",
+                        f"[LAUNCH-GATE:{label}] Do not invoke raw `orca orchestration worker-start` directly. "
+                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|review|side|discussion|git ...` "
+                        "so the role token, opposite-vendor reviewer, and discussion context are wired deterministically.",
+                    )
+
+        for raw_target in redirects:
+            target = _expand_vars(raw_target, cmd)
             if "$" in target:
                 continue
-            if target in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "&1", "&2") or target.startswith("/dev/fd/") or target.endswith(":"):
+            if target in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "&1", "&2", "-") or target.startswith("/dev/fd/") or target.endswith(":"):
                 continue
             err = check_write_path(target, ctx)
             if err:

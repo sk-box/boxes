@@ -24,7 +24,8 @@ from factory import layout
 ROLE_TOKENS: dict[str, str] = {"urc": "concierge", "urs": "side", "urw": "worker", "urg": "git"}
 ROLE_TO_TOKEN: dict[str, str] = {v: k for k, v in ROLE_TOKENS.items()}
 VALID_ROLES = frozenset(ROLE_TOKENS.values())
-ROLE_TOKEN_RE = re.compile(r"^[ \t>*`-]*[/$]?(" + "|".join(ROLE_TOKENS) + r")[ \t`*]*$", re.I | re.M)
+ROLE_TOKEN_RE = re.compile(r"^[ \t`*]*[/$]?(" + "|".join(ROLE_TOKENS) + r")[ \t`*]*$", re.I)
+TASK_MARKER_RE = re.compile(r"^[ \t]*=== TASK ===[ \t]*$", re.M)
 
 
 def _now() -> str:
@@ -150,7 +151,8 @@ def declare(
     spath = sessions_path(main_repo)
     sessions = layout.load_dict(spath)
     current = sessions.get(keys[0])
-    if _role_of(current) == role:
+    already_declared = isinstance(current, dict) and bool(current.get("declaredAt"))
+    if _role_of(current) == role and already_declared:
         return {"changed": False}
 
     orca = (orca_ids() or [""])[0]
@@ -171,8 +173,8 @@ def declare(
             if tab_id:
                 retired_orca_tabs[tab_id] = r
             sessions.pop(k, None)
-        if retired:
-            git_agent_path(main_repo).unlink(missing_ok=True)
+        # Always drop any stale git-agent.json: a resident git belongs strictly to the concierge that started it.
+        git_agent_path(main_repo).unlink(missing_ok=True)
 
     record_keys = list(dict.fromkeys(keys + ([orca] if (role == "git" and orca) else [])))
     for k in record_keys:
@@ -216,10 +218,22 @@ def declare(
 
 
 def parse_role_token(text: str) -> Optional[str]:
-    found = ROLE_TOKEN_RE.findall(text or "")
-    if not found:
+    """Parse a role token ONLY from the first meaningful line of a prompt (or right after `=== TASK ===`).
+
+    Scanning only the header prevents embedded specs or bullets (e.g. `urw` inside a review spec or `- urc`)
+    from hijacking a session's role.
+    """
+    if not text:
         return None
-    return ROLE_TOKENS[found[-1].lower()]
+    m_task = TASK_MARKER_RE.search(text)
+    body = text[m_task.end() :] if m_task else text
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line or line in ("<USER_REQUEST>", "</USER_REQUEST>"):
+            continue
+        m = ROLE_TOKEN_RE.match(line)
+        return ROLE_TOKENS[m.group(1).lower()] if m else None
+    return None
 
 
 def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] = None) -> str:
@@ -368,8 +382,10 @@ def git_agent_info(repo: Path) -> dict[str, Any]:
     gone = None
     live = live_orca_sessions()
     if info and live is not None:
-        sid = info.get("orcaSessionId") or info.get("sessionId")
-        if sid not in live:
+        # Only mark closed when a real `orcaSessionId` has been recorded and is no longer live.
+        # A freshly registered git session waiting for its first `urg` turn has no `orcaSessionId` yet.
+        orca_sid = info.get("orcaSessionId")
+        if orca_sid and orca_sid not in live:
             gone, info = info, None
     out: dict[str, Any] = {"repo": str(repo), "gitAgent": info, **({"closed": gone} if gone else {})}
     tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")
@@ -378,6 +394,5 @@ def git_agent_info(repo: Path) -> dict[str, Any]:
     else:
         out["nextStep"] = [
             f'{layout.GIT_BIN} launch --repo "{repo}" --role git',
-            f'{layout.GIT_BIN} register-session --repo "{repo}" --role git --dispatch-id <dispatchId>',
         ]
     return out

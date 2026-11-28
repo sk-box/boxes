@@ -33,6 +33,7 @@ class HookContext:
     worktree_root: Path
     cfg: dict[str, Any]
     role: Optional[str]
+    declared: bool
     allowed_root: Path
     checks: tuple[str, ...]
     policy_ctx: policy.PolicyContext
@@ -47,6 +48,7 @@ def resolve_context(event: Event) -> Optional[HookContext]:
 
     cfg = layout.load_config(main_repo)
     role, entry = sessions.lookup_session(main_repo, event.own_session_ids)
+    declared = bool(entry.get("declaredAt")) if isinstance(entry, dict) else False
 
     allowed_root = Path(entry["worktree"]).resolve() if (role == "worker" and entry.get("worktree")) else wt_root
     task_rec = tasks.find_by_worktree(main_repo, allowed_root) if role == "worker" else None
@@ -70,6 +72,7 @@ def resolve_context(event: Event) -> Optional[HookContext]:
         worktree_root=wt_root,
         cfg=cfg,
         role=role,
+        declared=declared,
         allowed_root=allowed_root,
         checks=checks,
         policy_ctx=pctx,
@@ -126,8 +129,8 @@ def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
 def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
     messages: list[str] = []
 
-    should_scan = bool(event.prompt) or ctx.role is None
-    if should_scan:
+    # Scan for a role token only until this session has formally declared its role (same across all vendors).
+    if not ctx.declared:
         new_role = sessions.parse_role_token(agents.first_prompts(event))
         if new_role:
             res = sessions.declare(ctx.main_repo, event.own_session_ids, new_role, worktree=ctx.worktree_root)

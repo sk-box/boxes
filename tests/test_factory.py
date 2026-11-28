@@ -666,6 +666,240 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_body)
         self.assertIn("稼働中 1件", html_body)
 
+    def test_close_pr_and_discard_not_bypassed_by_origin_remote_ref(self) -> None:
+        origin = self.base / "origin.git"
+        _git(["init", "--bare", "-b", "main", str(origin)], self.base)
+        _git(["remote", "add", "origin", str(origin)], self.repo)
+        _git(["push", "-u", "origin", "main"], self.repo)
+
+        t1 = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "PR-REM", "--title", "pushed"]).stdout)
+        wt1 = Path(t1["worktreePath"])
+        (wt1 / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef extra():\n    return 2\n", encoding="utf-8")
+        _fgit(["finish", "--repo", str(self.repo), "--task", "PR-REM"])
+        _git(["push", "-u", "origin", t1["branch"]], wt1)
+
+        # Pushed but NOT merged into main: both merged-pr and discarded (without --force) MUST refuse
+        r_pr = _fgit(["close", "--repo", str(self.repo), "--task", "PR-REM", "--outcome", "merged-pr"], check=False)
+        self.assertEqual(r_pr.returncode, 1)
+        self.assertIn("app.py", json.loads(r_pr.stdout)["wouldLose"]["filesThatDifferFromBase"])
+        self.assertTrue(wt1.exists())
+
+        r_drop = _fgit(["close", "--repo", str(self.repo), "--task", "PR-REM", "--outcome", "discarded"], check=False)
+        self.assertEqual(r_drop.returncode, 1)
+        self.assertTrue(wt1.exists())
+
+        # After squash merge into main, merged-pr succeeds and cleans everything up
+        _git(["merge", "-q", "--squash", t1["branch"]], self.repo)
+        _git(["commit", "-qm", "squashed"], self.repo)
+        r_ok = json.loads(_fgit(["close", "--repo", str(self.repo), "--task", "PR-REM", "--outcome", "merged-pr"]).stdout)
+        self.assertEqual(r_ok["status"], "merged")
+        self.assertFalse(wt1.exists())
+
+    def test_role_token_header_only_and_no_mid_session_overwrite(self) -> None:
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-TOK", "--title", "tok"]).stdout)
+        wt = Path(t["worktreePath"])
+
+        # Discussion spec starting with mismatched token must be rejected BEFORE context injection
+        bad_disc = _fgit(
+            [
+                "launch", "--repo", str(self.repo), "--role", "discussion", "--title", "設計",
+                "--discussion-context", "十分な長さの事前経緯テキストです。",
+                "--spec", "urw\n設計の論点", "--dry-run",
+            ],
+            check=False,
+        )
+        self.assertNotEqual(bad_disc.returncode, 0)
+
+        # Review spec embedding worker spec (`urw`) or `- urc` bullet stays `side` (read-only) and never retires concierge
+        rev_spec = json.loads(
+            _fgit(["launch", "--repo", str(self.repo), "--role", "review", "--task", "T-TOK", "--spec", "レビュー\n\n## 実装spec\nurw\n- urc\n確認", "--dry-run"]).stdout
+        )["spec"]
+        _declare(wt, rev_spec, "rev-clean")
+        edit_res = _hook("PreToolUse", {"cwd": str(wt), "session_id": "rev-clean", "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": str(wt / "app.py")}})
+        self.assertEqual(edit_res["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Already-declared concierge is NOT reclassified by pasting `urw` on a later prompt
+        _declare(self.repo, "urw\nこれをワーカーに渡して", CONCIERGE)
+        sess = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess[CONCIERGE]["role"], "concierge")
+        self.assertEqual(sess["rev-clean"]["role"], "side")
+
+    def test_factory_git_role_gate_and_worker_project_rule_protection(self) -> None:
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-FG", "--title", "fg"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw", WORKER)
+        _declare(self.repo, "urs", SIDE)
+        _declare(self.repo, "urg", GIT_AGENT)
+
+        bash = lambda cwd, sid, cmd: _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})["decision"]
+        # worker & side cannot invoke launch / finish / close / register-session, but can run readonly status
+        for sid, cwd in ((WORKER, wt), (SIDE, self.repo)):
+            self.assertEqual(bash(cwd, sid, f"{FGIT} launch --repo {self.repo} --role side --spec hi --dry-run"), "deny")
+            self.assertEqual(bash(cwd, sid, f"{FGIT} finish --repo {self.repo} --task T-FG"), "deny")
+            self.assertEqual(bash(cwd, sid, f"{FGIT} register-session --repo {self.repo} --role git"), "deny")
+            self.assertEqual(bash(cwd, sid, f"{FGIT} status --repo {self.repo}"), "allow")
+
+        # concierge can launch & inspect git-agent, but must delegate start/finish/close to resident git
+        self.assertEqual(bash(self.repo, CONCIERGE, f"{FGIT} launch --repo {self.repo} --role side --spec hi --dry-run"), "allow")
+        self.assertEqual(bash(self.repo, CONCIERGE, f"{FGIT} git-agent --repo {self.repo}"), "allow")
+        self.assertEqual(bash(self.repo, CONCIERGE, f"{FGIT} finish --repo {self.repo} --task T-FG"), "deny")
+
+        # git can execute start/finish/close
+        self.assertEqual(bash(self.repo, GIT_AGENT, f"{FGIT} finish --repo {self.repo} --task T-FG"), "allow")
+
+        # worker cannot overwrite main_repo/.factory/project-rule.md
+        pr_res = _hook("PreToolUse", {"cwd": str(wt), "session_id": WORKER, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": str(self.repo / ".factory" / "project-rule.md")}})
+        self.assertEqual(pr_res["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_close_merged_local_dirty_protection_conflict_abort_and_finish_checks(self) -> None:
+        # 1. finish shows stdout even when stderr has warnings
+        r_warn = self.base / "warn-repo"
+        r_warn.mkdir()
+        _git(["init", "-b", "main"], r_warn)
+        _git(["config", "user.email", "t@e.com"], r_warn)
+        _git(["config", "user.name", "T"], r_warn)
+        (r_warn / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(["add", "-A"], r_warn)
+        _git(["commit", "-m", "init"], r_warn)
+        _fgit(["init", str(r_warn), "--check", f"{sys.executable} -c \"import sys; sys.stderr.write('DeprecationWarning\\n'); print('ASSERT_FAILED_HERE'); sys.exit(1)\""])
+        _fgit(["start", "--repo", str(r_warn), "--task", "W-1", "--title", "w"])
+        fin_w = _fgit(["finish", "--repo", str(r_warn), "--task", "W-1"], check=False)
+        self.assertNotEqual(fin_w.returncode, 0)
+        self.assertIn("ASSERT_FAILED_HERE", fin_w.stderr)
+
+        # 2. detached HEAD worktree refused by finish
+        t_det = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-DET", "--title", "det"]).stdout)
+        wt_det = Path(t_det["worktreePath"])
+        _git(["checkout", "--detach", "HEAD"], wt_det)
+        (wt_det / "app.py").write_text("def add(a, b):\n    return a + b\n# det\n", encoding="utf-8")
+        fin_det = _fgit(["finish", "--repo", str(self.repo), "--task", "T-DET"], check=False)
+        self.assertNotEqual(fin_det.returncode, 0)
+        self.assertIn("detached HEAD", fin_det.stderr)
+
+        # 3. dirty worktree refused by merged-local, start rejects ready_for_merge reuse, conflict aborts cleanly
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-ML", "--title", "ml"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n# branch\n", encoding="utf-8")
+        _fgit(["finish", "--repo", str(self.repo), "--task", "T-ML"])
+
+        # Cannot reuse ready_for_merge task ID
+        dup = _fgit(["start", "--repo", str(self.repo), "--task", "T-ML", "--title", "v2"], check=False)
+        self.assertNotEqual(dup.returncode, 0)
+
+        # Dirty edit in worktree blocks merged-local without --force
+        (wt / "uncommitted.py").write_text("important = 1\n", encoding="utf-8")
+        dirty_res = _fgit(["close", "--repo", str(self.repo), "--task", "T-ML", "--outcome", "merged-local"], check=False)
+        self.assertEqual(dirty_res.returncode, 1)
+        self.assertIn("uncommitted.py", json.dumps(json.loads(dirty_res.stdout)["wouldLose"]))
+        self.assertTrue(wt.exists())
+        (wt / "uncommitted.py").unlink()
+
+        # Conflict on main aborts cleanly without leaving MERGE_HEAD or raw traceback
+        (self.repo / "app.py").write_text("def add(a, b):\n    return a + b\n# main\n", encoding="utf-8")
+        _git(["add", "app.py"], self.repo)
+        _git(["commit", "-m", "main edit"], self.repo)
+        conf_res = _fgit(["close", "--repo", str(self.repo), "--task", "T-ML", "--outcome", "merged-local"], check=False)
+        self.assertNotEqual(conf_res.returncode, 0)
+        self.assertNotIn("CalledProcessError", conf_res.stderr)
+        self.assertIn("aborted cleanly", conf_res.stderr)
+        self.assertFalse((self.repo / ".git" / "MERGE_HEAD").exists())
+
+    def test_git_safety_tokens_quoted_redirects_and_heredoc_safety(self) -> None:
+        cfg_path = self.repo / "factory.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["protectedBranches"] = ["main"]
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        _declare(self.repo, "urg", GIT_AGENT)
+
+        bash = lambda sid, cmd: _hook("PreToolUse", {"cwd": str(self.repo), "session_id": sid, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})["decision"]
+        # git -C destructive & protected-branch push variants are all blocked
+        for dangerous in (
+            f"git -C {self.repo} reset --hard HEAD",
+            f"git -C {self.repo} push --force origin feat",
+            f"git -C {self.repo} clean -fdx",
+            "git push",
+            "git push origin HEAD:refs/heads/main",
+            "git push origin +main",
+        ):
+            self.assertEqual(bash(GIT_AGENT, dangerous), "deny", dangerous)
+
+        # Heredoc mentioning `git reset --hard` in its body is NOT false-positive blocked
+        self.assertEqual(bash(GIT_AGENT, f"cat <<'EOF' > /tmp/factory/{self.repo.name}/note.md\nDo not run git reset --hard\nEOF"), "allow")
+
+        # Quoted, no-space, and `&>` redirections are blocked by shlex-based policy
+        for redir in (
+            'echo pwn > "app.py"',
+            'echo pwn > ".factory/sessions.json"',
+            "echo pwn>app.py",
+            "echo pwn &> app.py",
+        ):
+            self.assertEqual(bash(CONCIERGE, redir), "deny", redir)
+
+    def test_resident_git_launch_registers_and_antigravity_prereg_declares(self) -> None:
+        mock_bin = self.base / "mock_bin_git"
+        mock_bin.mkdir()
+        mock_orca = mock_bin / "orca"
+        mock_orca.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "if sys.argv[1:3] == ['agent', 'list']:\n"
+            "    print(json.dumps({'result': {'agents': [{'orcaSessionId': 'orca-git-live'}]}}))\n"
+            "elif sys.argv[1:3] == ['account', 'list']:\n"
+            "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'error'}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
+            "else:\n"
+            "    print(json.dumps({'result': {'dispatchId': 'disp-auto-1', 'sessionId': 'structworker_1'}}))\n",
+            encoding="utf-8",
+        )
+        mock_orca.chmod(mock_orca.stat().st_mode | stat.S_IXUSR)
+        menv = {"PATH": f"{mock_bin}:{os.environ['PATH']}", "FACTORY_ORCA_LIVE": "1"}
+
+        # Unavailable provider (claude=error) is NOT selected as reviewer
+        q = json.loads(_fgit(["quota"], env_extra=menv).stdout)
+        self.assertEqual(q["recommended"]["agent"], "codex")
+        self.assertEqual(q["reviewer"]["agent"], "codex")
+
+        # `launch --role git` automatically registers git-agent.json and git-agent does NOT prematurely report closed
+        gl = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "git"], env_extra=menv).stdout)
+        self.assertEqual(gl["registered"]["dispatchId"], "disp-auto-1")
+        ga_before = json.loads(_fgit(["git-agent", "--repo", str(self.repo)], env_extra=menv).stdout)
+        self.assertIsNotNone(ga_before["gitAgent"])
+
+        # Pre-registered Antigravity git session runs `declare()` on first PreInvocation and backfills orcaSessionId
+        tp = self.base / "git_t.jsonl"
+        tp.write_text(json.dumps({"type": "USER_INPUT", "content": "urg\n待機"}) + "\n", encoding="utf-8")
+        pi = _hook("PreInvocation", {"cwd": str(self.repo), "conversationId": "agy-git-1", "transcriptPath": str(tp)}, {**menv, "ORCA_AGENT_SESSION_ID": "orca-git-live"})
+        self.assertTrue(pi.get("injectSteps"))
+        ga_after = json.loads((self.repo / ".factory" / "git-agent.json").read_text(encoding="utf-8"))
+        self.assertEqual(ga_after["orcaSessionId"], "orca-git-live")
+
+        # Stale git-agent.json is always removed when a new concierge declares `urc` even if sessions.json was cleared
+        (self.repo / ".factory" / "sessions.json").write_text("{}\n", encoding="utf-8")
+        _declare(self.repo, "urc", "fresh-concierge")
+        self.assertFalse((self.repo / ".factory" / "git-agent.json").exists())
+
+    def test_factory_card_honors_non_first_recommended_choice(self) -> None:
+        out_dir = self.base / "scratch-rec"
+        spec = {
+            "decisions": [
+                {
+                    "title": "マージ方法",
+                    "choices": [
+                        {"label": "見送る", "reply": "見送って", "recommended": False},
+                        {"label": "マージする", "reply": "マージして", "recommended": True},
+                    ],
+                },
+                {
+                    "title": "選択",
+                    "choices": [{"label": "A"}, {"label": "B", "recommended": True}],
+                },
+            ]
+        }
+        res = subprocess.run([str(FCARD), "--out-dir", str(out_dir)], input=json.dumps(spec), capture_output=True, text=True, check=True)
+        html_body = Path(json.loads(res.stdout)["path"]).read_text(encoding="utf-8")
+        self.assertIn('const state = {"d1": "マージして", "d2": "2は「B」で進めて。"};', html_body)
+        self.assertEqual(html_body.count('<span class="rec">(推奨)</span>'), 2)
+        self.assertIn('<button class="choice-btn selected" data-val="マージして">', html_body)
+        self.assertIn('<button class="choice-btn selected" data-val="2は「B」で進めて。">', html_body)
+
 
 if __name__ == "__main__":
     unittest.main()
