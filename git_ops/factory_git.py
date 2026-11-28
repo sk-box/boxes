@@ -94,6 +94,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
             spec_file=args.spec_file,
             discussion_context=args.discussion_context,
             agent=args.agent,
+            model=args.model,
+            effort=args.effort,
+            worktree=args.worktree,
             keep_open=args.keep_open,
             dry_run=args.dry_run,
         )
@@ -221,6 +224,9 @@ def main() -> int:
     p_la.add_argument("--spec", default=None)
     p_la.add_argument("--discussion-context", default=None, help="File path or text of prior context (required for --role discussion)")
     p_la.add_argument("--agent", default=None)
+    p_la.add_argument("--model", default=None)
+    p_la.add_argument("--effort", default=None)
+    p_la.add_argument("--worktree", default=None, help="Explicit Orca --worktree value (e.g. current, id:..., path:...)")
     p_la.add_argument("--keep-open", action="store_true")
     p_la.add_argument("--dry-run", action="store_true", help="Write spec and print command without invoking orca")
     p_la.set_defaults(func=cmd_launch)

@@ -57,8 +57,9 @@ def _profile_args(prof: dict[str, str]) -> list[str]:
     out = ["--agent", prof["agent"]]
     if prof.get("model"):
         out.extend(["--model", prof["model"]])
-    if prof.get("effort"):
-        out.extend(["--effort", prof["effort"]])
+        # Orca CLI accepts `--effort` only when `--model` is also specified.
+        if prof.get("effort"):
+            out.extend(["--effort", prof["effort"]])
     return out
 
 
@@ -122,14 +123,30 @@ def pick_worker_profile(
     }
 
 
-def _resolve_profile(role: str, agent_override: Optional[str], task_rec: Optional[dict[str, Any]]) -> dict[str, str]:
+def _resolve_profile(
+    role: str,
+    agent_override: Optional[str],
+    model_override: Optional[str],
+    effort_override: Optional[str],
+    task_rec: Optional[dict[str, Any]],
+) -> dict[str, str]:
     if agent_override:
         if agent_override in DEFAULT_AGENT_PROFILES:
-            return dict(DEFAULT_AGENT_PROFILES[agent_override])
-        return {"agent": agent_override}
-    worker_agent = str(task_rec.get("workerAgent") or "") if isinstance(task_rec, dict) else ""
-    q = pick_worker_profile(prefer_opposite_of=worker_agent or None)
-    return dict(q["reviewer"] if role == "review" else q["recommended"])
+            prof = dict(DEFAULT_AGENT_PROFILES[agent_override])
+        else:
+            prof = {"agent": agent_override}
+    else:
+        worker_agent = str(task_rec.get("workerAgent") or "") if isinstance(task_rec, dict) else ""
+        q = pick_worker_profile(prefer_opposite_of=worker_agent or None)
+        prof = dict(q["reviewer"] if role == "review" else q["recommended"])
+
+    if model_override:
+        prof["model"] = model_override
+    if effort_override:
+        if not prof.get("model"):
+            raise SystemExit("`--effort` requires `--model` (or an agent with a default model).")
+        prof["effort"] = effort_override
+    return prof
 
 
 def _read_text_or_file(value: str) -> str:
@@ -174,6 +191,9 @@ def launch_session(
     spec_file: Optional[str] = None,
     discussion_context: Optional[str] = None,
     agent: Optional[str] = None,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+    worktree: Optional[str] = None,
     keep_open: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -193,6 +213,8 @@ def launch_session(
             raise SystemExit(f"Unknown task: {task_id}")
     elif task_id:
         task_rec = tasks.load_tasks(repo).get(task_id)
+        if not task_rec:
+            raise SystemExit(f"Unknown task: {task_id}")
 
     raw_spec = ""
     if spec_file:
@@ -206,7 +228,7 @@ def launch_session(
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
 
     final_spec = _prepare_spec(role, token, raw_spec, discussion_context)
-    prof = _resolve_profile(role, agent, task_rec)
+    prof = _resolve_profile(role, agent, model, effort, task_rec)
 
     if role == "git":
         effective_title = title or f"Git 常駐 {repo.name}"
@@ -222,12 +244,17 @@ def launch_session(
         effective_title = title or (task_rec["title"] if task_rec else role)
         effective_keep_open = keep_open
 
-    wt_arg = "current"
-    if task_rec and role in ("worker", "review"):
+    if worktree:
+        wt_arg = worktree
+    elif task_rec and role != "git":
         if task_rec.get("orcaWorktreeId"):
             wt_arg = f"id:{task_rec['orcaWorktreeId']}"
         elif task_rec.get("worktreePath"):
             wt_arg = f"path:{task_rec['worktreePath']}"
+        else:
+            wt_arg = "current"
+    else:
+        wt_arg = "current"
 
     tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")
     tdir.mkdir(parents=True, exist_ok=True)
@@ -247,7 +274,7 @@ def launch_session(
     if effective_keep_open:
         cmd.append("--keep-open")
     cmd.extend(_profile_args(prof))
-    cmd.extend(["--task-title", effective_title, "--spec-file", str(out_spec)])
+    cmd.extend(["--task-title", effective_title, "--spec-file", str(out_spec), "--json"])
 
     info: dict[str, Any] = {
         "role": role,

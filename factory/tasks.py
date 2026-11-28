@@ -175,6 +175,7 @@ def start_task(
         if res.returncode != 0:
             raise SystemExit(f"git worktree add failed: {res.stderr or res.stdout}")
 
+    layout.exclude_wiring(repo)
     agents.wire_hooks(wt_path)
 
     task_checks = list(checks) if checks else list(cfg.get("checks") or [])
@@ -231,6 +232,7 @@ def finish_task(
             raise SystemExit(f"Check failed (`{cmd}`):\n{out}")
 
     _run(["git", "add", "-A"], cwd=wt_path)
+    _run(["git", "reset", "-q", "HEAD", "--", *layout.FINISH_UNSTAGE_PATHS], cwd=wt_path, check=False)
     if not _run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip():
         raise SystemExit(f"No changes to commit in {wt_path}")
 
@@ -258,11 +260,19 @@ def _remove_worktree(repo: Path, task: dict[str, Any]) -> bool:
     return removed
 
 
+def _is_factory_wiring_status_line(line: str) -> bool:
+    rel = line[3:].strip() if len(line) > 3 else line.strip()
+    if " -> " in rel:
+        rel = rel.split(" -> ", 1)[1].strip()
+    rel = rel.strip('"')
+    return any(rel == p or rel.startswith(p + "/") for p in layout.FINISH_UNSTAGE_PATHS)
+
+
 def _uncommitted_files(wt_path: Optional[Path]) -> list[str]:
     if not wt_path or not wt_path.is_dir():
         return []
-    st = _run(["git", "status", "--porcelain"], cwd=wt_path, check=False).stdout.strip()
-    return [ln for ln in st.splitlines() if ln.strip()]
+    st = _run(["git", "status", "--porcelain"], cwd=wt_path, check=False).stdout
+    return [ln for ln in st.splitlines() if ln.strip() and not _is_factory_wiring_status_line(ln)]
 
 
 def _check_branch_loss(repo: Path, branch: str, base: str, wt_path: Optional[Path], outcome: str) -> tuple[Optional[str], dict[str, Any]]:

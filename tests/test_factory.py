@@ -340,6 +340,8 @@ class TestSoftwareFactory(unittest.TestCase):
             "import json, sys\n"
             "if sys.argv[1:3] == ['account', 'list']:\n"
             "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'ok', 'weekly': {'usedPercent': 10}}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
+            "elif '--json' not in sys.argv:\n"
+            "    print('Started worker (plain text without --json)')\n"
             "else:\n"
             "    print(json.dumps({'ok': True, 'argv': sys.argv[1:]}))\n",
             encoding="utf-8",
@@ -347,13 +349,14 @@ class TestSoftwareFactory(unittest.TestCase):
         mock_orca.chmod(mock_orca.stat().st_mode | stat.S_IXUSR)
         mock_env = {"PATH": f"{mock_bin}:{os.environ['PATH']}", "FACTORY_ORCA_LIVE": "1"}
 
-        # 1. Worker launch prepends `urw` and records workerAgent=claude in tasks.json
+        # 1. Worker launch prepends `urw`, passes `--json`, and records workerAgent=claude in tasks.json
         w_out = json.loads(
             _fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--spec", "Implement search"], env_extra=mock_env).stdout
         )
         self.assertEqual(w_out["token"], "urw")
         self.assertEqual(w_out["profile"]["agent"], "claude")
         self.assertTrue(Path(w_out["specFile"]).read_text(encoding="utf-8").startswith("urw\n"))
+        self.assertIn("--json", w_out["orca"]["argv"])
         self.assertIn(f"path:{t['worktreePath']}", w_out["orca"]["argv"])
 
         # 2. Review launch uses `urs` (read-only side role, NOT urw) and automatically picks opposite vendor (codex)
@@ -845,6 +848,8 @@ class TestSoftwareFactory(unittest.TestCase):
             "    print(json.dumps({'result': {'agents': [{'orcaSessionId': 'orca-git-live'}]}}))\n"
             "elif sys.argv[1:3] == ['account', 'list']:\n"
             "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'error'}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
+            "elif '--json' not in sys.argv:\n"
+            "    print('Started git worker (plain text without --json)')\n"
             "else:\n"
             "    print(json.dumps({'result': {'dispatchId': 'disp-auto-1', 'sessionId': 'structworker_1'}}))\n",
             encoding="utf-8",
@@ -899,6 +904,91 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(html_body.count('<span class="rec">(推奨)</span>'), 2)
         self.assertIn('<button class="choice-btn selected" data-val="マージして">', html_body)
         self.assertIn('<button class="choice-btn selected" data-val="2は「B」で進めて。">', html_body)
+
+    def test_finish_excludes_tracked_wiring_files_and_close_succeeds(self) -> None:
+        # Simulate an older repo where `.agents/hooks.json` is already git-tracked in main
+        hooks_path = self.repo / ".agents" / "hooks.json"
+        hooks_path.parent.mkdir(parents=True, exist_ok=True)
+        hooks_path.write_text(json.dumps({"software-factory": {"legacy": True}}) + "\n", encoding="utf-8")
+        _git(["add", "-f", ".agents/hooks.json"], self.repo)
+        _git(["commit", "-m", "track legacy hooks"], self.repo)
+
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-TRK", "--title", "tracked wiring"]).stdout)
+        wt = Path(t["worktreePath"])
+        # `wire_hooks(wt)` modified the tracked `.agents/hooks.json`; edit real source as well
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef tracked_ok():\n    return True\n", encoding="utf-8")
+        _fgit(["finish", "--repo", str(self.repo), "--task", "T-TRK"])
+
+        committed_files = _git(["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"], wt).stdout.splitlines()
+        self.assertEqual(committed_files, ["app.py"])
+        self.assertNotIn(".agents/hooks.json", committed_files)
+
+        # `close --outcome merged-local` must not choke on the unstaged wiring diff in the worktree
+        closed = json.loads(_fgit(["close", "--repo", str(self.repo), "--task", "T-TRK", "--outcome", "merged-local"]).stdout)
+        self.assertEqual(closed["status"], "merged")
+        self.assertFalse(wt.exists())
+
+    def test_launch_supports_model_effort_and_worktree_overrides(self) -> None:
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-OPT", "--title", "opts"]).stdout)
+
+        # 1. Explicit --model and --effort override defaults
+        o1 = json.loads(
+            _fgit([
+                "launch", "--repo", str(self.repo), "--role", "side",
+                "--agent", "claude", "--model", "claude-sonnet-4-6", "--effort", "medium",
+                "--spec", "Investigate", "--dry-run",
+            ]).stdout
+        )
+        self.assertEqual(o1["profile"], {"agent": "claude", "model": "claude-sonnet-4-6", "effort": "medium"})
+        self.assertIn("--model", o1["command"])
+        self.assertIn("claude-sonnet-4-6", o1["command"])
+        self.assertIn("--effort", o1["command"])
+        self.assertIn("medium", o1["command"])
+        self.assertIn("--json", o1["command"])
+
+        # 2. Non-default agent (e.g. antigravity) without --model omits both --model and --effort
+        o2 = json.loads(
+            _fgit(["launch", "--repo", str(self.repo), "--role", "side", "--agent", "antigravity", "--spec", "Investigate", "--dry-run"]).stdout
+        )
+        self.assertEqual(o2["profile"], {"agent": "antigravity"})
+        self.assertNotIn("--model", o2["command"])
+        self.assertNotIn("--effort", o2["command"])
+
+        # 3. --effort without --model on a non-default agent fails clearly instead of producing an invalid orca command
+        bad_eff = _fgit(
+            ["launch", "--repo", str(self.repo), "--role", "side", "--agent", "antigravity", "--effort", "high", "--spec", "Investigate", "--dry-run"],
+            check=False,
+        )
+        self.assertNotEqual(bad_eff.returncode, 0)
+        self.assertIn("--model", bad_eff.stderr)
+
+        # 4. --agent antigravity with both --model and --effort passes both
+        o3 = json.loads(
+            _fgit([
+                "launch", "--repo", str(self.repo), "--role", "side",
+                "--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "high",
+                "--spec", "Investigate", "--dry-run",
+            ]).stdout
+        )
+        self.assertEqual(o3["profile"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
+        self.assertIn("--model", o3["command"])
+        self.assertIn("--effort", o3["command"])
+
+        # 5. --role side with --task resolves that task's worktree; explicit --worktree overrides it
+        o4 = json.loads(
+            _fgit(["launch", "--repo", str(self.repo), "--role", "side", "--task", "T-OPT", "--spec", "Inspect task wt", "--dry-run"]).stdout
+        )
+        self.assertEqual(o4["worktree"], f"path:{t['worktreePath']}")
+
+        o5 = json.loads(
+            _fgit([
+                "launch", "--repo", str(self.repo), "--role", "discussion",
+                "--task", "T-OPT", "--worktree", "id:custom-wt-1",
+                "--discussion-context", "十分な長さの議論の事前経緯です。",
+                "--spec", "論点", "--dry-run",
+            ]).stdout
+        )
+        self.assertEqual(o5["worktree"], "id:custom-wt-1")
 
 
 if __name__ == "__main__":

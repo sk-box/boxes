@@ -34,6 +34,13 @@ PROTECTED_PATHS: tuple[str, ...] = (
     ".claude/settings.local.json",
     ".codex/hooks.json",
 )
+# Factory wiring/state paths that must never be committed by `factory-git finish` (even if tracked in older repos).
+FINISH_UNSTAGE_PATHS: tuple[str, ...] = (
+    ".factory",
+    ".agents/hooks.json",
+    ".claude/settings.local.json",
+    ".codex/hooks.json",
+)
 
 REPO_RULES = "project-rule.md"
 DEFAULT_WORK_DIR = ".factory/work"
