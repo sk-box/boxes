@@ -80,7 +80,7 @@ def resolve_context(event: Event) -> Optional[HookContext]:
 
 
 def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
-    """Warn when an active session's transcript grows large (Antigravity PreInvocation)."""
+    """Warn when an active session's transcript grows large (PreInvocation & UserPromptSubmit)."""
     if ctx.role is None:
         return None
     tp = event.transcript_path
@@ -150,10 +150,9 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
                         messages.append(summary)
                 ctx = resolve_context(event) or ctx
 
-    if event.kind == "PreInvocation":
-        guard_msg = _check_context_guard(event, ctx)
-        if guard_msg:
-            messages.append(guard_msg)
+    guard_msg = _check_context_guard(event, ctx)
+    if guard_msg:
+        messages.append(guard_msg)
 
     return Inject(tuple(messages))
 

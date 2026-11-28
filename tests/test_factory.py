@@ -222,6 +222,12 @@ class TestSoftwareFactory(unittest.TestCase):
         pre_cooldown = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp)})
         self.assertFalse(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in pre_cooldown.get("injectSteps", [])))
 
+        # Claude / Codex `UserPromptSubmit` also runs CONTEXT-GUARD when `transcript_path` grows large
+        tp_cc = self.base / "cc.jsonl"
+        tp_cc.write_text(("x" * 2000 + "\n") * 320, encoding="utf-8")
+        cc_warn = _hook("UserPromptSubmit", {"cwd": str(self.repo), "hook_event_name": "UserPromptSubmit", "prompt": "status?", "transcript_path": str(tp_cc)})
+        self.assertIn("CONTEXT-GUARD", cc_warn["hookSpecificOutput"]["additionalContext"])
+
     def test_e2e_start_finish_close_merged_local_and_protected_branch(self) -> None:
         team = self.base / "team-repo"
         team.mkdir()
