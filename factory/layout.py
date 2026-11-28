@@ -1,0 +1,219 @@
+"""Repository layout, path resolution, and wiring/document path rules.
+
+Hides:
+- How the main checkout and current worktree root are located (`.git` dir/file & `commondir`)
+- Where factory state files, wiring files, documents, and disposable tmp files live
+- Which filenames are allowed in the document folder (`docs_dir`)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Optional
+
+ENGINE_ROOT = Path(__file__).resolve().parent.parent
+HOOK_BIN = ENGINE_ROOT / "bin" / "factory-hook"
+GIT_BIN = ENGINE_ROOT / "bin" / "factory-git"
+
+# Single source of truth for all factory wiring/config files excluded via `.git/info/exclude`
+# and protected from hand-editing by agent sessions.
+WIRING_FILES: tuple[str, ...] = (
+    ".factory/",
+    "factory.json",
+    ".agents/hooks.json",
+    ".claude/settings.local.json",
+    ".codex/hooks.json",
+)
+PROTECTED_PATHS: tuple[str, ...] = (
+    "factory.json",
+    ".agents/hooks.json",
+    ".claude/settings.local.json",
+    ".codex/hooks.json",
+)
+
+REPO_RULES = "project-rule.md"
+DEFAULT_WORK_DIR = ".factory/work"
+WORK_ROOT_FILES = frozenset({"handoff.md"})
+WORK_ACTIVE_FILES = frozenset({"spec.md", "spec.html", "review.md", "draft.md", "report.md"})
+
+
+def load_json(path: Path, default: Any = None) -> Any:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+    return default
+
+
+def load_dict(path: Path) -> dict[str, Any]:
+    data = load_json(path, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def is_within(child: str | Path, parent: str | Path) -> bool:
+    try:
+        c = os.path.realpath(str(child))
+        p = os.path.realpath(str(parent))
+        return os.path.commonpath([c, p]) == p
+    except ValueError:
+        return False
+
+
+def _git_common_dir_from_file(git_file: Path) -> Optional[Path]:
+    """Resolve git common dir from a worktree's `.git` file without spawning git."""
+    try:
+        first = git_file.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first.startswith("gitdir:"):
+        return None
+    raw = first.split(":", 1)[1].strip()
+    gitdir = Path(raw)
+    if not gitdir.is_absolute():
+        gitdir = (git_file.parent / gitdir).resolve()
+    else:
+        gitdir = gitdir.resolve()
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if rel:
+                return (gitdir / rel).resolve()
+        except OSError:
+            pass
+    return gitdir
+
+
+def resolve_repo(start: str | Path) -> tuple[Optional[Path], Optional[Path]]:
+    """Return `(worktree_root, main_repo)` for a path inside a git repo, or `(None, None)`."""
+    if not start:
+        return None, None
+    cur = Path(os.path.realpath(str(start)))
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    if cur.is_file():
+        cur = cur.parent
+    for d in (cur, *cur.parents):
+        dot_git = d / ".git"
+        if dot_git.is_dir():
+            resolved = d.resolve()
+            return resolved, resolved
+        if dot_git.is_file():
+            common = _git_common_dir_from_file(dot_git)
+            if common is not None:
+                return d.resolve(), common.parent.resolve()
+            # Fallback to git CLI if `.git` file format is unusual
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(d), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return d.resolve(), Path(res.stdout.strip()).resolve().parent
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return d.resolve(), d.resolve()
+    return None, None
+
+
+def git_common_dir(repo: Path) -> Path:
+    dot_git = repo / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    if dot_git.is_file():
+        common = _git_common_dir_from_file(dot_git)
+        if common is not None:
+            return common
+    res = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return Path(res.stdout.strip()).resolve()
+
+
+def config_path(main_repo: Path) -> Path:
+    return main_repo / "factory.json"
+
+
+def load_config(main_repo: Optional[Path]) -> dict[str, Any]:
+    if not main_repo:
+        return {}
+    return load_dict(config_path(main_repo))
+
+
+def state_file(main_repo: Path, name: str) -> Path:
+    return main_repo / ".factory" / name
+
+
+def project_rule_path(main_repo: Path) -> Path:
+    return main_repo / ".factory" / REPO_RULES
+
+
+def docs_dir(main_repo: Path, cfg: Optional[dict[str, Any]] = None) -> Path:
+    """Single document directory for a repo: configured `workDir` or `.factory/work`."""
+    c = cfg if cfg is not None else load_config(main_repo)
+    work_rel = str(c.get("workDir") or DEFAULT_WORK_DIR)
+    expanded = os.path.expanduser(work_rel)
+    return Path(os.path.realpath(os.path.join(str(main_repo), expanded)))
+
+
+def task_docs_dir(main_repo: Path, task_id: str, cfg: Optional[dict[str, Any]] = None) -> Optional[Path]:
+    if not task_id or "/" in task_id or "\\" in task_id or task_id in (".", ".."):
+        return None
+    return docs_dir(main_repo, cfg) / "active" / task_id
+
+
+def cleanup_task_docs(main_repo: Path, task_id: str, cfg: Optional[dict[str, Any]] = None) -> bool:
+    target = task_docs_dir(main_repo, task_id, cfg)
+    if target and target.is_dir():
+        shutil.rmtree(target)
+        return True
+    return False
+
+
+def is_allowed_doc(resolved: str | Path, work_dir: str | Path) -> bool:
+    """Only well-defined factory working files belong in `docs_dir`."""
+    try:
+        rel = os.path.relpath(os.path.realpath(str(resolved)), os.path.realpath(str(work_dir)))
+    except ValueError:
+        return False
+    parts = Path(rel).parts
+    if len(parts) == 1:
+        return parts[0] in WORK_ROOT_FILES
+    if len(parts) == 2 and parts[0] == "decisions":
+        return parts[1].endswith(".md") and not parts[1].startswith(".")
+    if len(parts) == 3 and parts[0] == "active":
+        return bool(parts[1]) and not parts[1].startswith(".") and parts[2] in WORK_ACTIVE_FILES
+    return False
+
+
+def tmp_dir(main_repo: Optional[Path]) -> Optional[Path]:
+    if not main_repo:
+        return None
+    return Path(os.path.realpath(os.path.join("/tmp/factory", main_repo.name)))
+
+
+def exclude_wiring(repo: Path) -> None:
+    """Exclude all factory wiring/state files via `<common-dir>/info/exclude` (applies to main & worktrees)."""
+    exclude_file = git_common_dir(repo) / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_file.read_text(encoding="utf-8") if exclude_file.is_file() else ""
+    existing_set = set(existing.splitlines())
+    to_add = [ln for ln in WIRING_FILES if ln not in existing_set]
+    if to_add:
+        prefix = "\n" if existing and not existing.endswith("\n") else ""
+        exclude_file.write_text(existing + prefix + "\n".join(to_add) + "\n", encoding="utf-8")

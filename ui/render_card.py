@@ -17,26 +17,17 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from factory import tasks
+
 
 def _esc(val: Any) -> str:
     return html.escape(str(val or ""), quote=True)
 
 
 def _load_task_counts(repo: str | None) -> dict[str, int]:
-    if not repo:
-        return {"running": 0, "ready": 0}
-    p = Path(repo).resolve() / ".factory" / "tasks.json"
-    if not p.is_file():
-        return {"running": 0, "ready": 0}
-    try:
-        tasks = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {"running": 0, "ready": 0}
-    vals = list(tasks.values()) if isinstance(tasks, dict) else []
-    return {
-        "running": sum(1 for t in vals if t.get("status") == "open"),
-        "ready": sum(1 for t in vals if t.get("status") == "ready_for_merge"),
-    }
+    return tasks.counts(Path(repo).resolve() if repo else None)
 
 
 def render_html(spec: dict[str, Any], counts: dict[str, int]) -> str:

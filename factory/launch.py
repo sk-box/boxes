@@ -1,0 +1,276 @@
+"""Model/quota selection and unified Orca session launching (`factory-git launch`).
+
+Hides:
+- Default agent/model profiles and quota fallback thresholds
+- Opposite-vendor reviewer selection
+- Prepending role tokens (`urw`/`urs`/`urg`) to launch specs
+- Enforcing non-empty discussion context for discussion seats
+- Assembling `orca orchestration worker-start` arguments
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from factory import layout, sessions, tasks
+
+DEFAULT_AGENT_PROFILES: dict[str, dict[str, str]] = {
+    "claude": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+    "codex": {"agent": "codex", "model": "gpt-6-astra", "effort": "high"},
+}
+QUOTA_SWITCH_THRESHOLD = 85
+
+LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
+    "worker": "urw",
+    "review": "urs",      # Reviews are read-only & do not run worker Stop checks
+    "side": "urs",
+    "discussion": "urs",  # Keep-open interactive seat with mandatory prior context
+    "git": "urg",
+}
+
+DISCUSSION_CTX_HEADING_RE = re.compile(r"^[ \t]*#{1,4}[ \t]*(?:ここまでの経緯|これまでの経緯)", re.M)
+
+
+def _provider_used_percent(rl: dict[str, Any]) -> Optional[int]:
+    if not isinstance(rl, dict) or rl.get("status") != "ok":
+        return None
+    vals = []
+    for k in ("session", "weekly"):
+        w = rl.get(k)
+        if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
+            vals.append(int(w["usedPercent"]))
+    return max(vals) if vals else 0
+
+
+def _profile_flags(prof: dict[str, str]) -> str:
+    return f"--agent {prof['agent']} --model {prof['model']} --effort {prof['effort']}"
+
+
+def _profile_args(prof: dict[str, str]) -> list[str]:
+    out = ["--agent", prof["agent"]]
+    if prof.get("model"):
+        out.extend(["--model", prof["model"]])
+    if prof.get("effort"):
+        out.extend(["--effort", prof["effort"]])
+    return out
+
+
+def pick_worker_profile(
+    rate_limits: Optional[dict[str, Any]] = None,
+    prefer_opposite_of: Optional[str] = None,
+) -> dict[str, Any]:
+    """Default to Claude Opus 5.5 high; switch to Codex Astra high if Claude >= 85%.
+
+    Also selects `reviewer` from the opposite vendor whenever its quota is below the threshold.
+    """
+    if rate_limits is None:
+        orca_bin = shutil.which("orca") if os.environ.get("FACTORY_ORCA_LIVE") != "0" else None
+        if orca_bin:
+            try:
+                res = subprocess.run([orca_bin, "account", "list", "--json"], capture_output=True, text=True, check=False, timeout=15)
+                if res.returncode == 0:
+                    rate_limits = json.loads(res.stdout).get("result", {}).get("rateLimits", {})
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                rate_limits = {}
+    rate_limits = rate_limits or {}
+
+    claude_pct = _provider_used_percent(rate_limits.get("claude", {}))
+    codex_pct = _provider_used_percent(rate_limits.get("codex", {}))
+
+    chosen = "claude"
+    ask_user = False
+    reason = "default (claude)"
+
+    if claude_pct is not None and claude_pct >= QUOTA_SWITCH_THRESHOLD:
+        if codex_pct is not None and codex_pct < QUOTA_SWITCH_THRESHOLD:
+            chosen = "codex"
+            reason = f"claude at {claude_pct}% (>= {QUOTA_SWITCH_THRESHOLD}%), falling back to codex ({codex_pct}%)"
+        else:
+            ask_user = True
+            reason = f"both claude ({claude_pct}%) and codex ({codex_pct}%) are near limit (>= {QUOTA_SWITCH_THRESHOLD}%)"
+    elif claude_pct is None and codex_pct is not None:
+        chosen = "codex"
+        reason = "claude quota unavailable, using codex"
+
+    prof = dict(DEFAULT_AGENT_PROFILES[chosen])
+
+    base_for_review = prefer_opposite_of if prefer_opposite_of in DEFAULT_AGENT_PROFILES else chosen
+    other = "codex" if base_for_review == "claude" else "claude"
+    other_pct = codex_pct if other == "codex" else claude_pct
+    if other_pct is None or other_pct < QUOTA_SWITCH_THRESHOLD:
+        rev_key = other
+    else:
+        rev_key = base_for_review
+    rev = dict(DEFAULT_AGENT_PROFILES[rev_key])
+
+    return {
+        "recommended": prof,
+        "flags": _profile_flags(prof),
+        "reviewer": rev,
+        "reviewerFlags": _profile_flags(rev),
+        "askUser": ask_user,
+        "reason": reason,
+        "usage": {"claudeUsedPercent": claude_pct, "codexUsedPercent": codex_pct},
+    }
+
+
+def _resolve_profile(role: str, agent_override: Optional[str], task_rec: Optional[dict[str, Any]]) -> dict[str, str]:
+    if agent_override:
+        if agent_override in DEFAULT_AGENT_PROFILES:
+            return dict(DEFAULT_AGENT_PROFILES[agent_override])
+        return {"agent": agent_override}
+    worker_agent = str(task_rec.get("workerAgent") or "") if isinstance(task_rec, dict) else ""
+    q = pick_worker_profile(prefer_opposite_of=worker_agent or None)
+    return dict(q["reviewer"] if role == "review" else q["recommended"])
+
+
+def _read_text_or_file(value: str) -> str:
+    p = Path(value)
+    if p.is_file():
+        return p.read_text(encoding="utf-8")
+    return value
+
+
+def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Optional[str]) -> str:
+    body = raw_spec.strip()
+    if role == "discussion":
+        if not discussion_context or not discussion_context.strip():
+            raise SystemExit("`--discussion-context` is required for `--role discussion` (pass a file path or summary of prior discussion).")
+        ctx_text = _read_text_or_file(discussion_context).strip()
+        if len(ctx_text) < 10:
+            raise SystemExit("`--discussion-context` must be at least 10 characters of actual context.")
+        if not DISCUSSION_CTX_HEADING_RE.search(body):
+            ctx_block = f"## ここまでの経緯\n{ctx_text}"
+            body = f"{ctx_block}\n\n{body}" if body else ctx_block
+
+    lines = body.splitlines()
+    first_non_empty = next((ln for ln in lines if ln.strip()), "")
+    if first_non_empty:
+        existing_role = sessions.parse_role_token(first_non_empty)
+        if existing_role is not None:
+            expected_role = sessions.ROLE_TOKENS[token]
+            if existing_role != expected_role:
+                raise SystemExit(f"Spec starts with role token for `{existing_role}`, expected `{expected_role}` ({token}).")
+            return body + "\n"
+    return (f"{token}\n{body}\n" if body else f"{token}\n")
+
+
+def launch_session(
+    repo: Path,
+    role: str,
+    task_id: Optional[str] = None,
+    title: Optional[str] = None,
+    spec_text: Optional[str] = None,
+    spec_file: Optional[str] = None,
+    discussion_context: Optional[str] = None,
+    agent: Optional[str] = None,
+    keep_open: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prepare the role-tagged spec file and start a visible Orca session."""
+    if role not in LAUNCH_ROLE_TO_TOKEN:
+        raise SystemExit(f"Unsupported launch role: {role}")
+
+    repo = repo.resolve()
+    token = LAUNCH_ROLE_TO_TOKEN[role]
+
+    task_rec: Optional[dict[str, Any]] = None
+    if role in ("worker", "review"):
+        if not task_id:
+            raise SystemExit(f"`--task` is required for `--role {role}`.")
+        task_rec = tasks.load_tasks(repo).get(task_id)
+        if not task_rec:
+            raise SystemExit(f"Unknown task: {task_id}")
+    elif task_id:
+        task_rec = tasks.load_tasks(repo).get(task_id)
+
+    raw_spec = ""
+    if spec_file:
+        sp = Path(spec_file)
+        if not sp.is_file():
+            raise SystemExit(f"Spec file not found: {sp}")
+        raw_spec = sp.read_text(encoding="utf-8")
+    elif spec_text:
+        raw_spec = spec_text
+    elif role != "git":
+        raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
+
+    final_spec = _prepare_spec(role, token, raw_spec, discussion_context)
+    prof = _resolve_profile(role, agent, task_rec)
+
+    if role == "git":
+        effective_title = title or f"Git 常駐 {repo.name}"
+        effective_keep_open = True
+    elif role == "discussion":
+        base_title = title or "議論"
+        effective_title = base_title if base_title.startswith(("議論：", "議論:")) else f"議論：{base_title}"
+        effective_keep_open = True
+    elif role == "review":
+        effective_title = title or f"レビュー：{task_rec['title'] if task_rec else (task_id or '')}"
+        effective_keep_open = keep_open
+    else:
+        effective_title = title or (task_rec["title"] if task_rec else role)
+        effective_keep_open = keep_open
+
+    wt_arg = "current"
+    if task_rec and role in ("worker", "review"):
+        if task_rec.get("orcaWorktreeId"):
+            wt_arg = f"id:{task_rec['orcaWorktreeId']}"
+        elif task_rec.get("worktreePath"):
+            wt_arg = f"path:{task_rec['worktreePath']}"
+
+    tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")
+    tdir.mkdir(parents=True, exist_ok=True)
+    out_spec = tdir / f"launch-{role}-{task_id or uuid.uuid4().hex[:6]}.md"
+    out_spec.write_text(final_spec, encoding="utf-8")
+
+    orca_bin = shutil.which("orca") or "orca"
+    cmd: list[str] = [
+        orca_bin,
+        "orchestration",
+        "worker-start",
+        "--environment",
+        "local",
+        "--worktree",
+        wt_arg,
+    ]
+    if effective_keep_open:
+        cmd.append("--keep-open")
+    cmd.extend(_profile_args(prof))
+    cmd.extend(["--task-title", effective_title, "--spec-file", str(out_spec)])
+
+    info: dict[str, Any] = {
+        "role": role,
+        "token": token,
+        "profile": prof,
+        "worktree": wt_arg,
+        "title": effective_title,
+        "keepOpen": effective_keep_open,
+        "specFile": str(out_spec),
+        "command": cmd,
+    }
+    if dry_run:
+        info["spec"] = final_spec
+        return info
+
+    if not shutil.which("orca"):
+        raise SystemExit("`orca` CLI not found on PATH.")
+    res = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise SystemExit(f"orca orchestration worker-start failed: {(res.stderr or res.stdout).strip()[:400]}")
+
+    if role == "worker" and task_id:
+        tasks.record_worker_agent(repo, task_id, prof["agent"])
+
+    try:
+        info["orca"] = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        info["stdout"] = res.stdout.strip()
+    return info
