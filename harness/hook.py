@@ -80,8 +80,8 @@ def resolve_context(event: Event) -> Optional[HookContext]:
 
 
 def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
-    """Warn when an active session's transcript grows large (PreInvocation & UserPromptSubmit)."""
-    if ctx.role is None:
+    """Warn when the concierge session's transcript grows large (PreInvocation & UserPromptSubmit)."""
+    if ctx.role != "concierge":
         return None
     tp = event.transcript_path
     if not tp or not os.path.isfile(tp):

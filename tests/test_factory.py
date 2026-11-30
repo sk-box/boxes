@@ -222,11 +222,20 @@ class TestSoftwareFactory(unittest.TestCase):
         pre_cooldown = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp)})
         self.assertFalse(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in pre_cooldown.get("injectSteps", [])))
 
-        # Claude / Codex `UserPromptSubmit` also runs CONTEXT-GUARD when `transcript_path` grows large
+        # Claude / Codex `UserPromptSubmit` also runs CONTEXT-GUARD for concierge when `transcript_path` grows large
         tp_cc = self.base / "cc.jsonl"
         tp_cc.write_text(("x" * 2000 + "\n") * 320, encoding="utf-8")
         cc_warn = _hook("UserPromptSubmit", {"cwd": str(self.repo), "hook_event_name": "UserPromptSubmit", "prompt": "status?", "transcript_path": str(tp_cc)})
         self.assertIn("CONTEXT-GUARD", cc_warn["hookSpecificOutput"]["additionalContext"])
+
+        # Resident `git`, `worker`, and `side` sessions do NOT get CONTEXT-GUARD / `/compact` / `handoff.md` instructions
+        _declare(self.repo, "urg", GIT_AGENT)
+        _declare(self.repo, "urs", SIDE)
+        for sid, cwd in ((GIT_AGENT, self.repo), (SIDE, self.repo), (WORKER, wt)):
+            res_cc = _hook("UserPromptSubmit", {"cwd": str(cwd), "session_id": sid, "hook_event_name": "UserPromptSubmit", "prompt": "next", "transcript_path": str(tp_cc)})
+            self.assertEqual(res_cc, {}, sid)
+            res_agy = _hook("PreInvocation", {"cwd": str(cwd), "session_id": sid, "transcriptPath": str(tp_cc)})
+            self.assertEqual(res_agy, {}, sid)
 
     def test_e2e_start_finish_close_merged_local_and_protected_branch(self) -> None:
         team = self.base / "team-repo"
