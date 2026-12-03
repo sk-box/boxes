@@ -33,6 +33,7 @@ WRITE_TOOLS = frozenset(
         "notebookedit",
     }
 )
+READ_TOOLS = frozenset({"read_file", "read", "view_file", "view_file_outline", "view_code_item"})
 SHELL_TOOLS = frozenset({"run_command", "bash", "shell", "exec"})
 HIDDEN_SUBAGENT_TOOLS = frozenset({"invoke_subagent", "run_workflow", "swarm", "task", "agent"})
 
@@ -112,6 +113,41 @@ def _needs_a_worker(resolved: str, ctx: PolicyContext) -> Optional[str]:
         return None
     mine = os.path.realpath(str(main_checkout)) == os.path.realpath(str(ctx.main_repo))
     return "リポが追跡するソースは、ワーカー・レビュー・コミットを通す" if mine else "ほかの工場リポのソースは、そのリポの窓口の担当"
+
+
+def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
+    """Keep concierge context clean by blocking direct reads of tracked product source/test files."""
+    if ctx.role != "concierge":
+        return None
+    resolved = os.path.realpath(raw_path if os.path.isabs(raw_path) else os.path.join(ctx.cwd or os.getcwd(), raw_path))
+
+    if (
+        layout.is_within(resolved, ctx.docs_dir)
+        or layout.is_within(resolved, ctx.tmp_dir)
+        or layout.is_within(resolved, layout.ENGINE_ROOT)
+        or any(layout.is_within(resolved, d) for d in ctx.scratch_dirs)
+    ):
+        return None
+    for root in {ctx.worktree_root, ctx.main_repo}:
+        if layout.is_within(resolved, os.path.realpath(os.path.join(str(root), ".factory"))):
+            return None
+
+    top, main_checkout = layout.resolve_repo(os.path.dirname(resolved))
+    if not top or not main_checkout or not layout.config_path(main_checkout).is_file():
+        return None
+    try:
+        ignored = subprocess.run(["git", "-C", str(top), "check-ignore", "-q", resolved], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ignored = False
+    if ignored:
+        return None
+
+    return (
+        "CONTEXT-GUARD",
+        f"[CONTEXT-GUARD:concierge] 窓口がプロダクトのソース・テストを直接読むとコンテキストが肥大化します（{resolved}）。"
+        f'Alternative: 横道セッション（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role side ...`）に調査・要約させてください。'
+        f"作業フォルダ（`{ctx.docs_dir}`）や `.factory/`・`/tmp/factory/` は窓口がそのまま読めます。",
+    )
 
 
 def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
@@ -577,6 +613,11 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
     elif name in WRITE_TOOLS:
         for p in event.target_paths:
             err = check_write_path(p, ctx)
+            if err:
+                break
+    elif name in READ_TOOLS and ctx.role == "concierge":
+        for p in event.target_paths:
+            err = check_concierge_read_path(p, ctx)
             if err:
                 break
     elif name == "apply_patch":

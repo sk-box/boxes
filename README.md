@@ -21,7 +21,7 @@
 - `factory/tasks.py` — タスク寿命（`init` / `start` / `finish` / `close`）と `tasks.json` 管理
 - `factory/launch.py` — モデル／別ベンダーレビュアー選定と `launch` によるセッション起動
 - `factory/policy.py` — 役割 × 操作の許可・拒否ルール
-- `harness/hook.py` / `git_ops/factory_git.py` / `ui/render_card.py` — 薄い CLI エントリポイント（`bin/factory-{hook,git,card}` から実行）
+- `harness/hook.py` / `git_ops/factory_git.py` — 薄い CLI エントリポイント（`bin/factory-{hook,git}` から実行）
 
 ## 使い方
 

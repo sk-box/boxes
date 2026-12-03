@@ -19,7 +19,6 @@ from factory import agents, launch, layout, sessions
 
 HOOK = ROOT / "bin" / "factory-hook"
 FGIT = ROOT / "bin" / "factory-git"
-FCARD = ROOT / "bin" / "factory-card"
 
 CONCIERGE = "concierge-session"
 WORKER = "worker-session"
@@ -655,35 +654,6 @@ class TestSoftwareFactory(unittest.TestCase):
         q3 = launch.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 90}}, "codex": {"status": "ok", "weekly": {"usedPercent": 88}}})
         self.assertTrue(q3["askUser"])
 
-    def test_factory_card_renders_escaped_orca_visual_with_task_counts(self) -> None:
-        _fgit(["start", "--repo", str(self.repo), "--task", "C-1", "--title", "Running task"])
-        out_dir = self.base / "scratch"
-        spec = {
-            "title": "判断待ち",
-            "decisions": [
-                {
-                    "title": "PR 出してよい？",
-                    "tag": "Blocker 0",
-                    "summary": "#556 <script>alert(1)</script>",
-                    "choices": ["出す", {"label": "待つ", "reply": "待って"}],
-                    "details": ["branch: sk-box/556"],
-                }
-            ],
-        }
-        res = subprocess.run(
-            [str(FCARD), "--repo", str(self.repo), "--out-dir", str(out_dir)],
-            input=json.dumps(spec),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        data = json.loads(res.stdout)
-        self.assertTrue(data["directive"].startswith('::orca-visual{file="decision-card-'))
-        html_body = Path(data["path"]).read_text(encoding="utf-8")
-        self.assertNotIn("<script>alert(1)</script>", html_body)
-        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_body)
-        self.assertIn("稼働中 1件", html_body)
-
     def test_close_pr_and_discard_not_bypassed_by_origin_remote_ref(self) -> None:
         origin = self.base / "origin.git"
         _git(["init", "--bare", "-b", "main", str(origin)], self.base)
@@ -896,30 +866,6 @@ class TestSoftwareFactory(unittest.TestCase):
         _declare(self.repo, "urc", "fresh-concierge")
         self.assertFalse((self.repo / ".factory" / "git-agent.json").exists())
 
-    def test_factory_card_honors_non_first_recommended_choice(self) -> None:
-        out_dir = self.base / "scratch-rec"
-        spec = {
-            "decisions": [
-                {
-                    "title": "マージ方法",
-                    "choices": [
-                        {"label": "見送る", "reply": "見送って", "recommended": False},
-                        {"label": "マージする", "reply": "マージして", "recommended": True},
-                    ],
-                },
-                {
-                    "title": "選択",
-                    "choices": [{"label": "A"}, {"label": "B", "recommended": True}],
-                },
-            ]
-        }
-        res = subprocess.run([str(FCARD), "--out-dir", str(out_dir)], input=json.dumps(spec), capture_output=True, text=True, check=True)
-        html_body = Path(json.loads(res.stdout)["path"]).read_text(encoding="utf-8")
-        self.assertIn('const state = {"d1": "マージして", "d2": "2は「B」で進めて。"};', html_body)
-        self.assertEqual(html_body.count('<span class="rec">(推奨)</span>'), 2)
-        self.assertIn('<button class="choice-btn selected" data-val="マージして">', html_body)
-        self.assertIn('<button class="choice-btn selected" data-val="2は「B」で進めて。">', html_body)
-
     def test_finish_excludes_tracked_wiring_files_and_close_succeeds(self) -> None:
         # Simulate an older repo where `.agents/hooks.json` is already git-tracked in main
         hooks_path = self.repo / ".agents" / "hooks.json"
@@ -1004,6 +950,39 @@ class TestSoftwareFactory(unittest.TestCase):
             ]).stdout
         )
         self.assertEqual(o5["worktree"], "id:custom-wt-1")
+
+    def test_concierge_blocked_from_reading_product_source_directly(self) -> None:
+        _declare(self.repo, "urc", CONCIERGE)
+        _declare(self.repo, "urs", SIDE)
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-RD", "--title", "read guard"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw", WORKER)
+
+        # Concierge reading tracked source in main repo or worktree -> denied (Claude + Antigravity)
+        r_main = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": CONCIERGE, "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": str(self.repo / "app.py")}})
+        self.assertEqual(r_main["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("[CONTEXT-GUARD:concierge]", r_main["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("--role side", r_main["hookSpecificOutput"]["permissionDecisionReason"])
+
+        r_wt = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wt / "app.py")}}})
+        self.assertEqual(r_wt["decision"], "deny")
+        self.assertIn("[CONTEXT-GUARD:concierge]", r_wt["reason"])
+
+        # Concierge reading docs_dir, .factory/project-rule.md, tmp_dir, or engine roles -> allowed
+        handoff = self.repo / ".factory" / "work" / "handoff.md"
+        handoff.parent.mkdir(parents=True, exist_ok=True)
+        handoff.write_text("# handoff\n", encoding="utf-8")
+        prule = self.repo / ".factory" / "project-rule.md"
+        prule.write_text("# rule\n", encoding="utf-8")
+        for ok_path in (handoff, prule, ROOT / "roles" / "concierge.md"):
+            r_ok = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(ok_path)}}})
+            self.assertEqual(r_ok["decision"], "allow", f"concierge should be allowed to read {ok_path}")
+
+        # Side and worker sessions can read product source freely
+        r_side = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": SIDE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(self.repo / "app.py")}}})
+        self.assertEqual(r_side["decision"], "allow")
+        r_wrk = _hook("PreToolUse", {"cwd": str(wt), "conversationId": WORKER, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wt / "app.py")}}})
+        self.assertEqual(r_wrk["decision"], "allow")
 
 
 if __name__ == "__main__":
