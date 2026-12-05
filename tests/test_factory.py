@@ -227,6 +227,58 @@ class TestSoftwareFactory(unittest.TestCase):
         cc_warn = _hook("UserPromptSubmit", {"cwd": str(self.repo), "hook_event_name": "UserPromptSubmit", "prompt": "status?", "transcript_path": str(tp_cc)})
         self.assertIn("CONTEXT-GUARD", cc_warn["hookSpecificOutput"]["additionalContext"])
 
+        # Token-based measurement (AG): even if append-only transcript exceeds 1MB, low real tokens stay quiet;
+        # crossing 250k warns once, dropping after `/compact` stays quiet despite growing file, crossing 400k triggers handoff.
+        tp_ag = self.base / "ag-tokens.jsonl"
+        pad = json.dumps({"type": "GENERIC", "content": "z" * 10000}) + "\n"
+        ag_low = json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 2000, "cache_read_tokens": 80000}) + "\n"
+        tp_ag.write_text(pad * 120 + ag_low, encoding="utf-8")  # > 1.2MB on disk, but only 82k real tokens
+        r_low = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp_ag)})
+        self.assertFalse(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in r_low.get("injectSteps", [])))
+
+        with tp_ag.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 260000}) + "\n")
+        r_tok_warn = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp_ag)})
+        warn_msgs = [s["systemMessage"]["systemMessage"] for s in r_tok_warn.get("injectSteps", [])]
+        self.assertTrue(any("263,000 tokens" in m and "Context growing" in m for m in warn_msgs))
+
+        # Cooldown suppresses repeat warn at 270k
+        with tp_ag.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 267000}) + "\n")
+        r_tok_cd = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp_ag)})
+        self.assertFalse(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in r_tok_cd.get("injectSteps", [])))
+
+        # After `/compact`, file is even larger on disk, but real tokens dropped to 45k -> quiet
+        with tp_ag.open("a", encoding="utf-8") as f:
+            f.write(pad * 20 + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 2000, "cache_read_tokens": 43000}) + "\n")
+        r_compacted = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp_ag)})
+        self.assertFalse(any("CONTEXT-GUARD" in s["systemMessage"]["systemMessage"] for s in r_compacted.get("injectSteps", [])))
+
+        # Crossing 400k triggers handoff level
+        with tp_ag.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 405000}) + "\n")
+        r_handoff = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp_ag)})
+        ho_msgs = [s["systemMessage"]["systemMessage"] for s in r_handoff.get("injectSteps", [])]
+        self.assertTrue(any("410,000 tokens" in m and "Context threshold exceeded" in m for m in ho_msgs))
+
+        # Claude Code (`message.usage` with trailing zero-token line) and Codex (`token_count`) token parsing
+        tp_cc_tok = self.base / "cc-tokens.jsonl"
+        tp_cc_tok.write_text(
+            json.dumps({"message": {"usage": {"input_tokens": 1000, "cache_read_input_tokens": 255000, "cache_creation_input_tokens": 4000}}}) + "\n"
+            + json.dumps({"message": {"usage": {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}) + "\n",
+            encoding="utf-8",
+        )
+        r_cc_tok = _hook("UserPromptSubmit", {"cwd": str(self.repo), "hook_event_name": "UserPromptSubmit", "prompt": "ok", "transcript_path": str(tp_cc_tok)})
+        self.assertIn("260,000 tokens", r_cc_tok["hookSpecificOutput"]["additionalContext"])
+
+        tp_cx_tok = self.base / "cx-tokens.jsonl"
+        tp_cx_tok.write_text(
+            json.dumps({"payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 420000, "cached_input_tokens": 410000}}}}) + "\n",
+            encoding="utf-8",
+        )
+        r_cx_tok = _hook("UserPromptSubmit", {"cwd": str(self.repo), "hook_event_name": "UserPromptSubmit", "prompt": "ok", "transcript_path": str(tp_cx_tok)})
+        self.assertIn("420,000 tokens", r_cx_tok["hookSpecificOutput"]["additionalContext"])
+
         # Resident `git`, `worker`, and `side` sessions do NOT get CONTEXT-GUARD / `/compact` / `handoff.md` instructions
         _declare(self.repo, "urg", GIT_AGENT)
         _declare(self.repo, "urs", SIDE)
@@ -968,15 +1020,42 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(r_wt["decision"], "deny")
         self.assertIn("[CONTEXT-GUARD:concierge]", r_wt["reason"])
 
-        # Concierge reading docs_dir, .factory/project-rule.md, tmp_dir, or engine roles -> allowed
+        # Concierge reading docs_dir, .factory/project-rule.md, tmp_dir, engine roles, or tracked markdown docs/skills -> allowed
         handoff = self.repo / ".factory" / "work" / "handoff.md"
         handoff.parent.mkdir(parents=True, exist_ok=True)
         handoff.write_text("# handoff\n", encoding="utf-8")
         prule = self.repo / ".factory" / "project-rule.md"
         prule.write_text("# rule\n", encoding="utf-8")
-        for ok_path in (handoff, prule, ROOT / "roles" / "concierge.md"):
+        guide_doc = self.repo / "docs" / "guides" / "github-guide.md"
+        guide_doc.parent.mkdir(parents=True, exist_ok=True)
+        guide_doc.write_text("# guide\n", encoding="utf-8")
+        skill_doc = self.repo / ".agents" / "skills" / "demo" / "SKILL.md"
+        skill_doc.parent.mkdir(parents=True, exist_ok=True)
+        skill_doc.write_text("# skill\n", encoding="utf-8")
+        for ok_path in (handoff, prule, guide_doc, skill_doc, ROOT / "roles" / "concierge.md"):
             r_ok = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(ok_path)}}})
             self.assertEqual(r_ok["decision"], "allow", f"concierge should be allowed to read {ok_path}")
+
+        # Concierge running read-only `gh` subcommands (label list, run list, release view, search issues) -> allowed; write -> denied
+        for ro_cmd in ("gh label list", "gh run list --limit 5", "gh release view v1", "gh search issues foo"):
+            r_gh_ok = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": ro_cmd}}})
+            self.assertEqual(r_gh_ok["decision"], "allow", f"concierge should be allowed to run `{ro_cmd}`")
+        r_gh_deny = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh label create foo"}}})
+        self.assertEqual(r_gh_deny["decision"], "deny")
+        self.assertIn("[GIT-GATE:concierge]", r_gh_deny["reason"])
+
+        # Read-only `git branch` with value-taking flags (`--contains <sha>`, `--sort=...`, `--merged main`, `--list <pat>`) -> allowed; write -> denied
+        for ro_br in (
+            "git branch -a --sort=-committerdate",
+            "git branch --contains 065ead40",
+            "git branch --merged main",
+            "git branch --list 'feat/*'",
+        ):
+            r_br_ok = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": ro_br}}})
+            self.assertEqual(r_br_ok["decision"], "allow", f"concierge should be allowed to run `{ro_br}`")
+        for wr_br in ("git branch new-feat", "git branch -d old-feat", "git branch --contains 065ead40 extra-arg"):
+            r_br_deny = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": wr_br}}})
+            self.assertEqual(r_br_deny["decision"], "deny", f"concierge should be denied `{wr_br}`")
 
         # Side and worker sessions can read product source freely
         r_side = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": SIDE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(self.repo / "app.py")}}})

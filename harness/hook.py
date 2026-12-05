@@ -21,9 +21,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factory import agents, layout, policy, sessions, tasks
 from factory.agents import Event, Inject, StopDecision, Verdict
 
+CTX_WARN_TOKENS, CTX_HANDOFF_TOKENS = 250_000, 400_000
+CTX_COOLDOWN_DELTA_TOKENS = 100_000
 CTX_WARN_BYTES, CTX_HANDOFF_BYTES = 600_000, 1_000_000
 CTX_WARN_LINES, CTX_HANDOFF_LINES = 400, 650
 CTX_COOLDOWN_DELTA_BYTES = 250_000
+CTX_TAIL_READ_BYTES = 1_048_576
 MAX_STOP_RETRIES = 2
 
 
@@ -79,35 +82,128 @@ def resolve_context(event: Event) -> Optional[HookContext]:
     )
 
 
+def _extract_tokens_from_entry(obj: Any) -> Optional[int]:
+    """Extract current context input tokens from a single transcript JSONL record (AG / Claude / Codex)."""
+    if not isinstance(obj, dict):
+        return None
+
+    # Antigravity: PLANNER_RESPONSE carries `input_tokens` + `cache_read_tokens`
+    if obj.get("type") == "PLANNER_RESPONSE" and isinstance(obj.get("input_tokens"), int):
+        total = int(obj.get("input_tokens") or 0) + int(obj.get("cache_read_tokens") or 0)
+        if total > 0:
+            return total
+
+    # Claude Code: assistant message `message.usage`
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        usage = msg.get("usage")
+        if isinstance(usage, dict) and "input_tokens" in usage:
+            total = (
+                int(usage.get("input_tokens") or 0)
+                + int(usage.get("cache_read_input_tokens") or 0)
+                + int(usage.get("cache_creation_input_tokens") or 0)
+            )
+            if total > 0:
+                return total
+
+    # Codex: token_count event (`last_token_usage.input_tokens` already includes cached tokens)
+    payload = obj.get("payload")
+    if isinstance(payload, dict) and payload.get("type") == "token_count":
+        info = payload.get("info")
+        if isinstance(info, dict):
+            last = info.get("last_token_usage")
+            if isinstance(last, dict) and isinstance(last.get("input_tokens"), int):
+                total = int(last.get("input_tokens") or 0)
+                if total > 0:
+                    return total
+
+    return None
+
+
+def _latest_context_tokens(tp: str) -> Optional[int]:
+    """Read the latest turn's actual input context token count from the tail of a JSONL transcript."""
+    try:
+        size = os.path.getsize(tp)
+        with open(tp, "rb") as f:
+            if size > CTX_TAIL_READ_BYTES:
+                f.seek(size - CTX_TAIL_READ_BYTES)
+                f.readline()  # discard partial first line
+            chunk = f.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    for ln in reversed(chunk.splitlines()):
+        ln = ln.strip()
+        if not ln or not ln.startswith("{"):
+            continue
+        if "input_tokens" not in ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        tok = _extract_tokens_from_entry(obj)
+        if tok is not None:
+            return tok
+    return None
+
+
 def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
-    """Warn when the concierge session's transcript grows large (PreInvocation & UserPromptSubmit)."""
+    """Warn when the concierge session's actual context grows large (PreInvocation & UserPromptSubmit)."""
     if ctx.role != "concierge":
         return None
     tp = event.transcript_path
     if not tp or not os.path.isfile(tp):
         return None
-    size = os.path.getsize(tp)
-    try:
-        with open(tp, "r", encoding="utf-8", errors="ignore") as f:
-            lines = sum(1 for _ in f)
-    except OSError:
-        lines = 0
-
-    level = ""
-    if size >= CTX_HANDOFF_BYTES or lines >= CTX_HANDOFF_LINES:
-        level = "handoff"
-    elif size >= CTX_WARN_BYTES or lines >= CTX_WARN_LINES:
-        level = "warn"
-    if not level:
-        return None
 
     state_path = layout.state_file(ctx.main_repo, f"ctx-guard-{ctx.role}.json")
+    tokens = _latest_context_tokens(tp)
+    if tokens is not None:
+        unit = "tokens"
+        metric = tokens
+        cooldown_delta = CTX_COOLDOWN_DELTA_TOKENS
+        if tokens >= CTX_HANDOFF_TOKENS:
+            level = "handoff"
+        elif tokens >= CTX_WARN_TOKENS:
+            level = "warn"
+        else:
+            level = ""
+        summary_metric = f"{tokens:,} tokens"
+    else:
+        unit = "bytes"
+        size = os.path.getsize(tp)
+        try:
+            with open(tp, "r", encoding="utf-8", errors="ignore") as f:
+                lines = sum(1 for _ in f)
+        except OSError:
+            lines = 0
+        metric = size
+        cooldown_delta = CTX_COOLDOWN_DELTA_BYTES
+        if size >= CTX_HANDOFF_BYTES or lines >= CTX_HANDOFF_LINES:
+            level = "handoff"
+        elif size >= CTX_WARN_BYTES or lines >= CTX_WARN_LINES:
+            level = "warn"
+        else:
+            level = ""
+        summary_metric = f"{size:,}B / {lines} steps"
+
     prev = layout.load_dict(state_path)
+    if not level:
+        # Reset saved state once context drops back below threshold (e.g. after `/compact`)
+        if prev.get("transcript") == tp and prev.get("level"):
+            try:
+                layout.save_json(state_path, {"transcript": tp, "unit": unit, "level": "", "metric": metric})
+            except OSError:
+                pass
+        return None
+
+    prev_metric = int(prev.get("metric", prev.get("bytes", 0)) or 0)
     if (
         prev.get("transcript") == tp
+        and prev.get("unit", "bytes") == unit
         and prev.get("level") == level
-        and size >= int(prev.get("bytes", 0))
-        and (size - int(prev.get("bytes", 0))) < CTX_COOLDOWN_DELTA_BYTES
+        and metric >= prev_metric
+        and (metric - prev_metric) < cooldown_delta
     ):
         return None
 
@@ -116,11 +212,11 @@ def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
         "(1) waiting on user confirmation, (2) active tasks & next step, (3) user decisions not yet reflected, (4) cleanup needed."
     )
     if level == "handoff":
-        msg = f"[CONTEXT-GUARD:{ctx.role}] Context threshold exceeded ({size:,}B / {lines} steps). {handoff_spec} Then run `/compact` or hand off to a fresh session."
+        msg = f"[CONTEXT-GUARD:{ctx.role}] Context threshold exceeded ({summary_metric}). {handoff_spec} Then run `/compact` or hand off to a fresh session."
     else:
-        msg = f"[CONTEXT-GUARD:{ctx.role}] Context growing ({size:,}B / {lines} steps). Offload side tasks and keep `handoff.md` current. {handoff_spec}"
+        msg = f"[CONTEXT-GUARD:{ctx.role}] Context growing ({summary_metric}). Offload side tasks and keep `handoff.md` current. {handoff_spec}"
     try:
-        layout.save_json(state_path, {"transcript": tp, "level": level, "bytes": size})
+        layout.save_json(state_path, {"transcript": tp, "unit": unit, "level": level, "metric": metric})
     except OSError:
         pass
     return msg

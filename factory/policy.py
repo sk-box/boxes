@@ -60,9 +60,39 @@ GIT_READONLY = frozenset(
     }
 )
 GIT_BRANCH_READONLY_FLAGS = frozenset(
-    {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--show-current", "--contains", "--merged", "--no-merged"}
+    {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current", "-i", "--ignore-case", "--no-color", "--no-column", "--no-abbrev"}
 )
-GH_READONLY = frozenset({"status", "auth status", "pr view", "pr list", "pr diff", "pr checks", "issue view", "issue list", "repo view"})
+GIT_BRANCH_READONLY_OPT_VAL_FLAGS = frozenset({"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--color", "--column", "--abbrev"})
+GIT_BRANCH_READONLY_REQ_VAL_FLAGS = frozenset({"--sort", "--format"})
+GH_READONLY = frozenset(
+    {
+        "status",
+        "auth status",
+        "pr view",
+        "pr list",
+        "pr diff",
+        "pr checks",
+        "pr status",
+        "issue view",
+        "issue list",
+        "issue status",
+        "label list",
+        "repo view",
+        "repo list",
+        "release view",
+        "release list",
+        "run view",
+        "run list",
+        "workflow view",
+        "workflow list",
+        "search issues",
+        "search prs",
+        "search repos",
+        "search code",
+        "search commits",
+    }
+)
+CONCIERGE_READABLE_DOC_EXTS = frozenset({".md", ".mdx"})
 ORCA_SPAWN_SUBCMDS = frozenset({"worktree", "agent", "orchestration"})
 ORCA_ORCH_REPORT_SUBCMDS = frozenset({"send", "ask", "reply", "worker-done", "inbox", "check", "worker-show", "worker-list", "task-list"})
 
@@ -131,6 +161,9 @@ def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tup
     for root in {ctx.worktree_root, ctx.main_repo}:
         if layout.is_within(resolved, os.path.realpath(os.path.join(str(root), ".factory"))):
             return None
+
+    if Path(resolved).suffix.lower() in CONCIERGE_READABLE_DOC_EXTS:
+        return None
 
     top, main_checkout = layout.resolve_repo(os.path.dirname(resolved))
     if not top or not main_checkout or not layout.config_path(main_checkout).is_file():
@@ -387,6 +420,37 @@ def _git_subcmd_and_rest(toks: list[str]) -> tuple[Optional[str], list[str], Opt
     return None, [], git_c
 
 
+def _is_git_branch_readonly(rest: list[str]) -> bool:
+    list_mode = False
+    i = 0
+    n = len(rest)
+    while i < n:
+        t = rest[i]
+        if t in GIT_BRANCH_READONLY_FLAGS:
+            if t in ("-l", "--list"):
+                list_mode = True
+            i += 1
+            continue
+        if t in GIT_BRANCH_READONLY_REQ_VAL_FLAGS:
+            if i + 1 >= n:
+                return False
+            i += 2
+            continue
+        if t in GIT_BRANCH_READONLY_OPT_VAL_FLAGS:
+            i += 2 if (i + 1 < n and not rest[i + 1].startswith("-")) else 1
+            continue
+        if "=" in t:
+            opt = t.split("=", 1)[0]
+            if opt in GIT_BRANCH_READONLY_OPT_VAL_FLAGS or opt in GIT_BRANCH_READONLY_REQ_VAL_FLAGS:
+                i += 1
+                continue
+        if list_mode and not t.startswith("-"):
+            i += 1
+            continue
+        return False
+    return True
+
+
 def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
     if not sub:
         return True
@@ -395,7 +459,7 @@ def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
     if sub == "worktree" and rest and rest[0] == "list":
         return True
     if sub == "branch":
-        return all(t in GIT_BRANCH_READONLY_FLAGS for t in rest)
+        return _is_git_branch_readonly(rest)
     return False
 
 
