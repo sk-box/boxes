@@ -92,6 +92,13 @@ GH_READONLY = frozenset(
         "search commits",
     }
 )
+GH_SIDE_ALLOWED = frozenset(
+    {
+        "issue create",
+        "issue edit",
+        "issue comment",
+    }
+)
 CONCIERGE_READABLE_DOC_EXTS = frozenset({".md", ".mdx"})
 ORCA_SPAWN_SUBCMDS = frozenset({"worktree", "agent", "orchestration"})
 ORCA_ORCH_REPORT_SUBCMDS = frozenset({"send", "ask", "reply", "worker-done", "inbox", "check", "worker-show", "worker-list", "task-list"})
@@ -609,7 +616,8 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
             if exe == "gh":
                 s1 = toks[1] if len(toks) > 1 else ""
                 pair = f"{s1} {toks[2]}".strip() if len(toks) > 2 else s1
-                if s1 not in GH_READONLY and pair not in GH_READONLY and not can_git_write:
+                side_ok = role == "side" and pair in GH_SIDE_ALLOWED
+                if s1 not in GH_READONLY and pair not in GH_READONLY and not can_git_write and not side_ok:
                     return (
                         "GIT-GATE",
                         f"[GIT-GATE:{label}] `gh {pair}` is restricted to the resident Git/GitHub session (ROLE=git). "
@@ -646,7 +654,7 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                     return (
                         "LAUNCH-GATE",
                         f"[LAUNCH-GATE:{label}] Do not invoke raw `orca orchestration worker-start` directly. "
-                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|review|side|discussion|git ...` "
+                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|review|side|issue|discussion|git ...` "
                         "so the role token, opposite-vendor reviewer, and discussion context are wired deterministically.",
                     )
 
@@ -669,7 +677,7 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
 
     if name in HIDDEN_SUBAGENT_TOOLS and ctx.role is not None:
         alt = (
-            f"Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role side|discussion|worker|review ...`."
+            f"Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role side|issue|discussion|worker|review ...`."
             if ctx.role == "concierge"
             else "Do not spawn hidden subagents; finish your scoped task and report back to the concierge."
         )

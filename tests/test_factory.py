@@ -1063,6 +1063,55 @@ class TestSoftwareFactory(unittest.TestCase):
         r_wrk = _hook("PreToolUse", {"cwd": str(wt), "conversationId": WORKER, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wt / "app.py")}}})
         self.assertEqual(r_wrk["decision"], "allow")
 
+    def test_side_issue_creation_and_launch_role(self) -> None:
+        _declare(self.repo, "urs", SIDE)
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-ISS", "--title", "Issue Gate"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw", WORKER)
+
+        # side is allowed to run `gh issue create/edit/comment` directly (no draft round-trip)
+        for ok_cmd in (
+            'gh issue create --title "Backend: add endpoint" --body-file /tmp/factory/b.md',
+            'gh issue edit 123 --body-file /tmp/factory/b.md',
+            'gh issue comment 123 --body "updated"',
+        ):
+            res = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}}})
+            self.assertEqual(res["decision"], "allow", f"side should be allowed: {ok_cmd}")
+
+        # side is still blocked from destructive/PR/git writes
+        for deny_cmd in (
+            "gh issue close 123",
+            "gh issue delete 123 --yes",
+            'gh pr create --title "x" --body "y"',
+            "gh pr merge 123",
+            "git commit -m no",
+        ):
+            res = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": deny_cmd}}})
+            self.assertEqual(res["decision"], "deny", f"side should be denied: {deny_cmd}")
+
+        # concierge and worker remain blocked from `gh issue create`
+        for cwd, sid in ((self.repo, CONCIERGE), (wt, WORKER)):
+            res = _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "toolCall": {"name": "run_command", "args": {"CommandLine": 'gh issue create --title "x"'}}})
+            self.assertEqual(res["decision"], "deny", f"{sid} should be denied gh issue create")
+
+        # `factory-git launch --role issue` uses `urs`, prefixes title with `Issue：`, and embeds roles/issue.md once
+        out = json.loads(
+            _fgit(["launch", "--repo", str(self.repo), "--role", "issue", "--title", "検索改善", "--spec", "背景：検索が遅い", "--dry-run"]).stdout
+        )
+        self.assertEqual(out["token"], "urs")
+        self.assertEqual(out["title"], "Issue：検索改善")
+        self.assertFalse(out["keepOpen"])
+        self.assertTrue(out["spec"].startswith("urs\n# Issue の建て方・書き方"))
+        self.assertIn("Frontend と Backend は必ず分ける", out["spec"])
+        self.assertIn("背景：検索が遅い", out["spec"])
+
+        # Does not double-prefix `Issue：` or duplicate the guide if already present
+        out2 = json.loads(
+            _fgit(["launch", "--repo", str(self.repo), "--role", "issue", "--title", "Issue：既存タイトル", "--spec", "# Issue の建て方・書き方\n本文", "--dry-run"]).stdout
+        )
+        self.assertEqual(out2["title"], "Issue：既存タイトル")
+        self.assertEqual(out2["spec"].count("# Issue の建て方・書き方"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

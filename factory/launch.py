@@ -31,6 +31,7 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "worker": "urw",
     "review": "urs",      # Reviews are read-only & do not run worker Stop checks
     "side": "urs",
+    "issue": "urs",       # Issue creation/editing (`gh issue create/edit/comment` allowed for side)
     "discussion": "urs",  # Keep-open interactive seat with mandatory prior context
     "git": "urg",
 }
@@ -179,6 +180,13 @@ def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Opti
             ctx_block = f"## ここまでの経緯\n{ctx_text}"
             body = f"{ctx_block}\n\n{body}" if body else ctx_block
 
+    if role == "issue":
+        guide_path = layout.ENGINE_ROOT / "roles" / "issue.md"
+        if guide_path.is_file():
+            guide_text = guide_path.read_text(encoding="utf-8").strip()
+            if guide_text and "# Issue の建て方・書き方" not in body:
+                body = f"{guide_text}\n\n---\n\n{body}" if body else guide_text
+
     return f"{token}\n{body}\n" if body else f"{token}\n"
 
 
@@ -239,6 +247,10 @@ def launch_session(
         effective_keep_open = True
     elif role == "review":
         effective_title = title or f"レビュー：{task_rec['title'] if task_rec else (task_id or '')}"
+        effective_keep_open = keep_open
+    elif role == "issue":
+        base_title = title or (task_rec["title"] if task_rec else "起票")
+        effective_title = base_title if base_title.startswith(("Issue：", "Issue:")) else f"Issue：{base_title}"
         effective_keep_open = keep_open
     else:
         effective_title = title or (task_rec["title"] if task_rec else role)

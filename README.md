@@ -33,11 +33,13 @@
 /Users/skbox/orca/software-factory/bin/factory-git start \
   --repo /path/to/repo --task T-001 --title "Add feature" --mode orca
 
-# 3) ワーカー・独立レビュー・横道・議論の席・Git 常駐の起動
+# 3) ワーカー・独立レビュー・Issue起票・横道・議論の席・Git 常駐の起動
 /Users/skbox/orca/software-factory/bin/factory-git launch \
   --repo /path/to/repo --role worker --task T-001 --spec-file /tmp/factory/repo/spec.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
   --repo /path/to/repo --role review --task T-001 --spec-file /tmp/factory/repo/review-spec.md
+/Users/skbox/orca/software-factory/bin/factory-git launch \
+  --repo /path/to/repo --role issue --title "Add feature" --spec-file /tmp/factory/repo/issue-req.md
 
 # 4) 独立レビュー後、チェック通過でブランチへコミット（worktree は確認用に残す）
 /Users/skbox/orca/software-factory/bin/factory-git finish \
