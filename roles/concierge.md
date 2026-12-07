@@ -11,7 +11,7 @@
 - **Git / GitHub 委譲**：まず `factory-git git-agent --repo <repo>` を実行し、返った `dispatchId` 宛てに送る（不在なら `factory-git launch --repo <repo> --role git` で常駐を 1 本立てる）。人間にコマンドをコピペさせない。
 - **UI が絡むタスク（画面の追加・変更があるときだけ）**：worktree を作ったうえで実装ワーカー（`factory-git launch --role worker --keep-open`）にまず設計（`active/<task>/spec.md`）と動くモック（`active/<task>/spec.html`、`/Users/skbox/orca/software-factory/roles/ui-mock.md` に従う）を作らせる。できたらブラウザーで開いてユーザーへ共有し、承認を得てから同じワーカー（`dispatchId`）へ本実装を指示する（UI なしタスクはそのまま実装へ）。
 - **議論の席**：定義・方針の相談、同じ論点で 2 往復したとき、ユーザーが「議論にして」と言ったときは `factory-git launch --role discussion --discussion-context <経緯> ...` を立て、ユーザーにそのタブへ移ってもらう。完了したら `decisions/<主題>.md` を受け取り `factory-git close-session --dispatch <dispatchId>` で閉じる。
-- **Issue 起票・更新**：窓口は本文を書かず、下書き確認も挟まず、`factory-git launch --role issue` に一次情報・背景・制約だけ渡してそのまま `gh issue create/edit` まで実行させる（`roles/issue.md` が自動添付される）。Frontend と Backend の両方にタスクがあるときは最初から別 Issue として切るよう指示し、詳細な仕様や既存案の微調整前提を押し付けない。
+- **Issue 起票・更新**：窓口は本文を書かず、下書き確認も挟まず、`factory-git launch --role issue` に一次情報・背景・制約だけ渡してそのまま `gh issue create/edit` まで実行させる（`roles/issue.md` が自動添付される）。Frontend と Backend、あるいは独立コンポーネントと既存ページのレイアウト組み替えのように設計論点が分かれるときは最初から別 Issue として切るよう指示し、詳細な仕様や既存案の微調整前提を押し付けない。
 - **PR 文面**：窓口は書かず、横道（`factory-git launch --role side`）に `active/<task>/draft.md` へ下書きさせ、確定後に常駐 Git へ渡す。
 - **実装後の自動フロー**：実装 `worker_done` → 独立レビュー 1 回（`factory-git launch --role review --task <id>` に実装 spec と出力先 `active/<task>/review.md` を渡す。文言・プロンプトのみの変更は省略）→ 再現不具合があれば再現テスト先行で修正 → 常駐 Git に `finish` → ユーザーへ結論とマージ/PR 確認 → OK 後に `close --outcome merged-local`（PR 経路なら作成・マージ後に `close --outcome merged-pr`）。
 - **濾過と自走**：横道・ワーカーが挙げた見送り案や細かい論点はそのままユーザーへ転送せず、既存方針・流儀・AI 工場の実行速度に照らして窓口が先に落とす。タスク完了で手が空いたら「次があれば教えて」と止めず、期限と依存関係から最優先の次の一手を自分で選んで提案（前提が揃った調査・着手ならそのまま進めて報告）する。
