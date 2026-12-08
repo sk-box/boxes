@@ -1167,7 +1167,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(out["title"], "Issue：検索改善")
         self.assertFalse(out["keepOpen"])
         self.assertTrue(out["spec"].startswith('urp\n<playbook name="planning/issue">\n# Issue の建て方・書き方'))
-        self.assertIn("Backend と Frontend（UI）は互いに依存させず独立に建てる", out["spec"])
+        self.assertIn("分ける実益があるときだけ分割する", out["spec"])
         self.assertIn("背景：検索が遅い", out["spec"])
 
         # Does not double-prefix `Issue：` or duplicate the guide if already present
