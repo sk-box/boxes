@@ -1,10 +1,10 @@
 """Model/quota selection and unified Orca session launching (`factory-git launch`).
 
 Hides:
-- Default agent/model profiles and quota fallback thresholds
-- Opposite-vendor reviewer selection
-- Prepending role tokens (`urw`/`urs`/`urg`) to launch specs
-- Enforcing non-empty discussion context for discussion seats
+- Orthogonal Role (`worker` / `designer` / `advisor` / `operator`) × Playbook (`playbooks/<name>.md`) dispatch
+- Default agent/model profiles, quota fallback thresholds, and opposite-vendor reviewer selection
+- Prepending role tokens (`urw` / `urd` / `ura` / `uro`) and playbooks to launch specs
+- Enforcing non-empty discussion context for `discussion` playbook seats
 - Assembling `orca orchestration worker-start` arguments
 """
 
@@ -29,15 +29,38 @@ QUOTA_SWITCH_THRESHOLD = 85
 
 LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "worker": "urw",
-    "review": "urs",      # Reviews are read-only & do not run worker Stop checks
-    "side": "urs",
-    "issue": "urs",       # Issue creation/editing (`gh issue create/edit/comment` allowed for side)
-    "design": "urd",      # Independent designer role (`.factory/design/` only; source/management/gh blocked)
-    "discussion": "urs",  # Keep-open interactive seat with mandatory prior context
-    "git": "urg",
+    "designer": "urd",
+    "advisor": "ura",
+    "operator": "uro",
+}
+DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
+    "designer": ("ui-design",),
+    "operator": ("git-ops",),
 }
 
 DISCUSSION_CTX_HEADING_RE = re.compile(r"^[ \t]*#{1,4}[ \t]*(?:ここまでの経緯|これまでの経緯)", re.M)
+
+
+def available_playbooks() -> list[str]:
+    pdir = layout.ENGINE_ROOT / "playbooks"
+    if not pdir.is_dir():
+        return []
+    return sorted(p.stem for p in pdir.glob("*.md") if p.is_file())
+
+
+def _resolve_playbooks(role: str, requested: Optional[list[str]]) -> list[str]:
+    raw = list(requested) if requested else list(DEFAULT_PLAYBOOKS.get(role, ()))
+    seen: list[str] = []
+    avail = available_playbooks()
+    for name in raw:
+        n = name.strip()
+        if not n:
+            continue
+        if n not in avail:
+            raise SystemExit(f"Unknown playbook: {n} (available: {', '.join(avail) or 'none'})")
+        if n not in seen:
+            seen.append(n)
+    return seen
 
 
 def _provider_used_percent(rl: dict[str, Any]) -> Optional[int]:
@@ -126,7 +149,7 @@ def pick_worker_profile(
 
 
 def _resolve_profile(
-    role: str,
+    prefer_reviewer: bool,
     agent_override: Optional[str],
     model_override: Optional[str],
     effort_override: Optional[str],
@@ -140,7 +163,7 @@ def _resolve_profile(
     else:
         worker_agent = str(task_rec.get("workerAgent") or "") if isinstance(task_rec, dict) else ""
         q = pick_worker_profile(prefer_opposite_of=worker_agent or None)
-        prof = dict(q["reviewer"] if role == "review" else q["recommended"])
+        prof = dict(q["reviewer"] if prefer_reviewer else q["recommended"])
 
     if model_override:
         prof["model"] = model_override
@@ -158,9 +181,14 @@ def _read_text_or_file(value: str) -> str:
     return value
 
 
-def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Optional[str]) -> str:
+def _prepare_spec(
+    token: str,
+    raw_spec: str,
+    playbooks: list[str],
+    discussion_context: Optional[str],
+) -> str:
     lines = raw_spec.strip().splitlines()
-    # Validate any leading role token BEFORE inserting discussion headings so mismatches cannot slip through.
+    # Validate any leading role token BEFORE inserting playbooks/headings so mismatches cannot slip through.
     first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
     if first_idx is not None:
         existing_role = sessions.parse_role_token(lines[first_idx])
@@ -171,9 +199,9 @@ def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Opti
             lines = lines[first_idx + 1 :]
     body = "\n".join(lines).strip()
 
-    if role == "discussion":
+    if "discussion" in playbooks:
         if not discussion_context or not discussion_context.strip():
-            raise SystemExit("`--discussion-context` is required for `--role discussion` (pass a file path or summary of prior discussion).")
+            raise SystemExit("`--discussion-context` is required for `--playbook discussion` (pass a file path or summary of prior context).")
         ctx_text = _read_text_or_file(discussion_context).strip()
         if len(ctx_text) < 10:
             raise SystemExit("`--discussion-context` must be at least 10 characters of actual context.")
@@ -181,17 +209,22 @@ def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Opti
             ctx_block = f"## ここまでの経緯\n{ctx_text}"
             body = f"{ctx_block}\n\n{body}" if body else ctx_block
 
-    playbook_map = {
-        "issue": ("issue.md", "# Issue の建て方・書き方"),
-        "review": ("review.md", "# 独立レビュー"),
-    }
-    if role in playbook_map:
-        fname, marker = playbook_map[role]
-        guide_path = layout.ENGINE_ROOT / "playbooks" / fname
-        if guide_path.is_file():
-            guide_text = guide_path.read_text(encoding="utf-8").strip()
-            if guide_text and marker not in body:
-                body = f"{guide_text}\n\n---\n\n{body}" if body else guide_text
+    pb_blocks: list[str] = []
+    for pb in playbooks:
+        pb_path = layout.ENGINE_ROOT / "playbooks" / f"{pb}.md"
+        if not pb_path.is_file():
+            continue
+        pb_text = pb_path.read_text(encoding="utf-8").strip()
+        if not pb_text:
+            continue
+        marker = pb_text.splitlines()[0].split("（", 1)[0].strip()
+        if marker and marker in body:
+            continue
+        pb_blocks.append(pb_text)
+
+    if pb_blocks:
+        prefix = "\n\n---\n\n".join(pb_blocks)
+        body = f"{prefix}\n\n---\n\n{body}" if body else prefix
 
     return f"{token}\n{body}\n" if body else f"{token}\n"
 
@@ -199,6 +232,7 @@ def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Opti
 def launch_session(
     repo: Path,
     role: str,
+    playbooks: Optional[list[str]] = None,
     task_id: Optional[str] = None,
     title: Optional[str] = None,
     spec_text: Optional[str] = None,
@@ -211,17 +245,22 @@ def launch_session(
     keep_open: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Prepare the role-tagged spec file and start a visible Orca session."""
+    """Prepare the role-tagged & playbook-attached spec file and start a visible Orca session."""
     if role not in LAUNCH_ROLE_TO_TOKEN:
         raise SystemExit(f"Unsupported launch role: {role}")
 
     repo = repo.resolve()
     token = LAUNCH_ROLE_TO_TOKEN[role]
+    effective_playbooks = _resolve_playbooks(role, playbooks)
+    is_review = "review" in effective_playbooks
+    is_discussion = "discussion" in effective_playbooks
+    is_issue = "issue" in effective_playbooks
 
     task_rec: Optional[dict[str, Any]] = None
-    if role in ("worker", "review", "design"):
+    if role in ("worker", "designer") or is_review:
         if not task_id:
-            raise SystemExit(f"`--task` is required for `--role {role}`.")
+            who = f"--role {role}" + (" --playbook review" if is_review else "")
+            raise SystemExit(f"`--task` is required for `{who}`.")
         task_rec = tasks.load_tasks(repo).get(task_id)
         if not task_rec:
             raise SystemExit(f"Unknown task: {task_id}")
@@ -238,37 +277,37 @@ def launch_session(
         raw_spec = sp.read_text(encoding="utf-8")
     elif spec_text:
         raw_spec = spec_text
-    elif role != "git":
+    elif role != "operator":
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
 
-    final_spec = _prepare_spec(role, token, raw_spec, discussion_context)
-    prof = _resolve_profile(role, agent, model, effort, task_rec)
+    final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context)
+    prof = _resolve_profile(is_review, agent, model, effort, task_rec)
 
-    if role == "git":
-        effective_title = title or f"Git 常駐 {repo.name}"
+    if role == "operator":
+        effective_title = title or f"Operator 常駐 {repo.name}"
         effective_keep_open = True
-    elif role == "discussion":
-        base_title = title or "議論"
-        effective_title = base_title if base_title.startswith(("議論：", "議論:")) else f"議論：{base_title}"
-        effective_keep_open = True
-    elif role == "review":
-        effective_title = title or f"レビュー：{task_rec['title'] if task_rec else (task_id or '')}"
-        effective_keep_open = keep_open
-    elif role == "issue":
-        base_title = title or (task_rec["title"] if task_rec else "起票")
-        effective_title = base_title if base_title.startswith(("Issue：", "Issue:")) else f"Issue：{base_title}"
-        effective_keep_open = keep_open
-    elif role == "design":
+    elif role == "designer":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "デザイン"))
         effective_title = base_title if base_title.startswith(("デザイン：", "デザイン:")) else f"デザイン：{base_title}"
         effective_keep_open = True
+    elif is_discussion:
+        base_title = title or "議論"
+        effective_title = base_title if base_title.startswith(("議論：", "議論:")) else f"議論：{base_title}"
+        effective_keep_open = True
+    elif is_review:
+        effective_title = title or f"レビュー：{task_rec['title'] if task_rec else (task_id or '')}"
+        effective_keep_open = keep_open
+    elif is_issue:
+        base_title = title or (task_rec["title"] if task_rec else "起票")
+        effective_title = base_title if base_title.startswith(("Issue：", "Issue:")) else f"Issue：{base_title}"
+        effective_keep_open = keep_open
     else:
         effective_title = title or (task_rec["title"] if task_rec else role)
         effective_keep_open = keep_open
 
     if worktree:
         wt_arg = worktree
-    elif task_rec and role != "git":
+    elif task_rec and role != "operator":
         if task_rec.get("orcaWorktreeId"):
             wt_arg = f"id:{task_rec['orcaWorktreeId']}"
         elif task_rec.get("worktreePath"):
@@ -280,7 +319,8 @@ def launch_session(
 
     tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")
     tdir.mkdir(parents=True, exist_ok=True)
-    out_spec = tdir / f"launch-{role}-{task_id or uuid.uuid4().hex[:6]}.md"
+    pb_tag = f"-{'_'.join(effective_playbooks)}" if effective_playbooks else ""
+    out_spec = tdir / f"launch-{role}{pb_tag}-{task_id or uuid.uuid4().hex[:6]}.md"
     out_spec.write_text(final_spec, encoding="utf-8")
 
     orca_bin = shutil.which("orca") or "orca"
@@ -300,6 +340,7 @@ def launch_session(
 
     info: dict[str, Any] = {
         "role": role,
+        "playbooks": effective_playbooks,
         "token": token,
         "profile": prof,
         "worktree": wt_arg,
@@ -328,7 +369,7 @@ def launch_session(
         orca_out = None
         info["stdout"] = res.stdout.strip()
 
-    if role == "git" and isinstance(orca_out, dict):
+    if role == "operator" and isinstance(orca_out, dict):
         result_obj = orca_out.get("result") if isinstance(orca_out.get("result"), dict) else orca_out
         dispatch_id = result_obj.get("dispatchId")
         session_id = result_obj.get("orcaSessionId") or result_obj.get("sessionId")
@@ -336,7 +377,7 @@ def launch_session(
         if dispatch_id or session_id:
             info["registered"] = sessions.register_session(
                 repo,
-                role="git",
+                role="operator",
                 session_id=str(session_id) if session_id else None,
                 pane_key=str(pane_key) if pane_key else None,
                 dispatch_id=str(dispatch_id) if dispatch_id else None,

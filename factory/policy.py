@@ -92,7 +92,7 @@ GH_READONLY = frozenset(
         "search commits",
     }
 )
-GH_SIDE_ALLOWED = frozenset(
+GH_ADVISOR_ALLOWED = frozenset(
     {
         "issue create",
         "issue edit",
@@ -118,7 +118,7 @@ REDIRECT_OPS = frozenset({">", ">>", "&>", "&>>", ">|"})
 
 @dataclass(frozen=True)
 class PolicyContext:
-    role: Optional[str]  # "concierge" | "side" | "designer" | "worker" | "git" | None (undeclared)
+    role: Optional[str]  # "concierge" | "advisor" | "designer" | "worker" | "operator" | None (undeclared)
     main_repo: Path
     worktree_root: Path
     allowed_root: Path
@@ -187,7 +187,7 @@ def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tup
     return (
         "CONTEXT-GUARD",
         f"[CONTEXT-GUARD:concierge] 窓口がプロダクトのソース・テストを直接読むとコンテキストが肥大化します（{resolved}）。"
-        f'Alternative: 横道セッション（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role side ...`）に調査・要約させてください。'
+        f'Alternative: 調査担当（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role advisor ...`）に調査・要約させてください。'
         f"作業フォルダ（`{ctx.docs_dir}`）や `.factory/`・`/tmp/factory/` は窓口がそのまま読めます。",
     )
 
@@ -197,8 +197,8 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     label = ctx.role_label
     resolved = os.path.realpath(raw_path if os.path.isabs(raw_path) else os.path.join(ctx.cwd or os.getcwd(), raw_path))
 
-    # 1. Protected factory wiring files (no declared non-git session edits these by hand)
-    if role not in ("git", None):
+    # 1. Protected factory wiring files (no declared non-operator session edits these by hand)
+    if role not in ("operator", None):
         norm = resolved.replace("\\", "/")
         for prot in layout.PROTECTED_PATHS:
             if norm.endswith("/" + prot):
@@ -261,11 +261,11 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
             )
         return None
 
-    if role in ("side", "designer", "git"):
+    if role in ("advisor", "designer", "operator"):
         return (
             "RBAC",
             f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). "
-            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`side`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
+            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`advisor`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
         )
 
     return None
@@ -594,8 +594,8 @@ def _factory_git_subcmd(toks: list[str]) -> Optional[str]:
 def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
     role = ctx.role
     label = ctx.role_label
-    can_git_write = role in ("git", None)
-    can_orca_spawn = role in ("concierge", "git", None)
+    can_git_write = role in ("operator", None)
+    can_orca_spawn = role in ("concierge", "operator", None)
 
     for raw_cmd_toks, redirects in _parse_command_segments(cmd):
         toks = _strip_cmd_prefixes(raw_cmd_toks)
@@ -620,20 +620,20 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                 if not _is_git_readonly(sub, rest) and not can_git_write:
                     return (
                         "GIT-GATE",
-                        f"[GIT-GATE:{label}] `git {sub}` is restricted to the resident Git/GitHub session (ROLE=git). "
+                        f"[GIT-GATE:{label}] `git {sub}` is restricted to the resident operator session (ROLE=operator). "
                         "Alternative: use read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch --show-current`) "
-                        "or delegate write operations to the resident Git session via `orca orchestration send`.",
+                        "or delegate write operations to the resident operator session via `orca orchestration send`.",
                     )
 
             if exe == "gh":
                 s1 = toks[1] if len(toks) > 1 else ""
                 pair = f"{s1} {toks[2]}".strip() if len(toks) > 2 else s1
-                side_ok = role == "side" and pair in GH_SIDE_ALLOWED
-                if s1 not in GH_READONLY and pair not in GH_READONLY and not can_git_write and not side_ok:
+                advisor_ok = role == "advisor" and pair in GH_ADVISOR_ALLOWED
+                if s1 not in GH_READONLY and pair not in GH_READONLY and not can_git_write and not advisor_ok:
                     return (
                         "GIT-GATE",
-                        f"[GIT-GATE:{label}] `gh {pair}` is restricted to the resident Git/GitHub session (ROLE=git). "
-                        "Alternative: delegate `gh issue` / `gh pr` write operations to the resident Git session via `orca orchestration send`.",
+                        f"[GIT-GATE:{label}] `gh {pair}` is restricted to the resident operator session (ROLE=operator). "
+                        "Alternative: delegate `gh issue` / `gh pr` write operations to the resident operator session via `orca orchestration send`.",
                     )
 
             fgit_sub = _factory_git_subcmd(toks)
@@ -647,8 +647,8 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                 if fgit_sub in FGIT_GIT_WRITE_SUBCMDS and not can_git_write:
                     return (
                         "GIT-GATE",
-                        f"[GIT-GATE:{label}] `factory-git {fgit_sub}` is restricted to the resident Git session (ROLE=git). "
-                        "Alternative: delegate worktree/commit/close operations to the resident Git session via `orca orchestration send`.",
+                        f"[GIT-GATE:{label}] `factory-git {fgit_sub}` is restricted to the resident operator session (ROLE=operator). "
+                        "Alternative: delegate worktree/commit/close operations to the resident operator session via `orca orchestration send`.",
                     )
 
             if exe in ("orca", "orca-dev"):
@@ -666,8 +666,8 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                     return (
                         "LAUNCH-GATE",
                         f"[LAUNCH-GATE:{label}] Do not invoke raw `orca orchestration worker-start` directly. "
-                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|review|side|issue|discussion|git ...` "
-                        "so the role token, opposite-vendor reviewer, and discussion context are wired deterministically.",
+                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|designer|advisor|operator [--playbook <name>] ...` "
+                        "so the role token, playbook, opposite-vendor reviewer, and discussion context are wired deterministically.",
                     )
 
         for raw_target in redirects:
@@ -689,7 +689,7 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
 
     if name in HIDDEN_SUBAGENT_TOOLS and ctx.role is not None:
         alt = (
-            f"Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role side|issue|discussion|worker|review ...`."
+            f"Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|designer|advisor|operator [--playbook <name>] ...`."
             if ctx.role == "concierge"
             else "Do not spawn hidden subagents; finish your scoped task and report back to the concierge."
         )

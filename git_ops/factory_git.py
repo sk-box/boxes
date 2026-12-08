@@ -88,6 +88,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         launch.launch_session(
             Path(args.repo),
             role=args.role,
+            playbooks=args.playbook,
             task_id=args.task,
             title=args.title,
             spec_text=args.spec,
@@ -215,14 +216,15 @@ def main() -> int:
     p_cl.add_argument("--force", action="store_true", help="Proceed even when unmerged/uncommitted work would be lost")
     p_cl.set_defaults(func=cmd_close)
 
-    p_la = sub.add_parser("launch", help="Launch a visible Orca session with deterministic role token, model, and context")
+    p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
     p_la.add_argument("--repo", required=True)
-    p_la.add_argument("--role", choices=("worker", "review", "side", "issue", "design", "discussion", "git"), required=True)
+    p_la.add_argument("--role", choices=("worker", "designer", "advisor", "operator"), required=True)
+    p_la.add_argument("--playbook", action="append", default=[], help="Playbook(s) under playbooks/<name>.md (e.g. ui-design, review, issue, task-breakdown, discussion, git-ops)")
     p_la.add_argument("--task", default=None)
     p_la.add_argument("--title", default=None)
     p_la.add_argument("--spec-file", default=None)
     p_la.add_argument("--spec", default=None)
-    p_la.add_argument("--discussion-context", default=None, help="File path or text of prior context (required for --role discussion)")
+    p_la.add_argument("--discussion-context", default=None, help="File path or text of prior context (required for --playbook discussion)")
     p_la.add_argument("--agent", default=None)
     p_la.add_argument("--model", default=None)
     p_la.add_argument("--effort", default=None)
@@ -238,9 +240,9 @@ def main() -> int:
     p_q = sub.add_parser("quota", help="Inspect Orca rateLimits and show recommended worker & reviewer flags")
     p_q.set_defaults(func=cmd_quota)
 
-    p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=git) in .factory/sessions.json")
+    p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=operator) in .factory/sessions.json")
     p_reg.add_argument("--repo", required=True)
-    p_reg.add_argument("--role", choices=("git", "side", "designer", "concierge", "worker"), required=True)
+    p_reg.add_argument("--role", choices=("concierge", "advisor", "designer", "worker", "operator"), required=True)
     p_reg.add_argument("--session-id", default=None)
     p_reg.add_argument("--pane-key", default=None)
     p_reg.add_argument("--dispatch-id", default=None)
