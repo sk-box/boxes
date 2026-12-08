@@ -437,14 +437,17 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertTrue(r_spec.startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
         self.assertIn("</playbook>\n\nReview search", r_spec)
 
-        # External PR review works with `--role reviewer` even without `--task`
+        # External PR review works with `--role reviewer` even without `--task`,
+        # and a spec heading like `# 独立レビュー依頼：...` must NOT suppress playbook injection by substring match
         ext_rev = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "reviewer", "--title", "PR#697", "--spec", "外部PR確認", "--dry-run"]).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "reviewer", "--title", "PR#697", "--spec", "# 独立レビュー依頼：PR#697\n外部PR確認", "--dry-run"]).stdout
         )
         self.assertEqual(ext_rev["token"], "urr")
         self.assertEqual(ext_rev["playbooks"], ["dev/review"])
         self.assertEqual(ext_rev["title"], "レビュー：PR#697")
         self.assertEqual(ext_rev["worktree"], "current")
+        self.assertTrue(ext_rev["spec"].startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
+        self.assertIn("</playbook>\n\n# 独立レビュー依頼：PR#697", ext_rev["spec"])
 
         # 3. Discussion seat requires --discussion-context (>= 10 chars) and injects `playbooks/planning/discussion.md` + `## ここまでの経緯` + `--keep-open`
         bad_disc = _fgit(["launch", "--repo", str(self.repo), "--role", "planner", "--playbook", "discussion", "--title", "DB設計", "--spec", "テーブル分離", "--dry-run"], check=False)

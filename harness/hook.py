@@ -208,8 +208,10 @@ def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
         return None
 
     handoff_spec = (
-        "Write ONLY 4 items in `handoff.md` (overwrite whole file, ~40 lines, no completed history or shared rules): "
-        "(1) waiting on user confirmation, (2) active tasks & next step, (3) user decisions not yet reflected, (4) cleanup needed."
+        "Write ONLY 4 items of state and pointers in `handoff.md` (overwrite whole file, ~40 lines; "
+        "never write specs, layout/design choices, implementation methods, unagreed assumptions, completed history, or shared rules): "
+        "(1) waiting on user confirmation (topic + pointer), (2) active tasks (stage, branch/worktree, doc pointers), "
+        "(3) pointers to unreflected `decisions/*.md`, (4) cleanup needed."
     )
     if level == "handoff":
         msg = f"[CONTEXT-GUARD:{ctx.role}] Context threshold exceeded ({summary_metric}). {handoff_spec} Then run `/compact` or hand off to a fresh session."

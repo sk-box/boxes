@@ -237,7 +237,14 @@ def _prepare_spec(
         if not pb_text:
             continue
         marker = pb_text.splitlines()[0].split("（", 1)[0].strip()
-        if marker and marker in body:
+        already = f'<playbook name="{pb}">' in body or (
+            bool(marker)
+            and any(
+                ln.strip() == marker or ln.strip().startswith(f"{marker}（") or ln.strip().startswith(f"{marker}(")
+                for ln in body.splitlines()
+            )
+        )
+        if already:
             continue
         pb_blocks.append(f'<playbook name="{pb}">\n{pb_text}\n</playbook>')
 
