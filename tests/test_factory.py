@@ -325,7 +325,7 @@ class TestSoftwareFactory(unittest.TestCase):
         wt = Path(t["worktreePath"])
         active_dir = team / ".factory" / "work" / "active" / "560"
         active_dir.mkdir(parents=True, exist_ok=True)
-        (active_dir / "spec.md").write_text("spec\n", encoding="utf-8")
+        (active_dir / "report.md").write_text("report\n", encoding="utf-8")
 
         (wt / "README.md").write_text("# updated\n", encoding="utf-8")
         ready = json.loads(_fgit(["finish", "--repo", str(team), "--task", "560"]).stdout)
@@ -649,11 +649,13 @@ class TestSoftwareFactory(unittest.TestCase):
         deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
         self.assertEqual(write(self.repo, f"{work}/handoff.md"), {})
         self.assertEqual(write(self.repo, f"{work}/decisions/auth.md"), {})
-        self.assertEqual(write(self.repo, f"{work}/active/T-1/spec.md"), {})
-        self.assertEqual(write(self.repo, f"{work}/active/T-1/spec.html"), {})
+        self.assertEqual(write(self.repo, f"{work}/active/T-1/review.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/draft.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/report.md"), {})
-        self.assertEqual(deny(write(self.repo, f"{work}/T-1/spec.md")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/spec.md")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/spec.html")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/design.html")), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/T-1/report.md")), "deny")
         self.assertEqual(deny(write(self.repo, f"{work}/active/T-1/random.html")), "deny")
         self.assertEqual(deny(write(self.repo, f"{work}/random.json")), "deny")
         self.assertEqual(write(self.repo, f"/tmp/factory/{self.repo.name}/git-finish.md"), {})
@@ -666,7 +668,7 @@ class TestSoftwareFactory(unittest.TestCase):
         wt = Path(t["worktreePath"])
         _declare(wt, "urw", WORKER)
         self.assertEqual(write(wt, f"{work}/active/T-1/review.md", WORKER), {})
-        self.assertEqual(write(wt, f"{work}/active/T-1/spec.html", WORKER), {})
+        self.assertEqual(deny(write(wt, f"{work}/active/T-1/spec.html", WORKER)), "deny")
         self.assertEqual(write(wt, f"/tmp/factory/{self.repo.name}/probe.json", WORKER), {})
         self.assertEqual(deny(write(wt, f"{work}/active/T-1/probe.json", WORKER)), "deny")
         self.assertEqual(deny(write(wt, str(wt / ".factory" / "report.md"), WORKER)), "deny")
@@ -675,7 +677,7 @@ class TestSoftwareFactory(unittest.TestCase):
 
         active_t1 = Path(work) / "active" / "T-1"
         active_t1.mkdir(parents=True, exist_ok=True)
-        (active_t1 / "spec.md").write_text("urw\n", encoding="utf-8")
+        (active_t1 / "report.md").write_text("urw\n", encoding="utf-8")
         closed = json.loads(_fgit(["close", "--repo", str(self.repo), "--task", "T-1", "--outcome", "merged-pr", "--pr", "https://example/pr/1"]).stdout)
         self.assertEqual(closed["status"], "merged")
         self.assertTrue(closed["docsCleaned"])
@@ -1102,7 +1104,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(out["title"], "Issue：検索改善")
         self.assertFalse(out["keepOpen"])
         self.assertTrue(out["spec"].startswith("urs\n# Issue の建て方・書き方"))
-        self.assertIn("Frontend と Backend は必ず分ける", out["spec"])
+        self.assertIn("Backend と Frontend（UI）は互いに依存させず独立に建てる", out["spec"])
         self.assertIn("背景：検索が遅い", out["spec"])
 
         # Does not double-prefix `Issue：` or duplicate the guide if already present
@@ -1111,6 +1113,72 @@ class TestSoftwareFactory(unittest.TestCase):
         )
         self.assertEqual(out2["title"], "Issue：既存タイトル")
         self.assertEqual(out2["spec"].count("# Issue の建て方・書き方"), 1)
+
+    def test_design_role_isolated_to_worktree_and_blocks_management_pollution(self) -> None:
+        # `--role design` requires `--task` so artifacts stay confined inside an isolated worktree
+        no_task = _fgit(["launch", "--repo", str(self.repo), "--role", "design", "--spec", "ゴール", "--dry-run"], check=False)
+        self.assertNotEqual(no_task.returncode, 0)
+        self.assertIn("--task", no_task.stderr)
+
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-DES", "--title", "Report Design"]).stdout)
+        wt = Path(t["worktreePath"])
+        out = json.loads(
+            _fgit(["launch", "--repo", str(self.repo), "--role", "design", "--task", "T-DES", "--spec", "一次資料：共有図", "--dry-run"]).stdout
+        )
+        self.assertEqual(out["token"], "urs")
+        self.assertEqual(out["title"], "デザイン：Report Design")
+        self.assertTrue(out["keepOpen"])
+        self.assertTrue(out["spec"].startswith("urs\n# デザイン（`design.md`）"))
+        self.assertIn("一次資料：共有図", out["spec"])
+
+        # No double prefix / guide duplication
+        out2 = json.loads(
+            _fgit(["launch", "--repo", str(self.repo), "--role", "design", "--task", "T-DES", "--title", "デザイン：既存", "--spec", "# デザイン（`design.md`）\n本文", "--dry-run"]).stdout
+        )
+        self.assertEqual(out2["title"], "デザイン：既存")
+        self.assertEqual(out2["spec"].count("# デザイン（`design.md`）"), 1)
+
+        DESIGN = "design-sid"
+        _declare(wt, "urs", DESIGN)
+        _declare(wt, "urw", WORKER)
+        _declare(self.repo, "urc", CONCIERGE)
+
+        def write(cwd: Path, path: str, sid: str) -> dict:
+            return _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
+
+        deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
+        # Designer can write only the 4 allowed design artifacts inside the isolated worktree's `.factory/design/`
+        for fname in ("design-brief.md", "wireframe.html", "design.html", "design-handoff.md"):
+            self.assertEqual(write(wt, str(wt / ".factory" / "design" / fname), DESIGN), {}, f"should allow {fname}")
+        self.assertEqual(deny(write(wt, str(wt / ".factory" / "design" / "extra.js"), DESIGN)), "deny")
+        # Designer cannot pollute main repo `.factory/design/`, shared `docs_dir`, or edit product source
+        self.assertEqual(deny(write(self.repo, str(self.repo / ".factory" / "design" / "design.html"), DESIGN)), "deny")
+        self.assertEqual(deny(write(wt, str(self.repo / ".factory" / "work" / "active" / "T-DES" / "design.html"), DESIGN)), "deny")
+        self.assertEqual(deny(write(wt, str(wt / "app.py"), DESIGN)), "deny")
+        # Worker cannot overwrite design artifacts, but can edit product source
+        self.assertEqual(deny(write(wt, str(wt / ".factory" / "design" / "design.html"), WORKER)), "deny")
+        self.assertEqual(write(wt, str(wt / "app.py"), WORKER), {})
+
+        # Create design artifact and verify concierge can read it, finish never commits it, and close removes it
+        ddir = wt / ".factory" / "design"
+        ddir.mkdir(parents=True, exist_ok=True)
+        (ddir / "design.html").write_text("<h1>design</h1>\n", encoding="utf-8")
+        (ddir / "design-handoff.md").write_text("# handoff\n", encoding="utf-8")
+        r_conc = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(ddir / "design.html")}}},
+        )
+        self.assertEqual(r_conc["decision"], "allow")
+
+        (wt / "app.py").write_text("def add(a, b):\n    # implemented from design\n    return a + b\n", encoding="utf-8")
+        _fgit(["finish", "--repo", str(self.repo), "--task", "T-DES"])
+        committed = _git(["show", "--name-only", "--pretty=format:", "HEAD"], wt).stdout.splitlines()
+        self.assertIn("app.py", committed)
+        self.assertFalse(any(".factory/design" in p for p in committed))
+
+        closed = json.loads(_fgit(["close", "--repo", str(self.repo), "--task", "T-DES", "--outcome", "merged-local", "--into", "main"]).stdout)
+        self.assertTrue(closed["worktreeRemoved"])
+        self.assertFalse(ddir.exists())
 
 
 if __name__ == "__main__":

@@ -168,6 +168,8 @@ def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tup
     for root in {ctx.worktree_root, ctx.main_repo}:
         if layout.is_within(resolved, os.path.realpath(os.path.join(str(root), ".factory"))):
             return None
+    if layout.is_any_worktree_design_path(resolved):
+        return None
 
     if Path(resolved).suffix.lower() in CONCIERGE_READABLE_DOC_EXTS:
         return None
@@ -209,24 +211,28 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
         return (
             "RBAC",
             f"[RBAC:{label}] 作業フォルダ `{ctx.docs_dir}` に置けるのは決まった工場ファイルだけ（{resolved}）。"
-            f"Alternative: 置いてよいのは `handoff.md`、`decisions/<主題>.md`、`active/<task>/{{spec.md,spec.html,review.md,draft.md,report.md}}` のみ。"
-            f"Git 依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML は一時置き場 `{ctx.tmp_dir}` に書く。",
+            f"Alternative: 置いてよいのは `handoff.md`、`decisions/<主題>.md`、`active/<task>/{{review.md,draft.md,report.md}}` のみ。"
+            f"デザイン成果物は隔離 worktree 内の `.factory/design/` に閉じ込め、Git 依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML は一時置き場 `{ctx.tmp_dir}` に書く。",
         )
 
     # 3. Every agent's own scratch area & `/tmp/factory/<repo>`
     if any(layout.is_within(resolved, d) for d in ctx.scratch_dirs):
         return None
 
-    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` for non-worker roles)
+    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` for non-worker roles
+    #    and isolated worktree `.factory/design/` artifacts for design/side sessions)
     for root in {ctx.worktree_root, ctx.main_repo}:
         fdir = os.path.realpath(os.path.join(str(root), ".factory"))
         if layout.is_within(resolved, fdir):
             if role != "worker" and resolved == os.path.realpath(str(layout.project_rule_path(ctx.main_repo))):
                 return None
+            if role in ("side", "concierge") and layout.is_allowed_design_doc(resolved, ctx.worktree_root, ctx.main_repo):
+                return None
             return (
                 "RBAC",
                 f"[RBAC:{label}] `.factory/` は工場の状態ファイル専用で、書き込めない（{resolved}）。"
-                f"Alternative: 書類（spec・調査・レビュー・引き継ぎ）は作業フォルダ `{ctx.docs_dir}` に書く。"
+                f"Alternative: 調査・レビュー・引き継ぎは作業フォルダ `{ctx.docs_dir}` に書く。"
+                f"デザイン成果物（`design-brief.md`・`wireframe.html`・`design.html`・`design-handoff.md`）は隔離 worktree の `.factory/design/` に書く（`--role design`）。"
                 f"このリポにしかない決まりだけは `.factory/{layout.REPO_RULES}` に書ける（worker 除く）。",
             )
 
@@ -253,7 +259,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
         return (
             "RBAC",
             f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). "
-            f"Alternative: Write notes/specs only in the work folder (`{ctx.docs_dir}`) or `{ctx.tmp_dir}`.",
+            f"Alternative: Write notes/reviews in `{ctx.docs_dir}`, design artifacts in an isolated worktree's `.factory/design/`, or temporary files in `{ctx.tmp_dir}`.",
         )
 
     return None

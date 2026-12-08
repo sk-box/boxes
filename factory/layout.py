@@ -45,7 +45,9 @@ FINISH_UNSTAGE_PATHS: tuple[str, ...] = (
 REPO_RULES = "project-rule.md"
 DEFAULT_WORK_DIR = ".factory/work"
 WORK_ROOT_FILES = frozenset({"handoff.md"})
-WORK_ACTIVE_FILES = frozenset({"spec.md", "spec.html", "review.md", "draft.md", "report.md"})
+WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md"})
+WORKTREE_DESIGN_DIR = ".factory/design"
+WORKTREE_DESIGN_FILES = frozenset({"design-brief.md", "wireframe.html", "design.html", "design-handoff.md"})
 
 
 def load_json(path: Path, default: Any = None) -> Any:
@@ -206,6 +208,38 @@ def is_allowed_doc(resolved: str | Path, work_dir: str | Path) -> bool:
     if len(parts) == 3 and parts[0] == "active":
         return bool(parts[1]) and not parts[1].startswith(".") and parts[2] in WORK_ACTIVE_FILES
     return False
+
+
+def design_dir(worktree_root: Path) -> Path:
+    """Isolated worktree-only directory for design artifacts (excluded from git & cleaned with worktree)."""
+    return Path(os.path.realpath(str(worktree_root))) / WORKTREE_DESIGN_DIR
+
+
+def is_allowed_design_doc(resolved: str | Path, worktree_root: str | Path, main_repo: str | Path) -> bool:
+    """Only well-defined design artifacts belong in an isolated worktree's `.factory/design/`."""
+    wt = os.path.realpath(str(worktree_root))
+    main = os.path.realpath(str(main_repo))
+    if not wt or wt == main:
+        return False
+    ddir = os.path.realpath(os.path.join(wt, WORKTREE_DESIGN_DIR))
+    res = os.path.realpath(str(resolved))
+    if not is_within(res, ddir):
+        return False
+    try:
+        rel = os.path.relpath(res, ddir)
+    except ValueError:
+        return False
+    parts = Path(rel).parts
+    return len(parts) == 1 and parts[0] in WORKTREE_DESIGN_FILES
+
+
+def is_any_worktree_design_path(resolved: str | Path) -> bool:
+    """True when `resolved` sits inside an isolated worktree's `.factory/design/`."""
+    res = os.path.realpath(str(resolved))
+    wt, main = resolve_repo(os.path.dirname(res))
+    if not wt or not main or os.path.realpath(str(wt)) == os.path.realpath(str(main)):
+        return False
+    return is_within(res, os.path.join(os.path.realpath(str(wt)), WORKTREE_DESIGN_DIR))
 
 
 def tmp_dir(main_repo: Optional[Path]) -> Optional[Path]:

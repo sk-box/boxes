@@ -32,6 +32,7 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "review": "urs",      # Reviews are read-only & do not run worker Stop checks
     "side": "urs",
     "issue": "urs",       # Issue creation/editing (`gh issue create/edit/comment` allowed for side)
+    "design": "urs",      # UI/UX design in an isolated worktree's `.factory/design/` (source edits blocked)
     "discussion": "urs",  # Keep-open interactive seat with mandatory prior context
     "git": "urg",
 }
@@ -187,6 +188,13 @@ def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Opti
             if guide_text and "# Issue の建て方・書き方" not in body:
                 body = f"{guide_text}\n\n---\n\n{body}" if body else guide_text
 
+    if role == "design":
+        guide_path = layout.ENGINE_ROOT / "roles" / "design.md"
+        if guide_path.is_file():
+            guide_text = guide_path.read_text(encoding="utf-8").strip()
+            if guide_text and "# デザイン（`design.md`）" not in body:
+                body = f"{guide_text}\n\n---\n\n{body}" if body else guide_text
+
     return f"{token}\n{body}\n" if body else f"{token}\n"
 
 
@@ -213,7 +221,7 @@ def launch_session(
     token = LAUNCH_ROLE_TO_TOKEN[role]
 
     task_rec: Optional[dict[str, Any]] = None
-    if role in ("worker", "review"):
+    if role in ("worker", "review", "design"):
         if not task_id:
             raise SystemExit(f"`--task` is required for `--role {role}`.")
         task_rec = tasks.load_tasks(repo).get(task_id)
@@ -252,6 +260,10 @@ def launch_session(
         base_title = title or (task_rec["title"] if task_rec else "起票")
         effective_title = base_title if base_title.startswith(("Issue：", "Issue:")) else f"Issue：{base_title}"
         effective_keep_open = keep_open
+    elif role == "design":
+        base_title = title or (task_rec["title"] if task_rec else (task_id or "デザイン"))
+        effective_title = base_title if base_title.startswith(("デザイン：", "デザイン:")) else f"デザイン：{base_title}"
+        effective_keep_open = True
     else:
         effective_title = title or (task_rec["title"] if task_rec else role)
         effective_keep_open = keep_open

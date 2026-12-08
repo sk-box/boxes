@@ -217,7 +217,7 @@ def main() -> int:
 
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with deterministic role token, model, and context")
     p_la.add_argument("--repo", required=True)
-    p_la.add_argument("--role", choices=("worker", "review", "side", "issue", "discussion", "git"), required=True)
+    p_la.add_argument("--role", choices=("worker", "review", "side", "issue", "design", "discussion", "git"), required=True)
     p_la.add_argument("--task", default=None)
     p_la.add_argument("--title", default=None)
     p_la.add_argument("--spec-file", default=None)
