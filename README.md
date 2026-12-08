@@ -18,7 +18,11 @@
 ## 構成
 
 - `roles/` — 独立セッションと排他的な権限境界をもつ 5 人の作業者（`concierge` / `assistant` / `designer` / `worker` / `git-operator`）
-- `playbooks/` — Role と疎結合に差し替える手順書・スキル（`ui-design` / `issue` / `review` / `task-breakdown` / `discussion` / `git-ops` など）
+- `playbooks/` — 領域別に分類した疎結合な手順書・スキル（`--playbook dev/frontend` でも短縮名 `frontend` でも指定可）
+  - `design/`：`ui-design.md` / `architecture.md`
+  - `dev/`：`frontend.md` / `backend.md` / `bugfix.md` / `review.md`
+  - `planning/`：`issue.md` / `task-breakdown.md` / `discussion.md`
+  - `ops/`：`git-ops.md`
 - `conventions/` — 全 Role 共通の規約（`reply.md`）
 - `factory/` — 設計判断ごとの 6 モジュール（`layout.py` / `agents.py` / `sessions.py` / `tasks.py` / `launch.py` / `policy.py`）
 - `harness/hook.py` / `git_ops/factory_git.py` — 薄い CLI エントリポイント（`bin/factory-{hook,git}` から実行）
@@ -37,11 +41,11 @@
 /Users/skbox/orca/software-factory/bin/factory-git launch \
   --repo /path/to/repo --role designer --task T-001 --spec-file /tmp/factory/repo/design-req.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
-  --repo /path/to/repo --role worker --task T-001 --spec-file /tmp/factory/repo/spec.md
+  --repo /path/to/repo --role worker --playbook dev/frontend --task T-001 --spec-file /tmp/factory/repo/spec.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
-  --repo /path/to/repo --role assistant --playbook review --task T-001 --spec-file /tmp/factory/repo/review-spec.md
+  --repo /path/to/repo --role assistant --playbook dev/review --task T-001 --spec-file /tmp/factory/repo/review-spec.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
-  --repo /path/to/repo --role assistant --playbook issue --title "Add feature" --spec-file /tmp/factory/repo/issue-req.md
+  --repo /path/to/repo --role assistant --playbook planning/issue --title "Add feature" --spec-file /tmp/factory/repo/issue-req.md
 
 # 4) 独立レビュー後、チェック通過でブランチへコミット（worktree は確認用に残す）
 /Users/skbox/orca/software-factory/bin/factory-git finish \

@@ -4,7 +4,7 @@ Issue は「誰が・いつ・何を達成／判断したいか（作業の起�
 
 ## 手順
 
-1. **分割と使い分けを決める**（基準の詳細は `/Users/skbox/orca/software-factory/playbooks/task-breakdown.md`）：
+1. **分割と使い分けを決める**（基準の詳細は `/Users/skbox/orca/software-factory/playbooks/planning/task-breakdown.md`）：
    - **Backend と Frontend（UI）は互いに依存させず独立に建てる**。Backend はドメイン能力・データ提供、Frontend はユーザー体験・画面実装として切り、両者の差は結合で調整する（「この API の形に沿った表示」や「この画面専用のドメイン API」と縛らない）。
    - **デザインは規模で使い分ける**：通常の UI タスクは実装前のデザインフェーズ（`--role designer`）で扱う。画面全体の設計を 1 から作る・複数の実装にまたがる情報設計など **大きいデザインは独立した Design Issue（出口＝デザイン合意）** として建て、Frontend 実装 Issue はデザイン確定後に建てる。
    - 分割時は共通背景を親 Issue へのリンクで済ませ、結合確認先を親 Issue 等へ残す。型定義だけ・Hook だけの細切れはまとめる。

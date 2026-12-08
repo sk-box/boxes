@@ -34,18 +34,23 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "git-operator": "urg",
 }
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
-    "designer": ("ui-design",),
-    "git-operator": ("git-ops",),
+    "designer": ("design/ui-design",),
+    "git-operator": ("ops/git-ops",),
 }
 
 DISCUSSION_CTX_HEADING_RE = re.compile(r"^[ \t]*#{1,4}[ \t]*(?:ここまでの経緯|これまでの経緯)", re.M)
 
 
-def available_playbooks() -> list[str]:
+def available_playbooks() -> dict[str, Path]:
     pdir = layout.ENGINE_ROOT / "playbooks"
     if not pdir.is_dir():
-        return []
-    return sorted(p.stem for p in pdir.glob("*.md") if p.is_file())
+        return {}
+    found: dict[str, Path] = {}
+    for p in sorted(pdir.rglob("*.md")):
+        if p.is_file():
+            key = p.relative_to(pdir).with_suffix("").as_posix()
+            found[key] = p
+    return found
 
 
 def _resolve_playbooks(role: str, requested: Optional[list[str]]) -> list[str]:
@@ -53,13 +58,23 @@ def _resolve_playbooks(role: str, requested: Optional[list[str]]) -> list[str]:
     seen: list[str] = []
     avail = available_playbooks()
     for name in raw:
-        n = name.strip()
+        n = name.strip().replace("\\", "/")
+        if n.endswith(".md"):
+            n = n[:-3]
         if not n:
             continue
-        if n not in avail:
-            raise SystemExit(f"Unknown playbook: {n} (available: {', '.join(avail) or 'none'})")
-        if n not in seen:
-            seen.append(n)
+        if n in avail:
+            canonical = n
+        else:
+            matches = [k for k in avail if k.rsplit("/", 1)[-1] == n]
+            if len(matches) == 1:
+                canonical = matches[0]
+            elif len(matches) > 1:
+                raise SystemExit(f"Ambiguous playbook: {n} (matches: {', '.join(matches)})")
+            else:
+                raise SystemExit(f"Unknown playbook: {n} (available: {', '.join(avail) or 'none'})")
+        if canonical not in seen:
+            seen.append(canonical)
     return seen
 
 
@@ -199,7 +214,7 @@ def _prepare_spec(
             lines = lines[first_idx + 1 :]
     body = "\n".join(lines).strip()
 
-    if "discussion" in playbooks:
+    if "planning/discussion" in playbooks:
         if not discussion_context or not discussion_context.strip():
             raise SystemExit("`--discussion-context` is required for `--playbook discussion` (pass a file path or summary of prior context).")
         ctx_text = _read_text_or_file(discussion_context).strip()
@@ -209,10 +224,11 @@ def _prepare_spec(
             ctx_block = f"## ここまでの経緯\n{ctx_text}"
             body = f"{ctx_block}\n\n{body}" if body else ctx_block
 
+    avail = available_playbooks()
     pb_blocks: list[str] = []
     for pb in playbooks:
-        pb_path = layout.ENGINE_ROOT / "playbooks" / f"{pb}.md"
-        if not pb_path.is_file():
+        pb_path = avail.get(pb)
+        if not pb_path or not pb_path.is_file():
             continue
         pb_text = pb_path.read_text(encoding="utf-8").strip()
         if not pb_text:
@@ -252,9 +268,9 @@ def launch_session(
     repo = repo.resolve()
     token = LAUNCH_ROLE_TO_TOKEN[role]
     effective_playbooks = _resolve_playbooks(role, playbooks)
-    is_review = "review" in effective_playbooks
-    is_discussion = "discussion" in effective_playbooks
-    is_issue = "issue" in effective_playbooks
+    is_review = "dev/review" in effective_playbooks
+    is_discussion = "planning/discussion" in effective_playbooks
+    is_issue = "planning/issue" in effective_playbooks
 
     task_rec: Optional[dict[str, Any]] = None
     if role in ("worker", "designer") or is_review:
@@ -319,7 +335,7 @@ def launch_session(
 
     tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")
     tdir.mkdir(parents=True, exist_ok=True)
-    pb_tag = f"-{'_'.join(effective_playbooks)}" if effective_playbooks else ""
+    pb_tag = f"-{'_'.join(p.replace('/', '-') for p in effective_playbooks)}" if effective_playbooks else ""
     out_spec = tdir / f"launch-{role}{pb_tag}-{task_id or uuid.uuid4().hex[:6]}.md"
     out_spec.write_text(final_spec, encoding="utf-8")
 

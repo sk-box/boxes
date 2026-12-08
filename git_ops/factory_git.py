@@ -219,7 +219,7 @@ def main() -> int:
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
     p_la.add_argument("--repo", required=True)
     p_la.add_argument("--role", choices=("worker", "designer", "assistant", "git-operator"), required=True)
-    p_la.add_argument("--playbook", action="append", default=[], help="Playbook(s) under playbooks/<name>.md (e.g. ui-design, review, issue, task-breakdown, discussion, git-ops)")
+    p_la.add_argument("--playbook", action="append", default=[], help="Playbook(s) under playbooks/<category>/<name>.md (short name or category/name, e.g. dev/frontend, design/ui-design, review, issue)")
     p_la.add_argument("--task", default=None)
     p_la.add_argument("--title", default=None)
     p_la.add_argument("--spec-file", default=None)
