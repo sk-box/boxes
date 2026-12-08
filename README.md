@@ -3,21 +3,21 @@
 **Role（人＝独立セッションと権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約）** の 3 層で構成するエージェント開発工場。
 
 ```text
-ユーザー ⇄ [窓口: concierge (urc)] ──(調査・起票・レビュー・議論: ura)──▶ [advisor]   ※ソース・Git禁止
+ユーザー ⇄ [窓口: concierge (urc)] ──(調査・議論・レビュー・下書き: ura)──▶ [assistant]     ※完全Read-Only＋作業メモのみ
                       │
-                      └──(開発)──▶ [operator (uro)] ──▶ [designer (urd)]  ※worktree内 .factory/design/ のみ編集
-                                    worktree作成    ──▶ [worker (urw)]    ※worktree内ソースのみ編集・Git禁止
-                                    & finish / close
+                      └──(開発)──▶ [git-operator (urg)] ──▶ [designer (urd)] ※worktree内 .factory/design/ のみ編集
+                                    worktree作成        ──▶ [worker (urw)]   ※worktree内ソースのみ編集・Git禁止
+                                    & finish / PR / close
 
 裏側で縛る仕組み（bin/factory-hook）:
-  1. 役割外のファイル編集・Git操作・生の worker-start を弾く（代替ガイド付き）
+  1. 役割外のファイル編集・Git/GitHub操作・生の worker-start を弾く（代替ガイド付き）
   2. ワーカーが終わる前に factory.json の checks を通させる
-  3. 窓口が `urc` を宣言すると旧窓口・旧 Operator を自動で引退させ、引き継ぎ状況を注入する
+  3. 窓口が `urc` を宣言すると旧窓口・旧 Git 常駐を自動で引退させ、引き継ぎ状況を注入する
 ```
 
 ## 構成
 
-- `roles/` — 独立セッションと権限境界をもつ 5 人の作業者（`concierge` / `advisor` / `designer` / `worker` / `operator`）
+- `roles/` — 独立セッションと排他的な権限境界をもつ 5 人の作業者（`concierge` / `assistant` / `designer` / `worker` / `git-operator`）
 - `playbooks/` — Role と疎結合に差し替える手順書・スキル（`ui-design` / `issue` / `review` / `task-breakdown` / `discussion` / `git-ops` など）
 - `conventions/` — 全 Role 共通の規約（`reply.md`）
 - `factory/` — 設計判断ごとの 6 モジュール（`layout.py` / `agents.py` / `sessions.py` / `tasks.py` / `launch.py` / `policy.py`）
@@ -39,9 +39,9 @@
 /Users/skbox/orca/software-factory/bin/factory-git launch \
   --repo /path/to/repo --role worker --task T-001 --spec-file /tmp/factory/repo/spec.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
-  --repo /path/to/repo --role advisor --playbook review --task T-001 --spec-file /tmp/factory/repo/review-spec.md
+  --repo /path/to/repo --role assistant --playbook review --task T-001 --spec-file /tmp/factory/repo/review-spec.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
-  --repo /path/to/repo --role advisor --playbook issue --title "Add feature" --spec-file /tmp/factory/repo/issue-req.md
+  --repo /path/to/repo --role assistant --playbook issue --title "Add feature" --spec-file /tmp/factory/repo/issue-req.md
 
 # 4) 独立レビュー後、チェック通過でブランチへコミット（worktree は確認用に残す）
 /Users/skbox/orca/software-factory/bin/factory-git finish \

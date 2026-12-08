@@ -186,8 +186,8 @@ class TestSoftwareFactory(unittest.TestCase):
             "allow",
         )
 
-        # Resident ROLE=operator registered via ORCA_AGENT_SESSION_ID on main repo
-        _fgit(["register-session", "--repo", str(self.repo), "--role", "operator", "--session-id", "orca-git-sess-1", "--dispatch-id", "ctx_git_1"])
+        # Resident ROLE=git-operator registered via ORCA_AGENT_SESSION_ID on main repo
+        _fgit(["register-session", "--repo", str(self.repo), "--role", "git-operator", "--session-id", "orca-git-sess-1", "--dispatch-id", "ctx_git_1"])
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}}})["decision"], "deny")
         self.assertEqual(
             _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}}, "session_id": "git-own-id"}, {"ORCA_AGENT_SESSION_ID": "orca-git-sess-1"})["decision"],
@@ -425,9 +425,9 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("--json", w_out["orca"]["argv"])
         self.assertIn(f"path:{t['worktreePath']}", w_out["orca"]["argv"])
 
-        # 2. Review launch uses `--role advisor --playbook review` (`ura`) and automatically picks opposite vendor (codex)
+        # 2. Review launch uses `--role assistant --playbook review` (`ura`) and automatically picks opposite vendor (codex)
         r_out = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "advisor", "--playbook", "review", "--task", "T-L1", "--spec", "Review search"], env_extra=mock_env).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "review", "--task", "T-L1", "--spec", "Review search"], env_extra=mock_env).stdout
         )
         self.assertEqual(r_out["token"], "ura")
         self.assertEqual(r_out["playbooks"], ["review"])
@@ -438,7 +438,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("Review search", r_spec)
 
         # 3. Discussion seat requires --discussion-context (>= 10 chars) and injects `playbooks/discussion.md` + `## ここまでの経緯` + `--keep-open`
-        bad_disc = _fgit(["launch", "--repo", str(self.repo), "--role", "advisor", "--playbook", "discussion", "--title", "DB設計", "--spec", "テーブル分離", "--dry-run"], check=False)
+        bad_disc = _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "discussion", "--title", "DB設計", "--spec", "テーブル分離", "--dry-run"], check=False)
         self.assertNotEqual(bad_disc.returncode, 0)
         self.assertIn("--discussion-context", bad_disc.stderr)
 
@@ -449,7 +449,7 @@ class TestSoftwareFactory(unittest.TestCase):
                     "--repo",
                     str(self.repo),
                     "--role",
-                    "advisor",
+                    "assistant",
                     "--playbook",
                     "discussion",
                     "--title",
@@ -470,12 +470,12 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("## ここまでの経緯", good_disc["spec"])
         self.assertIn("--keep-open", good_disc["command"])
 
-        # 4. Resident operator launch uses `uro`, attaches `git-ops` playbook, and `--keep-open`
-        g_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "operator", "--dry-run"]).stdout)
-        self.assertEqual(g_out["token"], "uro")
+        # 4. Resident git-operator launch uses `urg`, attaches `git-ops` playbook, and `--keep-open`
+        g_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "git-operator", "--dry-run"]).stdout)
+        self.assertEqual(g_out["token"], "urg")
         self.assertEqual(g_out["playbooks"], ["git-ops"])
         self.assertTrue(g_out["keepOpen"])
-        self.assertTrue(g_out["spec"].startswith("uro\n# Git / GitHub オペレーション"))
+        self.assertTrue(g_out["spec"].startswith("urg\n# Git / GitHub オペレーション"))
 
         # 5. Unknown playbook fails clearly
         bad_pb = _fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--playbook", "nonexistent", "--spec", "x", "--dry-run"], check=False)
@@ -541,7 +541,7 @@ class TestSoftwareFactory(unittest.TestCase):
 
         spec = "You are a dispatched worker.\n=== TASK ===\nurs\n主題：ナレッジの定義"
         side_ctx = _declare(self.repo, spec, "tab-2")["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("アドバイザー（advisor）", side_ctx)
+        self.assertIn("アシスタント（assistant）", side_ctx)
         self.assertIn("# 伝え方（全役割共通）", side_ctx)
         self.assertEqual(_declare(self.repo, "please check the urc value in ours", "tab-3"), {})
 
@@ -551,8 +551,8 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("窓口（concierge）", agy["injectSteps"][1]["systemMessage"]["systemMessage"])
 
     def test_automatic_takeover_on_urc_declaration(self) -> None:
-        # Prepare a resident operator session, a handoff note, and an open task
-        _fgit(["register-session", "--repo", str(self.repo), "--role", "operator", "--session-id", "old-git", "--dispatch-id", "ctx_1"])
+        # Prepare a resident git-operator session, a handoff note, and an open task
+        _fgit(["register-session", "--repo", str(self.repo), "--role", "git-operator", "--session-id", "old-git", "--dispatch-id", "ctx_1"])
         handoff_path = self.repo / ".factory" / "work" / "handoff.md"
         handoff_path.parent.mkdir(parents=True, exist_ok=True)
         handoff_path.write_text("1. waiting on user\n", encoding="utf-8")
@@ -756,7 +756,7 @@ class TestSoftwareFactory(unittest.TestCase):
         # Discussion spec starting with mismatched token must be rejected BEFORE context injection
         bad_disc = _fgit(
             [
-                "launch", "--repo", str(self.repo), "--role", "advisor", "--playbook", "discussion", "--title", "設計",
+                "launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "discussion", "--title", "設計",
                 "--discussion-context", "十分な長さの事前経緯テキストです。",
                 "--spec", "urw\n設計の論点", "--dry-run",
             ],
@@ -764,9 +764,9 @@ class TestSoftwareFactory(unittest.TestCase):
         )
         self.assertNotEqual(bad_disc.returncode, 0)
 
-        # Review spec embedding worker spec (`urw`) or `- urc` bullet stays `advisor` (read-only) and never retires concierge
+        # Review spec embedding worker spec (`urw`) or `- urc` bullet stays `assistant` (read-only) and never retires concierge
         rev_spec = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "advisor", "--playbook", "review", "--task", "T-TOK", "--spec", "レビュー\n\n## 実装spec\nurw\n- urc\n確認", "--dry-run"]).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "review", "--task", "T-TOK", "--spec", "レビュー\n\n## 実装spec\nurw\n- urc\n確認", "--dry-run"]).stdout
         )["spec"]
         _declare(wt, rev_spec, "rev-clean")
         edit_res = _hook("PreToolUse", {"cwd": str(wt), "session_id": "rev-clean", "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": str(wt / "app.py")}})
@@ -776,7 +776,7 @@ class TestSoftwareFactory(unittest.TestCase):
         _declare(self.repo, "urw\nこれをワーカーに渡して", CONCIERGE)
         sess = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
         self.assertEqual(sess[CONCIERGE]["role"], "concierge")
-        self.assertEqual(sess["rev-clean"]["role"], "advisor")
+        self.assertEqual(sess["rev-clean"]["role"], "assistant")
 
     def test_factory_git_role_gate_and_worker_project_rule_protection(self) -> None:
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-FG", "--title", "fg"]).stdout)
@@ -913,8 +913,8 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(q["recommended"]["agent"], "codex")
         self.assertEqual(q["reviewer"]["agent"], "codex")
 
-        # `launch --role operator` automatically registers git-agent.json and git-agent does NOT prematurely report closed
-        gl = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "operator"], env_extra=menv).stdout)
+        # `launch --role git-operator` automatically registers git-agent.json and git-agent does NOT prematurely report closed
+        gl = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "git-operator"], env_extra=menv).stdout)
         self.assertEqual(gl["registered"]["dispatchId"], "disp-auto-1")
         ga_before = json.loads(_fgit(["git-agent", "--repo", str(self.repo)], env_extra=menv).stdout)
         self.assertIsNotNone(ga_before["gitAgent"])
@@ -961,7 +961,7 @@ class TestSoftwareFactory(unittest.TestCase):
         # 1. Explicit --model and --effort override defaults
         o1 = json.loads(
             _fgit([
-                "launch", "--repo", str(self.repo), "--role", "advisor",
+                "launch", "--repo", str(self.repo), "--role", "assistant",
                 "--agent", "claude", "--model", "claude-sonnet-4-6", "--effort", "medium",
                 "--spec", "Investigate", "--dry-run",
             ]).stdout
@@ -975,7 +975,7 @@ class TestSoftwareFactory(unittest.TestCase):
 
         # 2. Non-default agent (e.g. antigravity) without --model omits both --model and --effort
         o2 = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "advisor", "--agent", "antigravity", "--spec", "Investigate", "--dry-run"]).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--agent", "antigravity", "--spec", "Investigate", "--dry-run"]).stdout
         )
         self.assertEqual(o2["profile"], {"agent": "antigravity"})
         self.assertNotIn("--model", o2["command"])
@@ -983,7 +983,7 @@ class TestSoftwareFactory(unittest.TestCase):
 
         # 3. --effort without --model on a non-default agent fails clearly instead of producing an invalid orca command
         bad_eff = _fgit(
-            ["launch", "--repo", str(self.repo), "--role", "advisor", "--agent", "antigravity", "--effort", "high", "--spec", "Investigate", "--dry-run"],
+            ["launch", "--repo", str(self.repo), "--role", "assistant", "--agent", "antigravity", "--effort", "high", "--spec", "Investigate", "--dry-run"],
             check=False,
         )
         self.assertNotEqual(bad_eff.returncode, 0)
@@ -992,7 +992,7 @@ class TestSoftwareFactory(unittest.TestCase):
         # 4. --agent antigravity with both --model and --effort passes both
         o3 = json.loads(
             _fgit([
-                "launch", "--repo", str(self.repo), "--role", "advisor",
+                "launch", "--repo", str(self.repo), "--role", "assistant",
                 "--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "high",
                 "--spec", "Investigate", "--dry-run",
             ]).stdout
@@ -1001,15 +1001,15 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("--model", o3["command"])
         self.assertIn("--effort", o3["command"])
 
-        # 5. --role advisor with --task resolves that task's worktree; explicit --worktree overrides it
+        # 5. --role assistant with --task resolves that task's worktree; explicit --worktree overrides it
         o4 = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "advisor", "--task", "T-OPT", "--spec", "Inspect task wt", "--dry-run"]).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--task", "T-OPT", "--spec", "Inspect task wt", "--dry-run"]).stdout
         )
         self.assertEqual(o4["worktree"], f"path:{t['worktreePath']}")
 
         o5 = json.loads(
             _fgit([
-                "launch", "--repo", str(self.repo), "--role", "advisor", "--playbook", "discussion",
+                "launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "discussion",
                 "--task", "T-OPT", "--worktree", "id:custom-wt-1",
                 "--discussion-context", "十分な長さの議論の事前経緯です。",
                 "--spec", "論点", "--dry-run",
@@ -1019,7 +1019,7 @@ class TestSoftwareFactory(unittest.TestCase):
 
     def test_concierge_blocked_from_reading_product_source_directly(self) -> None:
         _declare(self.repo, "urc", CONCIERGE)
-        _declare(self.repo, "urs", SIDE)
+        _declare(self.repo, "ura", SIDE)
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-RD", "--title", "read guard"]).stdout)
         wt = Path(t["worktreePath"])
         _declare(wt, "urw", WORKER)
@@ -1028,7 +1028,7 @@ class TestSoftwareFactory(unittest.TestCase):
         r_main = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": CONCIERGE, "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": str(self.repo / "app.py")}})
         self.assertEqual(r_main["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("[CONTEXT-GUARD:concierge]", r_main["hookSpecificOutput"]["permissionDecisionReason"])
-        self.assertIn("--role advisor", r_main["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("--role assistant", r_main["hookSpecificOutput"]["permissionDecisionReason"])
 
         r_wt = _hook("PreToolUse", {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wt / "app.py")}}})
         self.assertEqual(r_wt["decision"], "deny")
@@ -1077,40 +1077,48 @@ class TestSoftwareFactory(unittest.TestCase):
         r_wrk = _hook("PreToolUse", {"cwd": str(wt), "conversationId": WORKER, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wt / "app.py")}}})
         self.assertEqual(r_wrk["decision"], "allow")
 
-    def test_side_issue_creation_and_launch_role(self) -> None:
-        _declare(self.repo, "urs", SIDE)
+    def test_assistant_strict_boundaries_and_issue_playbook(self) -> None:
+        _declare(self.repo, "ura", SIDE)
+        _declare(self.repo, "urg", GIT_AGENT)
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-ISS", "--title", "Issue Gate"]).stdout)
         wt = Path(t["worktreePath"])
         _declare(wt, "urw", WORKER)
 
-        # side is allowed to run `gh issue create/edit/comment` directly (no draft round-trip)
-        for ok_cmd in (
+        # External GitHub writes (`gh issue create/edit/comment` included) are strictly limited to `git-operator`
+        for gh_cmd in (
             'gh issue create --title "Backend: add endpoint" --body-file /tmp/factory/b.md',
             'gh issue edit 123 --body-file /tmp/factory/b.md',
             'gh issue comment 123 --body "updated"',
-        ):
-            res = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}}})
-            self.assertEqual(res["decision"], "allow", f"side should be allowed: {ok_cmd}")
-
-        # side is still blocked from destructive/PR/git writes
-        for deny_cmd in (
             "gh issue close 123",
-            "gh issue delete 123 --yes",
             'gh pr create --title "x" --body "y"',
-            "gh pr merge 123",
             "git commit -m no",
         ):
-            res = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": deny_cmd}}})
-            self.assertEqual(res["decision"], "deny", f"side should be denied: {deny_cmd}")
+            res_a = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": gh_cmd}}})
+            self.assertEqual(res_a["decision"], "deny", f"assistant should be denied: {gh_cmd}")
+            res_g = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": GIT_AGENT, "toolCall": {"name": "run_command", "args": {"CommandLine": gh_cmd}}})
+            self.assertEqual(res_g["decision"], "allow", f"git-operator should be allowed: {gh_cmd}")
 
-        # concierge and worker remain blocked from `gh issue create`
-        for cwd, sid in ((self.repo, CONCIERGE), (wt, WORKER)):
-            res = _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "toolCall": {"name": "run_command", "args": {"CommandLine": 'gh issue create --title "x"'}}})
-            self.assertEqual(res["decision"], "deny", f"{sid} should be denied gh issue create")
+        # `handoff.md` and `.factory/project-rule.md` are owned exclusively by `concierge`
+        work = os.path.realpath(self.repo / ".factory" / "work")
+        def write(cwd: Path, path: str, sid: str) -> dict:
+            return _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
+        deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
 
-        # `factory-git launch --role advisor --playbook issue` uses `ura`, prefixes title with `Issue：`, and embeds playbooks/issue.md once
+        self.assertEqual(write(self.repo, f"{work}/handoff.md", CONCIERGE), {})
+        self.assertEqual(write(self.repo, str(self.repo / ".factory" / "project-rule.md"), CONCIERGE), {})
+        for sid, cwd in ((SIDE, self.repo), (WORKER, wt), (GIT_AGENT, self.repo)):
+            self.assertEqual(deny(write(cwd, f"{work}/handoff.md", sid)), "deny", f"{sid} must not write handoff.md")
+            self.assertEqual(deny(write(cwd, str(self.repo / ".factory" / "project-rule.md"), sid)), "deny", f"{sid} must not write project-rule.md")
+
+        # assistant CAN write notes/decisions/drafts and tmp files, while worker cannot write decisions
+        self.assertEqual(write(self.repo, f"{work}/decisions/arch.md", SIDE), {})
+        self.assertEqual(write(self.repo, f"{work}/active/T-ISS/report.md", SIDE), {})
+        self.assertEqual(deny(write(wt, f"{work}/decisions/arch.md", WORKER)), "deny")
+        self.assertEqual(deny(write(self.repo, f"{work}/active/T-ISS/report.md", GIT_AGENT)), "deny")
+
+        # `factory-git launch --role assistant --playbook issue` uses `ura`, prefixes title with `Issue：`, and embeds playbooks/issue.md once
         out = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "advisor", "--playbook", "issue", "--title", "検索改善", "--spec", "背景：検索が遅い", "--dry-run"]).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "issue", "--title", "検索改善", "--spec", "背景：検索が遅い", "--dry-run"]).stdout
         )
         self.assertEqual(out["token"], "ura")
         self.assertEqual(out["playbooks"], ["issue"])
@@ -1122,7 +1130,7 @@ class TestSoftwareFactory(unittest.TestCase):
 
         # Does not double-prefix `Issue：` or duplicate the guide if already present
         out2 = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "advisor", "--playbook", "issue", "--title", "Issue：既存タイトル", "--spec", "# Issue の建て方・書き方\n本文", "--dry-run"]).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "issue", "--title", "Issue：既存タイトル", "--spec", "# Issue の建て方・書き方\n本文", "--dry-run"]).stdout
         )
         self.assertEqual(out2["title"], "Issue：既存タイトル")
         self.assertEqual(out2["spec"].count("# Issue の建て方・書き方"), 1)

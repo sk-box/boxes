@@ -1,9 +1,9 @@
 """Model/quota selection and unified Orca session launching (`factory-git launch`).
 
 Hides:
-- Orthogonal Role (`worker` / `designer` / `advisor` / `operator`) × Playbook (`playbooks/<name>.md`) dispatch
+- Orthogonal Role (`worker` / `designer` / `assistant` / `git-operator`) × Playbook (`playbooks/<name>.md`) dispatch
 - Default agent/model profiles, quota fallback thresholds, and opposite-vendor reviewer selection
-- Prepending role tokens (`urw` / `urd` / `ura` / `uro`) and playbooks to launch specs
+- Prepending role tokens (`urw` / `urd` / `ura` / `urg`) and playbooks to launch specs
 - Enforcing non-empty discussion context for `discussion` playbook seats
 - Assembling `orca orchestration worker-start` arguments
 """
@@ -30,12 +30,12 @@ QUOTA_SWITCH_THRESHOLD = 85
 LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "worker": "urw",
     "designer": "urd",
-    "advisor": "ura",
-    "operator": "uro",
+    "assistant": "ura",
+    "git-operator": "urg",
 }
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
     "designer": ("ui-design",),
-    "operator": ("git-ops",),
+    "git-operator": ("git-ops",),
 }
 
 DISCUSSION_CTX_HEADING_RE = re.compile(r"^[ \t]*#{1,4}[ \t]*(?:ここまでの経緯|これまでの経緯)", re.M)
@@ -277,14 +277,14 @@ def launch_session(
         raw_spec = sp.read_text(encoding="utf-8")
     elif spec_text:
         raw_spec = spec_text
-    elif role != "operator":
+    elif role != "git-operator":
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
 
     final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context)
     prof = _resolve_profile(is_review, agent, model, effort, task_rec)
 
-    if role == "operator":
-        effective_title = title or f"Operator 常駐 {repo.name}"
+    if role == "git-operator":
+        effective_title = title or f"Git 常駐 {repo.name}"
         effective_keep_open = True
     elif role == "designer":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "デザイン"))
@@ -307,7 +307,7 @@ def launch_session(
 
     if worktree:
         wt_arg = worktree
-    elif task_rec and role != "operator":
+    elif task_rec and role != "git-operator":
         if task_rec.get("orcaWorktreeId"):
             wt_arg = f"id:{task_rec['orcaWorktreeId']}"
         elif task_rec.get("worktreePath"):
@@ -369,7 +369,7 @@ def launch_session(
         orca_out = None
         info["stdout"] = res.stdout.strip()
 
-    if role == "operator" and isinstance(orca_out, dict):
+    if role == "git-operator" and isinstance(orca_out, dict):
         result_obj = orca_out.get("result") if isinstance(orca_out.get("result"), dict) else orca_out
         dispatch_id = result_obj.get("dispatchId")
         session_id = result_obj.get("orcaSessionId") or result_obj.get("sessionId")
@@ -377,7 +377,7 @@ def launch_session(
         if dispatch_id or session_id:
             info["registered"] = sessions.register_session(
                 repo,
-                role="operator",
+                role="git-operator",
                 session_id=str(session_id) if session_id else None,
                 pane_key=str(pane_key) if pane_key else None,
                 dispatch_id=str(dispatch_id) if dispatch_id else None,

@@ -194,19 +194,26 @@ def cleanup_task_docs(main_repo: Path, task_id: str, cfg: Optional[dict[str, Any
     return False
 
 
-def is_allowed_doc(resolved: str | Path, work_dir: str | Path) -> bool:
-    """Only well-defined factory working files belong in `docs_dir`."""
+def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[str] = None) -> bool:
+    """Only well-defined factory working files belong in `docs_dir`, scoped by role."""
     try:
         rel = os.path.relpath(os.path.realpath(str(resolved)), os.path.realpath(str(work_dir)))
     except ValueError:
         return False
     parts = Path(rel).parts
     if len(parts) == 1:
-        return parts[0] in WORK_ROOT_FILES
+        if parts[0] not in WORK_ROOT_FILES:
+            return False
+        # `handoff.md` is owned exclusively by `concierge`.
+        return role in (None, "concierge")
     if len(parts) == 2 and parts[0] == "decisions":
-        return parts[1].endswith(".md") and not parts[1].startswith(".")
+        if not (parts[1].endswith(".md") and not parts[1].startswith(".")):
+            return False
+        return role in (None, "concierge", "assistant")
     if len(parts) == 3 and parts[0] == "active":
-        return bool(parts[1]) and not parts[1].startswith(".") and parts[2] in WORK_ACTIVE_FILES
+        if not (bool(parts[1]) and not parts[1].startswith(".") and parts[2] in WORK_ACTIVE_FILES):
+            return False
+        return role in (None, "concierge", "assistant", "worker")
     return False
 
 
