@@ -111,7 +111,7 @@ REDIRECT_OPS = frozenset({">", ">>", "&>", "&>>", ">|"})
 
 @dataclass(frozen=True)
 class PolicyContext:
-    role: Optional[str]  # "concierge" | "assistant" | "designer" | "worker" | "git-operator" | None (undeclared)
+    role: Optional[str]  # "concierge" | "planner" | "architect" | "designer" | "worker" | "reviewer" | "git-operator" | None (undeclared)
     main_repo: Path
     worktree_root: Path
     allowed_root: Path
@@ -180,7 +180,7 @@ def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tup
     return (
         "CONTEXT-GUARD",
         f"[CONTEXT-GUARD:concierge] 窓口がプロダクトのソース・テストを直接読むとコンテキストが肥大化します（{resolved}）。"
-        f'Alternative: アシスタント（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role assistant ...`）に調査・要約させてください。'
+        f'Alternative: 専門ロール（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role planner|architect|reviewer ...`）に調査・要約させてください。'
         f"作業フォルダ（`{ctx.docs_dir}`）や `.factory/`・`/tmp/factory/` は窓口がそのまま読めます。",
     )
 
@@ -204,8 +204,9 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
         return (
             "RBAC",
             f"[RBAC:{label}] 作業フォルダ `{ctx.docs_dir}` への書き込みが許可されていないパスまたは役割です（{resolved}）。"
-            f"Alternative: `handoff.md` は `concierge` 専用、`decisions/<主題>.md` は `concierge`/`assistant`、"
-            f"`active/<task>/{{review.md,draft.md,report.md}}` は `concierge`/`assistant`/`worker` のみ。"
+            f"Alternative: `handoff.md` は `concierge` 専用、`decisions/<主題>.md` は `concierge`/`planner`、"
+            f"`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`planner`/`architect`、"
+            f"`report.md` は `concierge`/`planner`/`architect`/`reviewer`/`worker` のみ。"
             f"デザイン成果物は隔離 worktree の `.factory/design/`（`designer` 専用）、一時ファイルは `{ctx.tmp_dir}` に書く。",
         )
 
@@ -249,11 +250,11 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
             )
         return None
 
-    if role in ("assistant", "designer", "git-operator"):
+    if role in ("planner", "architect", "reviewer", "designer", "git-operator"):
         return (
             "RBAC",
             f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). "
-            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`assistant`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
+            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`planner`/`architect`/`reviewer`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
         )
 
     return None
@@ -653,7 +654,7 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                     return (
                         "LAUNCH-GATE",
                         f"[LAUNCH-GATE:{label}] Do not invoke raw `orca orchestration worker-start` directly. "
-                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|designer|assistant|git-operator [--playbook <name>] ...` "
+                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role planner|architect|designer|worker|reviewer|git-operator [--playbook <name>] ...` "
                         "so the role token, playbook, opposite-vendor reviewer, and discussion context are wired deterministically.",
                     )
 
@@ -676,7 +677,7 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
 
     if name in HIDDEN_SUBAGENT_TOOLS and ctx.role is not None:
         alt = (
-            f"Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role worker|designer|assistant|git-operator [--playbook <name>] ...`."
+            f"Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role planner|architect|designer|worker|reviewer|git-operator [--playbook <name>] ...`."
             if ctx.role == "concierge"
             else "Do not spawn hidden subagents; finish your scoped task and report back to the concierge."
         )

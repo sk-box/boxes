@@ -209,11 +209,16 @@ def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[st
     if len(parts) == 2 and parts[0] == "decisions":
         if not (parts[1].endswith(".md") and not parts[1].startswith(".")):
             return False
-        return role in (None, "concierge", "assistant")
+        return role in (None, "concierge", "planner")
     if len(parts) == 3 and parts[0] == "active":
         if not (bool(parts[1]) and not parts[1].startswith(".") and parts[2] in WORK_ACTIVE_FILES):
             return False
-        return role in (None, "concierge", "assistant", "worker")
+        fname = parts[2]
+        if fname == "review.md":
+            return role in (None, "concierge", "reviewer")
+        if fname == "draft.md":
+            return role in (None, "concierge", "planner", "architect")
+        return role in (None, "concierge", "planner", "architect", "reviewer", "worker")
     return False
 
 

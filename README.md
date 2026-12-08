@@ -1,9 +1,11 @@
 # software-factory
 
-**Role（人＝独立セッションと権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約）** の 3 層で構成するエージェント開発工場。
+**Role（人＝独立セッション・責任・権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約）** の 3 層で構成するエージェント開発工場。
 
 ```text
-ユーザー ⇄ [窓口: concierge (urc)] ──(調査・議論・レビュー・下書き: ura)──▶ [assistant]     ※完全Read-Only＋作業メモのみ
+ユーザー ⇄ [窓口: concierge (urc)] ──(計画・分解・Issue・議論: urp)──▶ [planner]      ※Read-Only＋decisions/report/draft
+                      │            ──(技術設計・コード調査: ura)────▶ [architect]    ※Read-Only＋report/draft
+                      │            ──(独立レビュー: urr)────────────▶ [reviewer]     ※Read-Only＋review/report（別ベンダー）
                       │
                       └──(開発)──▶ [git-operator (urg)] ──▶ [designer (urd)] ※worktree内 .factory/design/ のみ編集
                                     worktree作成        ──▶ [worker (urw)]   ※worktree内ソースのみ編集・Git禁止
@@ -17,11 +19,11 @@
 
 ## 構成
 
-- `roles/` — 独立セッションと排他的な権限境界をもつ 5 人の作業者（`concierge` / `assistant` / `designer` / `worker` / `git-operator`）
-- `playbooks/` — 領域別に分類した疎結合な手順書・スキル（`--playbook dev/frontend` でも短縮名 `frontend` でも指定可）
+- `roles/` — 独立セッション・責任・権限境界をもつ 7 人の作業者（`concierge` / `planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`）
+- `playbooks/` — 領域別に分類した疎結合な手順書・スキル（`--playbook dev/frontend` でも短縮名 `frontend` でも指定可、`launch` 時に `<playbook>` タグで注入）
+  - `planning/`：`task-breakdown.md` / `issue.md` / `discussion.md`
   - `design/`：`ui-design.md`
   - `dev/`：`architecture.md` / `frontend.md` / `backend.md` / `bugfix.md` / `review.md`
-  - `planning/`：`issue.md` / `task-breakdown.md` / `discussion.md`
   - `ops/`：`git-ops.md`
 - `conventions/` — 全 Role 共通の規約（`reply.md`）
 - `factory/` — 設計判断ごとの 6 モジュール（`layout.py` / `agents.py` / `sessions.py` / `tasks.py` / `launch.py` / `policy.py`）
@@ -39,13 +41,15 @@
 
 # 3) Role × Playbook で作業者を起動
 /Users/skbox/orca/software-factory/bin/factory-git launch \
+  --repo /path/to/repo --role planner --playbook planning/task-breakdown --spec-file /tmp/factory/repo/req.md
+/Users/skbox/orca/software-factory/bin/factory-git launch \
+  --repo /path/to/repo --role architect --playbook dev/architecture --spec-file /tmp/factory/repo/arch-req.md
+/Users/skbox/orca/software-factory/bin/factory-git launch \
   --repo /path/to/repo --role designer --task T-001 --spec-file /tmp/factory/repo/design-req.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
   --repo /path/to/repo --role worker --playbook dev/frontend --task T-001 --spec-file /tmp/factory/repo/spec.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
-  --repo /path/to/repo --role assistant --playbook dev/review --task T-001 --spec-file /tmp/factory/repo/review-spec.md
-/Users/skbox/orca/software-factory/bin/factory-git launch \
-  --repo /path/to/repo --role assistant --playbook planning/issue --title "Add feature" --spec-file /tmp/factory/repo/issue-req.md
+  --repo /path/to/repo --role reviewer --task T-001 --spec-file /tmp/factory/repo/review-spec.md
 
 # 4) 独立レビュー後、チェック通過でブランチへコミット（worktree は確認用に残す）
 /Users/skbox/orca/software-factory/bin/factory-git finish \

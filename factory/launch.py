@@ -1,9 +1,9 @@
 """Model/quota selection and unified Orca session launching (`factory-git launch`).
 
 Hides:
-- Orthogonal Role (`worker` / `designer` / `assistant` / `git-operator`) × Playbook (`playbooks/<name>.md`) dispatch
+- Orthogonal Role (`planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
 - Default agent/model profiles, quota fallback thresholds, and opposite-vendor reviewer selection
-- Prepending role tokens (`urw` / `urd` / `ura` / `urg`) and playbooks to launch specs
+- Prepending role tokens (`urp` / `ura` / `urd` / `urw` / `urr` / `urg`) and playbooks to launch specs
 - Enforcing non-empty discussion context for `discussion` playbook seats
 - Assembling `orca orchestration worker-start` arguments
 """
@@ -28,13 +28,16 @@ DEFAULT_AGENT_PROFILES: dict[str, dict[str, str]] = {
 QUOTA_SWITCH_THRESHOLD = 85
 
 LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
-    "worker": "urw",
+    "planner": "urp",
+    "architect": "ura",
     "designer": "urd",
-    "assistant": "ura",
+    "worker": "urw",
+    "reviewer": "urr",
     "git-operator": "urg",
 }
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
     "designer": ("design/ui-design",),
+    "reviewer": ("dev/review",),
     "git-operator": ("ops/git-ops",),
 }
 
@@ -268,15 +271,14 @@ def launch_session(
     repo = repo.resolve()
     token = LAUNCH_ROLE_TO_TOKEN[role]
     effective_playbooks = _resolve_playbooks(role, playbooks)
-    is_review = "dev/review" in effective_playbooks
+    is_review = role == "reviewer" or "dev/review" in effective_playbooks
     is_discussion = "planning/discussion" in effective_playbooks
     is_issue = "planning/issue" in effective_playbooks
 
     task_rec: Optional[dict[str, Any]] = None
-    if role in ("worker", "designer") or is_review:
+    if role in ("worker", "designer"):
         if not task_id:
-            who = f"--role {role}" + (" --playbook review" if is_review else "")
-            raise SystemExit(f"`--task` is required for `{who}`.")
+            raise SystemExit(f"`--task` is required for `--role {role}`.")
         task_rec = tasks.load_tasks(repo).get(task_id)
         if not task_rec:
             raise SystemExit(f"Unknown task: {task_id}")
@@ -311,7 +313,8 @@ def launch_session(
         effective_title = base_title if base_title.startswith(("議論：", "議論:")) else f"議論：{base_title}"
         effective_keep_open = True
     elif is_review:
-        effective_title = title or f"レビュー：{task_rec['title'] if task_rec else (task_id or '')}"
+        base_title = title or (task_rec["title"] if task_rec else (task_id or "対象"))
+        effective_title = base_title if base_title.startswith(("レビュー：", "レビュー:")) else f"レビュー：{base_title}"
         effective_keep_open = keep_open
     elif is_issue:
         base_title = title or (task_rec["title"] if task_rec else "起票")

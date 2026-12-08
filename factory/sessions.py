@@ -2,7 +2,7 @@
 
 Hides:
 - `.factory/sessions.json` schema and lookup rules
-- Role token parsing (`urc` / `ura` / `urd` / `urw` / `urg`, plus legacy `urs` / `uro`)
+- Role token parsing (`urc` / `urp` / `ura` / `urd` / `urw` / `urr` / `urg`, plus legacy `urs` / `uro`)
 - Automatic retirement of the previous concierge (and its resident git-operator) on `urc`
 - Role guide composition (`roles/<role>.md` + `conventions/reply.md` + `.factory/project-rule.md`)
 - Handoff freshness inspection
@@ -23,20 +23,23 @@ from factory import layout
 
 ROLE_TO_TOKEN: dict[str, str] = {
     "concierge": "urc",
-    "assistant": "ura",
+    "planner": "urp",
+    "architect": "ura",
     "designer": "urd",
     "worker": "urw",
+    "reviewer": "urr",
     "git-operator": "urg",
 }
 ROLE_TOKENS: dict[str, str] = {
     **{tok: role for role, tok in ROLE_TO_TOKEN.items()},
     # Legacy token aliases so existing sessions/skills keep resolving cleanly
-    "urs": "assistant",
+    "urs": "planner",
     "uro": "git-operator",
 }
 LEGACY_ROLE_ALIASES: dict[str, str] = {
-    "side": "assistant",
-    "advisor": "assistant",
+    "side": "planner",
+    "advisor": "planner",
+    "assistant": "planner",
     "git": "git-operator",
     "operator": "git-operator",
 }
@@ -294,7 +297,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     wdir = layout.docs_dir(main_repo, cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
     note = (
-        f"作業フォルダ：`{wdir}`（`handoff.md` は `concierge` 専用、`decisions/<主題>.md` は `concierge`/`assistant`、`active/<task>/{{review.md,draft.md,report.md}}` は `concierge`/`assistant`/`worker` のみ）\n"
+        f"作業フォルダ：`{wdir}`（`handoff.md` は `concierge` 専用、`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`planner`/`architect`、`report.md` は `concierge`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
         f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
         f"一時置き場：`{tdir}`（git-operator への依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
         f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`（`concierge` 専用）以外の書類は置かない。"

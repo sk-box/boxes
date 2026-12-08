@@ -218,7 +218,7 @@ def main() -> int:
 
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
     p_la.add_argument("--repo", required=True)
-    p_la.add_argument("--role", choices=("worker", "designer", "assistant", "git-operator"), required=True)
+    p_la.add_argument("--role", choices=("planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
     p_la.add_argument("--playbook", action="append", default=[], help="Playbook(s) under playbooks/<category>/<name>.md (short name or category/name, e.g. dev/frontend, design/ui-design, review, issue)")
     p_la.add_argument("--task", default=None)
     p_la.add_argument("--title", default=None)
@@ -242,7 +242,7 @@ def main() -> int:
 
     p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=git-operator) in .factory/sessions.json")
     p_reg.add_argument("--repo", required=True)
-    p_reg.add_argument("--role", choices=("concierge", "assistant", "designer", "worker", "git-operator"), required=True)
+    p_reg.add_argument("--role", choices=("concierge", "planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
     p_reg.add_argument("--session-id", default=None)
     p_reg.add_argument("--pane-key", default=None)
     p_reg.add_argument("--dispatch-id", default=None)
