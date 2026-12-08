@@ -32,7 +32,7 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "review": "urs",      # Reviews are read-only & do not run worker Stop checks
     "side": "urs",
     "issue": "urs",       # Issue creation/editing (`gh issue create/edit/comment` allowed for side)
-    "design": "urs",      # UI/UX design in an isolated worktree's `.factory/design/` (source edits blocked)
+    "design": "urd",      # Independent designer role (`.factory/design/` only; source/management/gh blocked)
     "discussion": "urs",  # Keep-open interactive seat with mandatory prior context
     "git": "urg",
 }
@@ -181,18 +181,16 @@ def _prepare_spec(role: str, token: str, raw_spec: str, discussion_context: Opti
             ctx_block = f"## ここまでの経緯\n{ctx_text}"
             body = f"{ctx_block}\n\n{body}" if body else ctx_block
 
-    if role == "issue":
-        guide_path = layout.ENGINE_ROOT / "roles" / "issue.md"
+    playbook_map = {
+        "issue": ("issue.md", "# Issue の建て方・書き方"),
+        "review": ("review.md", "# 独立レビュー"),
+    }
+    if role in playbook_map:
+        fname, marker = playbook_map[role]
+        guide_path = layout.ENGINE_ROOT / "playbooks" / fname
         if guide_path.is_file():
             guide_text = guide_path.read_text(encoding="utf-8").strip()
-            if guide_text and "# Issue の建て方・書き方" not in body:
-                body = f"{guide_text}\n\n---\n\n{body}" if body else guide_text
-
-    if role == "design":
-        guide_path = layout.ENGINE_ROOT / "roles" / "design.md"
-        if guide_path.is_file():
-            guide_text = guide_path.read_text(encoding="utf-8").strip()
-            if guide_text and "# デザイン（`design.md`）" not in body:
+            if guide_text and marker not in body:
                 body = f"{guide_text}\n\n---\n\n{body}" if body else guide_text
 
     return f"{token}\n{body}\n" if body else f"{token}\n"

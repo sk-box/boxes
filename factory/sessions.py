@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from factory import layout
 
-ROLE_TOKENS: dict[str, str] = {"urc": "concierge", "urs": "side", "urw": "worker", "urg": "git"}
+ROLE_TOKENS: dict[str, str] = {"urc": "concierge", "urs": "side", "urd": "designer", "urw": "worker", "urg": "git"}
 ROLE_TO_TOKEN: dict[str, str] = {v: k for k, v in ROLE_TOKENS.items()}
 VALID_ROLES = frozenset(ROLE_TOKENS.values())
 ROLE_TOKEN_RE = re.compile(r"^[ \t`*]*[/$]?(" + "|".join(ROLE_TOKENS) + r")[ \t`*]*$", re.I)
@@ -182,7 +182,7 @@ def declare(
         entry: dict[str, Any] = {**prev, "role": role, "declaredAt": _now()}
         if orca:
             entry["orca"] = orca
-        if worktree is not None and role == "worker":
+        if worktree is not None and role in ("worker", "designer"):
             entry["worktree"] = str(worktree.resolve())
         sessions[k] = entry
 
@@ -272,8 +272,8 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     wdir = layout.docs_dir(main_repo, cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
     note = (
-        f"作業フォルダ：`{wdir}`（置いてよいのは `handoff.md`、`decisions/<主題>.md`、`active/<task>/{{review.md,draft.md,report.md}}` のみ）\n"
-        f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design-brief.md`・`wireframe.html`・`design.html`・`design-handoff.md`、`--role design` のみ作成可、worktree 削除と同時に掃除）\n"
+        f"作業フォルダ：`{wdir}`（置いてよいのは `handoff.md`、`decisions/<主題>.md`、`active/<task>/{{review.md,draft.md,report.md}}` のみ。`designer` は書き込み不可）\n"
+        f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
         f"一時置き場：`{tdir}`（Git 常駐への依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
         f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}` 以外の書類は置かない。"
     )

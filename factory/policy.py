@@ -118,7 +118,7 @@ REDIRECT_OPS = frozenset({">", ">>", "&>", "&>>", ">|"})
 
 @dataclass(frozen=True)
 class PolicyContext:
-    role: Optional[str]  # "concierge" | "side" | "worker" | "git" | None (undeclared)
+    role: Optional[str]  # "concierge" | "side" | "designer" | "worker" | "git" | None (undeclared)
     main_repo: Path
     worktree_root: Path
     allowed_root: Path
@@ -206,6 +206,12 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
 
     # 2. Well-defined factory document folder (checked before `.factory/` because default docs_dir is `.factory/work`)
     if layout.is_within(resolved, ctx.docs_dir):
+        if role == "designer":
+            return (
+                "RBAC",
+                f"[RBAC:designer] デザイナーは共有作業フォルダ `{ctx.docs_dir}` へ書き込めない（{resolved}）。"
+                f"Alternative: デザイン成果物（`design.html`・`design.md`）は隔離 worktree の `.factory/design/` に閉じ込める。",
+            )
         if role is None or layout.is_allowed_doc(resolved, ctx.docs_dir):
             return None
         return (
@@ -219,21 +225,21 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     if any(layout.is_within(resolved, d) for d in ctx.scratch_dirs):
         return None
 
-    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` for non-worker roles
-    #    and isolated worktree `.factory/design/` artifacts for design/side sessions)
+    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` for non-worker/designer roles
+    #    and isolated worktree `.factory/design/` artifacts for designer sessions)
     for root in {ctx.worktree_root, ctx.main_repo}:
         fdir = os.path.realpath(os.path.join(str(root), ".factory"))
         if layout.is_within(resolved, fdir):
-            if role != "worker" and resolved == os.path.realpath(str(layout.project_rule_path(ctx.main_repo))):
+            if role not in ("worker", "designer") and resolved == os.path.realpath(str(layout.project_rule_path(ctx.main_repo))):
                 return None
-            if role in ("side", "concierge") and layout.is_allowed_design_doc(resolved, ctx.worktree_root, ctx.main_repo):
+            if role == "designer" and layout.is_allowed_design_doc(resolved, ctx.allowed_root, ctx.main_repo):
                 return None
             return (
                 "RBAC",
                 f"[RBAC:{label}] `.factory/` は工場の状態ファイル専用で、書き込めない（{resolved}）。"
                 f"Alternative: 調査・レビュー・引き継ぎは作業フォルダ `{ctx.docs_dir}` に書く。"
-                f"デザイン成果物（`design-brief.md`・`wireframe.html`・`design.html`・`design-handoff.md`）は隔離 worktree の `.factory/design/` に書く（`--role design`）。"
-                f"このリポにしかない決まりだけは `.factory/{layout.REPO_RULES}` に書ける（worker 除く）。",
+                f"デザイン成果物（`design.html`・`design.md`）は隔離 worktree の `.factory/design/` に書く（`designer` 専用）。"
+                f"このリポにしかない決まりだけは `.factory/{layout.REPO_RULES}` に書ける（worker・designer 除く）。",
             )
 
     if role is None:
@@ -255,11 +261,11 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
             )
         return None
 
-    if role in ("side", "git"):
+    if role in ("side", "designer", "git"):
         return (
             "RBAC",
             f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). "
-            f"Alternative: Write notes/reviews in `{ctx.docs_dir}`, design artifacts in an isolated worktree's `.factory/design/`, or temporary files in `{ctx.tmp_dir}`.",
+            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`side`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
         )
 
     return None

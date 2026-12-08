@@ -432,7 +432,9 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(r_out["token"], "urs")
         self.assertEqual(r_out["profile"]["agent"], "codex")
         self.assertEqual(r_out["title"], "レビュー：Add search")
-        self.assertTrue(Path(r_out["specFile"]).read_text(encoding="utf-8").startswith("urs\n"))
+        r_spec = Path(r_out["specFile"]).read_text(encoding="utf-8")
+        self.assertTrue(r_spec.startswith("urs\n# 独立レビュー"))
+        self.assertIn("Review search", r_spec)
 
         # 3. Discussion seat requires --discussion-context (>= 10 chars) and injects `## ここまでの経緯` + `--keep-open`
         bad_disc = _fgit(["launch", "--repo", str(self.repo), "--role", "discussion", "--title", "DB設計", "--spec", "テーブル分離", "--dry-run"], check=False)
@@ -1096,7 +1098,7 @@ class TestSoftwareFactory(unittest.TestCase):
             res = _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "toolCall": {"name": "run_command", "args": {"CommandLine": 'gh issue create --title "x"'}}})
             self.assertEqual(res["decision"], "deny", f"{sid} should be denied gh issue create")
 
-        # `factory-git launch --role issue` uses `urs`, prefixes title with `Issue：`, and embeds roles/issue.md once
+        # `factory-git launch --role issue` uses `urs`, prefixes title with `Issue：`, and embeds playbooks/issue.md once
         out = json.loads(
             _fgit(["launch", "--repo", str(self.repo), "--role", "issue", "--title", "検索改善", "--spec", "背景：検索が遅い", "--dry-run"]).stdout
         )
@@ -1121,41 +1123,49 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("--task", no_task.stderr)
 
         t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-DES", "--title", "Report Design"]).stdout)
+        t2 = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-DES2", "--title", "Other Task"]).stdout)
         wt = Path(t["worktreePath"])
+        wt2 = Path(t2["worktreePath"])
         out = json.loads(
             _fgit(["launch", "--repo", str(self.repo), "--role", "design", "--task", "T-DES", "--spec", "一次資料：共有図", "--dry-run"]).stdout
         )
-        self.assertEqual(out["token"], "urs")
+        self.assertEqual(out["token"], "urd")
         self.assertEqual(out["title"], "デザイン：Report Design")
         self.assertTrue(out["keepOpen"])
-        self.assertTrue(out["spec"].startswith("urs\n# デザイン（`design.md`）"))
-        self.assertIn("一次資料：共有図", out["spec"])
+        self.assertTrue(out["spec"].startswith("urd\n一次資料：共有図"))
 
-        # No double prefix / guide duplication
+        # No double prefix on `デザイン：`
         out2 = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "design", "--task", "T-DES", "--title", "デザイン：既存", "--spec", "# デザイン（`design.md`）\n本文", "--dry-run"]).stdout
+            _fgit(["launch", "--repo", str(self.repo), "--role", "design", "--task", "T-DES", "--title", "デザイン：既存", "--spec", "本文", "--dry-run"]).stdout
         )
         self.assertEqual(out2["title"], "デザイン：既存")
-        self.assertEqual(out2["spec"].count("# デザイン（`design.md`）"), 1)
 
         DESIGN = "design-sid"
-        _declare(wt, "urs", DESIGN)
+        decl_out = _declare(wt, "urd", DESIGN)
+        self.assertIn("# デザイナー（designer）", decl_out["hookSpecificOutput"]["additionalContext"])
         _declare(wt, "urw", WORKER)
+        _declare(self.repo, "urs", SIDE)
         _declare(self.repo, "urc", CONCIERGE)
 
         def write(cwd: Path, path: str, sid: str) -> dict:
             return _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
 
         deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
-        # Designer can write only the 4 allowed design artifacts inside the isolated worktree's `.factory/design/`
-        for fname in ("design-brief.md", "wireframe.html", "design.html", "design-handoff.md"):
+        # Designer can write only the 2 allowed design artifacts inside its assigned worktree's `.factory/design/`
+        for fname in ("design.html", "design.md"):
             self.assertEqual(write(wt, str(wt / ".factory" / "design" / fname), DESIGN), {}, f"should allow {fname}")
-        self.assertEqual(deny(write(wt, str(wt / ".factory" / "design" / "extra.js"), DESIGN)), "deny")
-        # Designer cannot pollute main repo `.factory/design/`, shared `docs_dir`, or edit product source
+        for disallowed in ("wireframe.html", "design-brief.md", "extra.js"):
+            self.assertEqual(deny(write(wt, str(wt / ".factory" / "design" / disallowed), DESIGN)), "deny")
+        # Designer cannot write into another worktree, main repo, shared `docs_dir`, project-rule, product source, or run `gh issue create`
+        self.assertEqual(deny(write(wt, str(wt2 / ".factory" / "design" / "design.html"), DESIGN)), "deny")
         self.assertEqual(deny(write(self.repo, str(self.repo / ".factory" / "design" / "design.html"), DESIGN)), "deny")
-        self.assertEqual(deny(write(wt, str(self.repo / ".factory" / "work" / "active" / "T-DES" / "design.html"), DESIGN)), "deny")
+        self.assertEqual(deny(write(wt, str(self.repo / ".factory" / "work" / "active" / "T-DES" / "report.md"), DESIGN)), "deny")
+        self.assertEqual(deny(write(wt, str(self.repo / ".factory" / "project-rule.md"), DESIGN)), "deny")
         self.assertEqual(deny(write(wt, str(wt / "app.py"), DESIGN)), "deny")
-        # Worker cannot overwrite design artifacts, but can edit product source
+        gh_des = _hook("PreToolUse", {"cwd": str(wt), "session_id": DESIGN, "toolCall": {"name": "run_command", "args": {"CommandLine": 'gh issue create --title "x"'}}})
+        self.assertEqual(gh_des["decision"], "deny")
+        # Side and worker cannot write into `.factory/design/`
+        self.assertEqual(deny(write(wt, str(wt / ".factory" / "design" / "design.html"), SIDE)), "deny")
         self.assertEqual(deny(write(wt, str(wt / ".factory" / "design" / "design.html"), WORKER)), "deny")
         self.assertEqual(write(wt, str(wt / "app.py"), WORKER), {})
 
@@ -1163,7 +1173,7 @@ class TestSoftwareFactory(unittest.TestCase):
         ddir = wt / ".factory" / "design"
         ddir.mkdir(parents=True, exist_ok=True)
         (ddir / "design.html").write_text("<h1>design</h1>\n", encoding="utf-8")
-        (ddir / "design-handoff.md").write_text("# handoff\n", encoding="utf-8")
+        (ddir / "design.md").write_text("# design\n", encoding="utf-8")
         r_conc = _hook(
             "PreToolUse",
             {"cwd": str(self.repo), "conversationId": CONCIERGE, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(ddir / "design.html")}}},
@@ -1179,6 +1189,7 @@ class TestSoftwareFactory(unittest.TestCase):
         closed = json.loads(_fgit(["close", "--repo", str(self.repo), "--task", "T-DES", "--outcome", "merged-local", "--into", "main"]).stdout)
         self.assertTrue(closed["worktreeRemoved"])
         self.assertFalse(ddir.exists())
+        _fgit(["close", "--repo", str(self.repo), "--task", "T-DES2", "--outcome", "discarded"])
 
 
 if __name__ == "__main__":

@@ -240,7 +240,7 @@ def main() -> int:
 
     p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=git) in .factory/sessions.json")
     p_reg.add_argument("--repo", required=True)
-    p_reg.add_argument("--role", choices=("git", "side", "concierge", "worker"), required=True)
+    p_reg.add_argument("--role", choices=("git", "side", "designer", "concierge", "worker"), required=True)
     p_reg.add_argument("--session-id", default=None)
     p_reg.add_argument("--pane-key", default=None)
     p_reg.add_argument("--dispatch-id", default=None)

@@ -53,7 +53,7 @@ def resolve_context(event: Event) -> Optional[HookContext]:
     role, entry = sessions.lookup_session(main_repo, event.own_session_ids)
     declared = bool(entry.get("declaredAt")) if isinstance(entry, dict) else False
 
-    allowed_root = Path(entry["worktree"]).resolve() if (role == "worker" and entry.get("worktree")) else wt_root
+    allowed_root = Path(entry["worktree"]).resolve() if (role in ("worker", "designer") and entry.get("worktree")) else wt_root
     task_rec = tasks.find_by_worktree(main_repo, allowed_root) if role == "worker" else None
     checks = tuple((task_rec or {}).get("checks") or cfg.get("checks") or ())
 

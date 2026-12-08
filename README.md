@@ -3,8 +3,8 @@
 ```text
 ユーザー ⇄ [窓口 (urc)] ──(横道・レビュー・議論: urs)──▶ [横道セッション]  ※編集・Git禁止
                   │
-                  └──(実装)──▶ [Git常駐 (urg)] ──▶ [ワーカー (urw)]        ※worktree内のみ編集・Git禁止
-                               worktree作成
+                  └──(実装)──▶ [Git常駐 (urg)] ──▶ [デザイナー (urd)]      ※worktree内 .factory/design/ のみ編集
+                               worktree作成    ──▶ [ワーカー (urw)]        ※worktree内のみ編集・Git禁止
                                & finish / close
 
 裏側で縛る仕組み（bin/factory-hook）:
@@ -22,6 +22,8 @@
 - `factory/launch.py` — モデル／別ベンダーレビュアー選定と `launch` によるセッション起動
 - `factory/policy.py` — 役割 × 操作の許可・拒否ルール
 - `harness/hook.py` / `git_ops/factory_git.py` — 薄い CLI エントリポイント（`bin/factory-{hook,git}` から実行）
+- `roles/` — 独立セッションと権限境界をもつ 5 作業者（`concierge` / `designer` / `worker` / `side` / `git`）＋ 共通 `reply.md`
+- `playbooks/` — `side` がフェーズごとに差し替えて使う手順書（`issue.md` / `review.md` / `task-breakdown.md`）
 
 ## 使い方
 

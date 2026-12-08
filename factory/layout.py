@@ -47,7 +47,7 @@ DEFAULT_WORK_DIR = ".factory/work"
 WORK_ROOT_FILES = frozenset({"handoff.md"})
 WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md"})
 WORKTREE_DESIGN_DIR = ".factory/design"
-WORKTREE_DESIGN_FILES = frozenset({"design-brief.md", "wireframe.html", "design.html", "design-handoff.md"})
+WORKTREE_DESIGN_FILES = frozenset({"design.html", "design.md"})
 
 
 def load_json(path: Path, default: Any = None) -> Any:
