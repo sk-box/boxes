@@ -19,8 +19,8 @@
 
 - `roles/` — 独立セッションと排他的な権限境界をもつ 5 人の作業者（`concierge` / `assistant` / `designer` / `worker` / `git-operator`）
 - `playbooks/` — 領域別に分類した疎結合な手順書・スキル（`--playbook dev/frontend` でも短縮名 `frontend` でも指定可）
-  - `design/`：`ui-design.md` / `architecture.md`
-  - `dev/`：`frontend.md` / `backend.md` / `bugfix.md` / `review.md`
+  - `design/`：`ui-design.md`
+  - `dev/`：`architecture.md` / `frontend.md` / `backend.md` / `bugfix.md` / `review.md`
   - `planning/`：`issue.md` / `task-breakdown.md` / `discussion.md`
   - `ops/`：`git-ops.md`
 - `conventions/` — 全 Role 共通の規約（`reply.md`）

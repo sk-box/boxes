@@ -485,7 +485,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(bf_out["playbooks"], ["dev/bugfix"])
         self.assertTrue(bf_out["spec"].startswith("urw\n# バグ修正"))
         arch_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "architecture", "--spec", "設計", "--dry-run"]).stdout)
-        self.assertEqual(arch_out["playbooks"], ["design/architecture"])
+        self.assertEqual(arch_out["playbooks"], ["dev/architecture"])
         self.assertTrue(arch_out["spec"].startswith("ura\n# 技術設計"))
 
         # 6. Unknown playbook fails clearly
