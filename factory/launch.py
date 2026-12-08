@@ -236,11 +236,11 @@ def _prepare_spec(
         marker = pb_text.splitlines()[0].split("（", 1)[0].strip()
         if marker and marker in body:
             continue
-        pb_blocks.append(pb_text)
+        pb_blocks.append(f'<playbook name="{pb}">\n{pb_text}\n</playbook>')
 
     if pb_blocks:
-        prefix = "\n\n---\n\n".join(pb_blocks)
-        body = f"{prefix}\n\n---\n\n{body}" if body else prefix
+        prefix = "\n\n".join(pb_blocks)
+        body = f"{prefix}\n\n{body}" if body else prefix
 
     return f"{token}\n{body}\n" if body else f"{token}\n"
 

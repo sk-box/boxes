@@ -434,8 +434,8 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(r_out["profile"]["agent"], "codex")
         self.assertEqual(r_out["title"], "レビュー：Add search")
         r_spec = Path(r_out["specFile"]).read_text(encoding="utf-8")
-        self.assertTrue(r_spec.startswith("ura\n# 独立レビュー"))
-        self.assertIn("Review search", r_spec)
+        self.assertTrue(r_spec.startswith('ura\n<playbook name="dev/review">\n# 独立レビュー'))
+        self.assertIn("</playbook>\n\nReview search", r_spec)
 
         # 3. Discussion seat requires --discussion-context (>= 10 chars) and injects `playbooks/planning/discussion.md` + `## ここまでの経緯` + `--keep-open`
         bad_disc = _fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "discussion", "--title", "DB設計", "--spec", "テーブル分離", "--dry-run"], check=False)
@@ -466,7 +466,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(good_disc["playbooks"], ["planning/discussion"])
         self.assertTrue(good_disc["keepOpen"])
         self.assertEqual(good_disc["title"], "議論：DB設計")
-        self.assertTrue(good_disc["spec"].startswith("ura\n# 議論の席"))
+        self.assertTrue(good_disc["spec"].startswith('ura\n<playbook name="planning/discussion">\n# 議論の席'))
         self.assertIn("## ここまでの経緯", good_disc["spec"])
         self.assertIn("--keep-open", good_disc["command"])
 
@@ -475,18 +475,18 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(g_out["token"], "urg")
         self.assertEqual(g_out["playbooks"], ["ops/git-ops"])
         self.assertTrue(g_out["keepOpen"])
-        self.assertTrue(g_out["spec"].startswith("urg\n# Git / GitHub オペレーション"))
+        self.assertTrue(g_out["spec"].startswith('urg\n<playbook name="ops/git-ops">\n# Git / GitHub オペレーション'))
 
         # 5. Category-qualified and short playbook names both work (worker FE/BE/bugfix + assistant architecture)
         fe_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--playbook", "dev/frontend", "--spec", "UI実装", "--dry-run"]).stdout)
         self.assertEqual(fe_out["playbooks"], ["dev/frontend"])
-        self.assertTrue(fe_out["spec"].startswith("urw\n# フロントエンド実装"))
+        self.assertTrue(fe_out["spec"].startswith('urw\n<playbook name="dev/frontend">\n# フロントエンド実装'))
         bf_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--playbook", "bugfix", "--spec", "不具合修正", "--dry-run"]).stdout)
         self.assertEqual(bf_out["playbooks"], ["dev/bugfix"])
-        self.assertTrue(bf_out["spec"].startswith("urw\n# バグ修正"))
+        self.assertTrue(bf_out["spec"].startswith('urw\n<playbook name="dev/bugfix">\n# バグ修正'))
         arch_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "assistant", "--playbook", "architecture", "--spec", "設計", "--dry-run"]).stdout)
         self.assertEqual(arch_out["playbooks"], ["dev/architecture"])
-        self.assertTrue(arch_out["spec"].startswith("ura\n# 技術設計"))
+        self.assertTrue(arch_out["spec"].startswith('ura\n<playbook name="dev/architecture">\n# 技術設計'))
 
         # 6. Unknown playbook fails clearly
         bad_pb = _fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--playbook", "nonexistent", "--spec", "x", "--dry-run"], check=False)
@@ -1135,7 +1135,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(out["playbooks"], ["planning/issue"])
         self.assertEqual(out["title"], "Issue：検索改善")
         self.assertFalse(out["keepOpen"])
-        self.assertTrue(out["spec"].startswith("ura\n# Issue の建て方・書き方"))
+        self.assertTrue(out["spec"].startswith('ura\n<playbook name="planning/issue">\n# Issue の建て方・書き方'))
         self.assertIn("Backend と Frontend（UI）は互いに依存させず独立に建てる", out["spec"])
         self.assertIn("背景：検索が遅い", out["spec"])
 
@@ -1163,7 +1163,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(out["playbooks"], ["design/ui-design"])
         self.assertEqual(out["title"], "デザイン：Report Design")
         self.assertTrue(out["keepOpen"])
-        self.assertTrue(out["spec"].startswith("urd\n# UI デザイン"))
+        self.assertTrue(out["spec"].startswith('urd\n<playbook name="design/ui-design">\n# UI デザイン'))
         self.assertIn("一次資料：共有図", out["spec"])
 
         # No double prefix on `デザイン：`
