@@ -1,6 +1,6 @@
 # software-factory
 
-**Role（人＝独立セッション・責任・権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約）** の 3 層で構成するエージェント開発工場。
+Role（人＝独立セッション・責任・権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約）の 3 層で構成するエージェント開発工場。
 
 ```text
 ユーザー ⇄ [窓口: concierge (urc)] ──(計画・分解・Issue・議論: urp)──▶ [planner]      ※Read-Only＋decisions/report/draft

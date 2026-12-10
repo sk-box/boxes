@@ -1258,6 +1258,113 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertFalse(ddir.exists())
         _fgit(["close", "--repo", str(self.repo), "--task", "T-DES2", "--outcome", "discarded"])
 
+    def test_markdown_bold_blocked_in_writes_patches_and_gh(self) -> None:
+        _declare(self.repo, "urp", SIDE)
+        _declare(self.repo, "urg", GIT_AGENT)
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-BOLD", "--title", "No Bold"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw", WORKER)
+        doc_path = str(self.repo / ".factory" / "work" / "active" / "T-BOLD" / "draft.md")
+
+        def write_md(content: str, path: str = doc_path, sid: str = SIDE, cwd: Path = self.repo) -> dict:
+            return _hook(
+                "PreToolUse",
+                {"cwd": str(cwd), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path, "content": content}},
+            )
+
+        # Bold syntax (`**...**`, `***...***`, `__...__`) in Markdown is denied
+        for bad in ("- **結論**：修正した\n", "ここは ***最重要*** です\n", "これは __強調__ です\n"):
+            res = write_md(bad)
+            self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny", f"should deny bold: {bad!r}")
+            self.assertIn("[STYLE:", res["hookSpecificOutput"]["permissionDecisionReason"])
+
+        # Legitimate non-bold Markdown syntax and code blocks are allowed
+        safe_md = (
+            "# タイトル\n\n"
+            "- 項目: `**inline**` と `__inline__`\n"
+            "- 対象パス: src/**/*.ts と *italic* と __init__\n"
+            "- 数式: a ** b ** c\n\n"
+            "***\n\n"
+            "```python\n"
+            "def f(**kwargs):\n"
+            "    return 2 ** 3\n"
+            "```\n"
+        )
+        self.assertEqual(write_md(safe_md), {})
+
+        # Non-markdown files are unaffected
+        self.assertEqual(write_md('s = "**not markdown**"\n', path=str(wt / "app.py"), sid=WORKER, cwd=wt), {})
+
+        # Partial edit preserving existing bold in context is allowed; adding new bold is denied
+        edit_keep = _hook(
+            "PreToolUse",
+            {
+                "cwd": str(self.repo),
+                "session_id": SIDE,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": doc_path, "old_string": "**既存**\n古い文", "new_string": "**既存**\n新しい文"},
+            },
+        )
+        self.assertEqual(edit_keep, {})
+        edit_add = _hook(
+            "PreToolUse",
+            {
+                "cwd": str(self.repo),
+                "session_id": SIDE,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": doc_path, "old_string": "古い文", "new_string": "**新規太字**の文"},
+            },
+        )
+        self.assertEqual(edit_add["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # `apply_patch` adding bold to Markdown is denied; plain text is allowed
+        patch_bad = f"*** Begin Patch\n*** Add File: {doc_path}\n+# 見出し\n+- **NG**: 太字\n*** End Patch\n"
+        patch_ok = f"*** Begin Patch\n*** Add File: {doc_path}\n+# 見出し\n+- OK: プレーン\n*** End Patch\n"
+        r_pbad = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "apply_patch", "args": {"command": patch_bad}}})
+        r_pok = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "apply_patch", "args": {"command": patch_ok}}})
+        self.assertEqual(r_pbad["decision"], "deny")
+        self.assertEqual(r_pok["decision"], "allow")
+
+        # Shell heredoc writing bold to `.md` is denied
+        r_hdoc = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": f"cat <<'EOF' > {doc_path}\n**だめ**\nEOF"}}},
+        )
+        self.assertEqual(r_hdoc["decision"], "deny")
+
+        # `gh pr/issue` body and body-file checks apply even to `git-operator`
+        r_gh_body_bad = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "session_id": GIT_AGENT, "toolCall": {"name": "run_command", "args": {"CommandLine": 'gh pr create --title "t" --body "## 概要\n- **変更点**: A"'}}},
+        )
+        self.assertEqual(r_gh_body_bad["decision"], "deny")
+        self.assertIn("[STYLE:", r_gh_body_bad["reason"])
+
+        r_gh_body_ok = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "session_id": GIT_AGENT, "toolCall": {"name": "run_command", "args": {"CommandLine": 'gh pr create --title "t" --body "## 概要\n- 変更点: A"'}}},
+        )
+        self.assertEqual(r_gh_body_ok["decision"], "allow")
+
+        body_bad_file = Path(f"/tmp/factory/{self.repo.name}/pr-bad.md")
+        body_bad_file.parent.mkdir(parents=True, exist_ok=True)
+        body_bad_file.write_text("## 背景\n**太字あり**\n", encoding="utf-8")
+        r_gh_file_bad = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "session_id": GIT_AGENT, "toolCall": {"name": "run_command", "args": {"CommandLine": f'gh issue create --title "t" --body-file "{body_bad_file}"'}}},
+        )
+        self.assertEqual(r_gh_file_bad["decision"], "deny")
+
+        body_ok_file = Path(f"/tmp/factory/{self.repo.name}/pr-ok.md")
+        body_ok_file.write_text("## 背景\n太字なし\n", encoding="utf-8")
+        r_gh_file_ok = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "session_id": GIT_AGENT, "toolCall": {"name": "run_command", "args": {"CommandLine": f'gh issue create --title "t" --body-file "{body_ok_file}"'}}},
+        )
+        self.assertEqual(r_gh_file_ok["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()
