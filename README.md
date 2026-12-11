@@ -1,6 +1,6 @@
 # software-factory
 
-Role（人＝独立セッション・責任・権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約）の 3 層で構成するエージェント開発工場。
+Role（人＝独立セッション・責任・権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約） × Reference（原典の参考ドキュメント）の 4 層で構成するエージェント開発工場。
 
 ```text
 ユーザー ⇄ [窓口: concierge (urc)] ──(計画・分解・Issue・議論: urp)──▶ [planner]      ※Read-Only＋decisions/report/draft
@@ -26,6 +26,7 @@ Role（人＝独立セッション・責任・権限境界） × Playbook（手�
   - `dev/`：`architecture.md` / `frontend.md` / `backend.md` / `bugfix.md` / `review.md`
   - `ops/`：`git-ops.md`
 - `conventions/` — 全 Role 共通の規約（`reply.md`）
+- `references/` — 繰り返し参照する外部ガイド・一次仕様の原典（`README.md` に一覧と昇格基準）
 - `factory/` — 設計判断ごとの 6 モジュール（`layout.py` / `agents.py` / `sessions.py` / `tasks.py` / `launch.py` / `policy.py`）
 - `harness/hook.py` / `git_ops/factory_git.py` — 薄い CLI エントリポイント（`bin/factory-{hook,git}` から実行）
 
