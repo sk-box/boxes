@@ -207,16 +207,14 @@ def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
     ):
         return None
 
-    handoff_spec = (
-        "Write ONLY 4 items of state and pointers in `handoff.md` (overwrite whole file, ~40 lines; "
-        "never write specs, layout/design choices, implementation methods, unagreed assumptions, completed history, or shared rules): "
-        "(1) waiting on user confirmation (topic + pointer), (2) active tasks (stage, branch/worktree, doc pointers), "
-        "(3) pointers to unreflected `decisions/*.md`, (4) cleanup needed."
-    )
     if level == "handoff":
-        msg = f"[CONTEXT-GUARD:{ctx.role}] Context threshold exceeded ({summary_metric}). {handoff_spec} Then run `/compact` or hand off to a fresh session."
+        msg = (
+            f"[CONTEXT-GUARD:{ctx.role}] Context threshold exceeded ({summary_metric}). "
+            "Run `/compact` or switch to a fresh concierge tab with `/urc` "
+            "(live tasks, git worktrees, and running sessions are injected automatically)."
+        )
     else:
-        msg = f"[CONTEXT-GUARD:{ctx.role}] Context growing ({summary_metric}). Offload side tasks and keep `handoff.md` current. {handoff_spec}"
+        msg = f"[CONTEXT-GUARD:{ctx.role}] Context growing ({summary_metric}). Offload heavy work to specialist sessions."
     try:
         layout.save_json(state_path, {"transcript": tp, "unit": unit, "level": level, "metric": metric})
     except OSError:
@@ -241,7 +239,7 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
                     summary = sessions.format_takeover_summary(
                         ctx.main_repo,
                         res.get("retired") or {},
-                        tasks.open_tasks(ctx.main_repo),
+                        tasks.open_task_records(ctx.main_repo),
                         ctx.cfg,
                     )
                     if summary:

@@ -52,6 +52,11 @@ def open_tasks(repo: Path) -> dict[str, str]:
     return {k: str(v.get("status") or "") for k, v in tasks.items() if isinstance(v, dict) and v.get("status") not in CLOSED_STATUSES}
 
 
+def open_task_records(repo: Path) -> dict[str, dict[str, Any]]:
+    tasks = load_tasks(repo)
+    return {k: v for k, v in tasks.items() if isinstance(v, dict) and v.get("status") not in CLOSED_STATUSES}
+
+
 def counts(repo: Optional[Path]) -> dict[str, int]:
     if not repo:
         return {"running": 0, "ready": 0}

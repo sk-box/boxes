@@ -5,7 +5,7 @@ Hides:
 - Role token parsing (`urc` / `urp` / `ura` / `urd` / `urw` / `urr` / `urg`, plus legacy `urs` / `uro`)
 - Automatic retirement of the previous concierge (and its resident git-operator) on `urc`
 - Role guide composition (`roles/<role>.md` + `conventions/reply.md` + `.factory/project-rule.md`)
-- Handoff freshness inspection
+- External live-state snapshot on concierge takeover (tasks, git worktrees, running Orca sessions)
 """
 
 from __future__ import annotations
@@ -143,19 +143,74 @@ def _rename_tab(session_id: str, name: str, timeout: int = 3) -> None:
         pass
 
 
-def handoff_info(main_repo: Path, cfg: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
-    """Inspect `docs_dir/handoff.md` freshness and length."""
-    path = layout.docs_dir(main_repo, cfg) / "handoff.md"
-    if not path.is_file():
-        return None
-    age_h = (dt.datetime.now().timestamp() - path.stat().st_mtime) / 3600
-    lines = len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
-    warnings: list[str] = []
-    if age_h > 3:
-        warnings.append(f"written {age_h:.0f} hours ago: check the current state yourself before relying on it")
-    if lines > 60:
-        warnings.append(f"{lines} lines: it should be one screen of current state, rewrite it once you have taken over")
-    return {"path": str(path), "ageHours": round(age_h, 1), "lines": lines, "warnings": warnings}
+def _extra_git_worktrees(main_repo: Path) -> list[tuple[str, str]]:
+    """Return `(path, branch)` for non-main git worktrees of `main_repo`."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(main_repo), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode != 0:
+            return []
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    main_real = os.path.realpath(str(main_repo))
+    found: list[tuple[str, str]] = []
+    cur_path = ""
+    cur_branch = ""
+    for line in res.stdout.splitlines() + [""]:
+        if not line.strip():
+            if cur_path and os.path.realpath(cur_path) != main_real:
+                found.append((cur_path, cur_branch or "detached"))
+            cur_path, cur_branch = "", ""
+            continue
+        if line.startswith("worktree "):
+            cur_path = line[len("worktree ") :].strip()
+        elif line.startswith("branch "):
+            ref = line[len("branch ") :].strip()
+            cur_branch = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
+    return found
+
+
+def _running_orca_sessions(main_repo: Path, exclude_ids: set[str]) -> list[dict[str, str]]:
+    """Return currently working Orca agent sessions for `main_repo`, excluding own/retired IDs."""
+    orca = _orca_bin()
+    if not orca:
+        return []
+    try:
+        res = subprocess.run([orca, "agent", "list", "--json"], capture_output=True, text=True, timeout=3)
+        if res.returncode != 0:
+            return []
+        agents = json.loads(res.stdout).get("result", {}).get("agents") or []
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, TypeError):
+        return []
+
+    repo_real = os.path.realpath(str(main_repo))
+    repo_name = main_repo.name.lower()
+    out: list[dict[str, str]] = []
+    for a in agents:
+        if not isinstance(a, dict):
+            continue
+        sid = str(a.get("orcaSessionId") or "").strip()
+        if not sid or sid in exclude_ids:
+            continue
+        if str(a.get("state") or "").lower() != "working":
+            continue
+        wt_id = str(a.get("worktreeId") or "")
+        a_repo = str(a.get("repo") or "").lower()
+        if not (repo_real in wt_id or a_repo == repo_name):
+            continue
+        out.append(
+            {
+                "id": sid,
+                "agent": str(a.get("agent") or ""),
+                "title": str(a.get("title") or "").strip(),
+            }
+        )
+    return out
 
 
 def declare(
@@ -273,6 +328,24 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
         except OSError:
             pass
 
+    if parts and role == "concierge":
+        dispatch_pb = layout.ENGINE_ROOT / "playbooks" / "ops" / "session-dispatch.md"
+        if dispatch_pb.is_file():
+            try:
+                txt = dispatch_pb.read_text(encoding="utf-8").strip()
+                if txt:
+                    parts.append(txt)
+            except OSError:
+                pass
+        bp = layout.ENGINE_ROOT / "blueprint.yaml"
+        if bp.is_file():
+            try:
+                txt = bp.read_text(encoding="utf-8").strip()
+                if txt:
+                    parts.append("## 工程ブループリント（`blueprint.yaml`）\n\n```yaml\n" + txt + "\n```")
+            except OSError:
+                pass
+
     reply = layout.ENGINE_ROOT / "conventions" / "reply.md"
     if parts and reply.is_file():
         try:
@@ -297,7 +370,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     wdir = layout.docs_dir(main_repo, cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
     note = (
-        f"作業フォルダ：`{wdir}`（`handoff.md` は `concierge` 専用、`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`planner`/`architect`、`report.md` は `concierge`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
+        f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`planner`/`architect`、`report.md` は `concierge`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
         f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
         f"一時置き場：`{tdir}`（git-operator への依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
         f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`（`concierge` 専用）以外の書類は置かない。"
@@ -309,24 +382,48 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
 def format_takeover_summary(
     main_repo: Path,
     retired: dict[str, str],
-    unfinished_tasks: dict[str, str],
+    unfinished_tasks: dict[str, Any],
     cfg: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Short context block appended when a new concierge declares `urc`."""
+    """Short factual live-state snapshot injected when a new concierge declares `urc`."""
     lines: list[str] = []
     if retired:
         tabs = ", ".join(f"{sid} ({r})" for sid, r in retired.items())
         lines.append(f"- 引退させた旧セッション（ユーザーへ1行で閉じてよいと伝える）：{tabs}")
-    h = handoff_info(main_repo, cfg)
-    if h:
-        warn = f" / 注意: {'; '.join(h['warnings'])}" if h["warnings"] else ""
-        lines.append(f"- 引き継ぎメモ：`{h['path']}`（{h['lines']}行・{h['ageHours']}時間前{warn}）")
-    else:
-        lines.append(f"- 引き継ぎメモ：なし（`{layout.docs_dir(main_repo, cfg) / 'handoff.md'}`）")
+
+    task_wt_paths: set[str] = set()
     if unfinished_tasks:
-        items = ", ".join(f"{tid}={st}" for tid, st in unfinished_tasks.items())
-        lines.append(f"- 未完了タスク：{items}（旧窓口が起動したワーカーは旧窓口へ通知されるため `orca agent list --json` で実状態を確認）")
-    return "## 引き継ぎ状況（自動取得）\n" + "\n".join(lines) if lines else ""
+        items: list[str] = []
+        for tid, val in unfinished_tasks.items():
+            if isinstance(val, dict):
+                st = str(val.get("status") or "")
+                title = str(val.get("title") or "").strip()
+                br = str(val.get("branch") or "").strip()
+                wt = str(val.get("worktreePath") or "").strip()
+                if wt:
+                    task_wt_paths.add(os.path.realpath(wt))
+                meta = [p for p in (st, br, wt) if p]
+                label = f"{tid}「{title}」" if title else tid
+                items.append(f"{label}（{' / '.join(meta)}）" if meta else label)
+            else:
+                items.append(f"{tid}={val}")
+        lines.append(f"- 未完了タスク（`.factory/tasks.json`）：" + "； ".join(items))
+    else:
+        lines.append("- 未完了タスク（`.factory/tasks.json`）：なし")
+
+    extra_wts = [(p, br) for p, br in _extra_git_worktrees(main_repo) if os.path.realpath(p) not in task_wt_paths]
+    if extra_wts:
+        wt_desc = "； ".join(f"{p}（{br}）" for p, br in extra_wts)
+        lines.append(f"- 管理外 worktree（`git worktree list`）：{wt_desc}")
+
+    exclude = set(orca_ids()) | set(retired.keys())
+    running = _running_orca_sessions(main_repo, exclude)
+    if running:
+        run_desc = "； ".join(f"{r['title'] or r['id']}（{r['agent']} / {r['id']}）" for r in running)
+        lines.append(f"- 稼働中の別セッション（`orca agent list`）：{run_desc}")
+
+    lines.append("- 残タスク・優先順位の正本は GitHub Issue・`decisions/`・ユーザーの指示のみ。")
+    return "## 実状態スナップショット（自動取得）\n" + "\n".join(lines)
 
 
 def resolve_git_orca_session_id(

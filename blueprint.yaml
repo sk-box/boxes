@@ -1,0 +1,180 @@
+version: 1
+blueprint:
+  start:
+    to:
+      - stage: discuss
+        when: 定義・方針の相談、同じ論点で 2 往復、またはユーザーが議論の席を希望
+      - stage: breakdown
+        when: 要件の輪郭が曖昧な大きい要望や Epic 級の新規テーマ
+      - stage: issue
+        when: Issue の新規起票または更新
+      - stage: design
+        when: UI・画面配置・見た目の設計判断が必要なタスク（配置と見た目の両方が合意済みの単純配置や軽微調整は implement へ直行）
+      - stage: architecture
+        when: 実装前にデータ構造・責務境界の技術設計が必要なタスク
+      - stage: implement
+        when: 具体化済みの Issue・子 Issue・既存拡張・バグ修正
+      - stage: external_review
+        when: 外部 PR のレビュー
+      - stage: external_message
+        when: 顧客への返信や開発メンバーへの方針・承認・粒度フィードバックの作成
+
+  stages:
+    discuss:
+      role: planner
+      playbook: planning/discussion
+      invoke: >-
+        factory-git launch --repo <repo> --role planner --playbook planning/discussion
+        --discussion-context <経緯> --title "<主題>" --spec-file <path>
+        （ユーザーにそのタブへ移ってもらい、完了後に close-session で閉じる）
+      outputs: decisions/<主題>.md
+      to: end
+
+    breakdown:
+      role: planner
+      playbook: planning/task-breakdown
+      invoke: >-
+        factory-git launch --repo <repo> --role planner --playbook planning/task-breakdown
+        --title "<テーマ>" --spec-file <path>
+      outputs: 切り分け案
+      gates:
+        plan_confirm:
+          prompt: 切り分け案を提示して着手対象を確認する
+      to:
+        - stage: issue
+          when: 切り分けた項目を Issue 化する
+        - stage: design
+          when: そのまま UI デザインへ進む
+        - stage: implement
+          when: そのまま実装へ進む
+
+    issue:
+      role: planner
+      playbook: planning/issue
+      invoke: >-
+        factory-git launch --repo <repo> --role planner --playbook planning/issue
+        --title "<題名>" --spec-file <path>
+        （一次情報・背景・制約・一次資料リンクを渡す）
+      outputs: /tmp/factory/<repo>/issue-*.md
+      to: issue_apply
+
+    issue_apply:
+      role: git-operator
+      playbook: ops/git-ops
+      invoke: git-agent の dispatchId 宛てに一時ファイルを渡して gh issue create / edit を実行させる
+      outputs: Issue URL
+      to: end
+
+    architecture:
+      role: architect
+      playbook: dev/architecture
+      invoke: >-
+        factory-git launch --repo <repo> --role architect --playbook dev/architecture
+        --task <id> --spec-file <path>
+      outputs: active/<task>/report.md
+      to:
+        - stage: implement
+          when: 設計が固まり実装へ進む
+        - stage: discuss
+          when: 本物の設計分岐について方針合意が必要
+
+    design:
+      role: designer
+      playbook: design/ui-design
+      invoke: >-
+        事前に git-operator で worktree を作成し、
+        factory-git launch --repo <repo> --role designer --task <id> --spec-file <path>
+        （ゴール・対象スコープ・後続 Issue へ残す領域・制約・一次資料パスを渡す。既存画面への追加はページ配置・整合・空/読込の流儀を先に決める）
+      outputs: <worktree>/.factory/design/{design.html, design.md}
+      gates:
+        lofi_confirm:
+          when: 軽微な UI 調整以外
+          prompt: Step 1 の Lo-Fi design.html をブラウザで開いて構造合意を得る
+        hifi_confirm:
+          prompt: Step 2 の Hi-Fi design.html と design.md をブラウザで開いて承認を得てから close-session で閉じる
+      to:
+        - stage: implement
+          when: 実装へ進む通常タスク（同じ worktree を引き継ぐ）
+        - stage: end
+          when: 独立した Design Issue（出口＝デザイン合意）
+
+    implement:
+      role: worker
+      playbooks:
+        - dev/frontend
+        - dev/backend
+        - dev/bugfix
+      invoke: >-
+        worktree が未作成なら git-operator で作成し、
+        factory-git launch --repo <repo> --role worker --playbook dev/frontend|dev/backend|dev/bugfix
+        --task <id> --spec-file <path>
+      outputs: worktree 上の実装と factory.json チェック通過
+      to:
+        - stage: finish
+          when: 文言・プロンプトのみの変更
+        - stage: review
+          when: 上記以外の実装変更
+
+    review:
+      role: reviewer
+      playbook: dev/review
+      invoke: >-
+        factory-git launch --repo <repo> --role reviewer --task <id> --spec-file <path>
+        （実装 spec と出力先 active/<task>/review.md を渡す）
+      outputs: active/<task>/review.md
+      to:
+        - stage: bugfix
+          when: P0 または P1 の不具合が報告された
+        - stage: finish
+          when: Go または P2 のみ
+
+    bugfix:
+      role: worker
+      playbook: dev/bugfix
+      invoke: >-
+        factory-git launch --repo <repo> --role worker --playbook dev/bugfix
+        --task <id> --spec-file <path>（再現テスト先行で P0/P1 を修正）
+      outputs: 修正済みコードと回帰テスト通過
+      to: review
+
+    finish:
+      role: git-operator
+      playbook: ops/git-ops
+      invoke: >-
+        git-operator へ factory-git finish を依頼する。
+        PR 経路のタスクは planner または architect で active/<task>/draft.md に PR 本文を用意しておく
+      outputs: コミット済みブランチ（および PR 経路時は active/<task>/draft.md）
+      gates:
+        delivery_confirm:
+          prompt: >-
+            ユーザーへ結果報告とマージ／PR 公開の承認確認を行う
+            （UI・見た目・配置が変わるタスクは実画面や UI カタログを先に開いて見せる）
+      to: close
+
+    close:
+      role: git-operator
+      playbook: ops/git-ops
+      invoke: >-
+        ローカルマージは factory-git close --outcome merged-local、
+        PR 経路は active/<task>/draft.md で PR 作成・マージ後に --outcome merged-pr を実行する
+      outputs: 統合完了と worktree 掃除
+      to: end
+
+    external_review:
+      role: reviewer
+      playbook: dev/review
+      invoke: factory-git launch --repo <repo> --role reviewer --title "<PR>" --spec-file <path>
+      outputs: active/<task>/report.md
+      to: end
+
+    external_message:
+      role: planner
+      invoke: >-
+        対象スレッド・Issue・PR の全履歴を確認したうえで、
+        factory-git launch --repo <repo> --role planner --title "<件名>" --spec-file <path>
+        （相手に応じて client-reply または dev-feedback スキルに沿って active/<task>/draft.md へ下書き）
+      outputs: active/<task>/draft.md
+      gates:
+        message_confirm:
+          prompt: 下書き文面をユーザーへ確認する
+      to: end

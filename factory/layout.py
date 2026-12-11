@@ -44,7 +44,6 @@ FINISH_UNSTAGE_PATHS: tuple[str, ...] = (
 
 REPO_RULES = "project-rule.md"
 DEFAULT_WORK_DIR = ".factory/work"
-WORK_ROOT_FILES = frozenset({"handoff.md"})
 WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md"})
 WORKTREE_DESIGN_DIR = ".factory/design"
 WORKTREE_DESIGN_FILES = frozenset({"design.html", "design.md"})
@@ -201,11 +200,6 @@ def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[st
     except ValueError:
         return False
     parts = Path(rel).parts
-    if len(parts) == 1:
-        if parts[0] not in WORK_ROOT_FILES:
-            return False
-        # `handoff.md` is owned exclusively by `concierge`.
-        return role in (None, "concierge")
     if len(parts) == 2 and parts[0] == "decisions":
         if not (parts[1].endswith(".md") and not parts[1].startswith(".")):
             return False

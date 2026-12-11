@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -111,9 +112,10 @@ class TestSoftwareFactory(unittest.TestCase):
             self.assertNotIn(ephemeral, stored)
 
     def test_roles_rbac_git_gate_and_launch_gate(self) -> None:
-        # concierge: no source edit, no git write, no hidden subagents, can write default docs_dir (.factory/work)
+        # concierge: no source edit, no git write, no hidden subagents, can write structured docs_dir files (but `handoff.md` is retired)
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}})["decision"], "deny")
-        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(self.repo / ".factory/work/handoff.md")}}})["decision"], "allow")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(self.repo / ".factory/work/decisions/note.md")}}})["decision"], "allow")
+        self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(self.repo / ".factory/work/handoff.md")}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(self.repo / ".factory/handoff.md")}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m no"}}})["decision"], "deny")
         sub_deny = _hook("PreToolUse", {"cwd": str(self.repo), "toolCall": {"name": "invoke_subagent", "args": {"Prompt": "research"}}})
@@ -575,21 +577,36 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn("窓口（concierge）", agy["injectSteps"][1]["systemMessage"]["systemMessage"])
 
     def test_automatic_takeover_on_urc_declaration(self) -> None:
-        # Prepare a resident git-operator session, a handoff note, and an open task
+        # Prepare a resident git-operator session and an open task
         _fgit(["register-session", "--repo", str(self.repo), "--role", "git-operator", "--session-id", "old-git", "--dispatch-id", "ctx_1"])
-        handoff_path = self.repo / ".factory" / "work" / "handoff.md"
-        handoff_path.parent.mkdir(parents=True, exist_ok=True)
-        handoff_path.write_text("1. waiting on user\n", encoding="utf-8")
-        _fgit(["start", "--repo", str(self.repo), "--task", "T-OPEN", "--title", "pending"])
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-OPEN", "--title", "pending"]).stdout)
 
-        # Declaring `urc` in a new tab automatically retires previous concierge + resident git and injects takeover info (C14)
+        # Declaring `urc` in a new tab automatically retires previous concierge + resident git and injects live factual state (no free-text handoff.md)
         res = _declare(self.repo, "urc", "new-tab")
         ctx_text = res["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("引き継ぎ状況（自動取得）", ctx_text)
-        self.assertIn("T-OPEN=open", ctx_text)
+        self.assertIn("実状態スナップショット（自動取得）", ctx_text)
+        self.assertIn("T-OPEN「pending」", ctx_text)
+        self.assertIn(t["branch"], ctx_text)
+        self.assertIn(t["worktreePath"], ctx_text)
         self.assertIn(CONCIERGE, ctx_text)
         self.assertIn("old-git", ctx_text)
-        self.assertIn("handoff.md", ctx_text)
+        self.assertNotIn("handoff.md", ctx_text)
+        self.assertIn("# セッション割り当て・起動（`ops/session-dispatch.md`）", ctx_text)
+        self.assertIn("## 工程ブループリント（`blueprint.yaml`）", ctx_text)
+
+        # Verify blueprint.yaml stage/role/playbook references stay consistent
+        bp_text = (ROOT / "blueprint.yaml").read_text(encoding="utf-8")
+        stage_names = set(re.findall(r"^    ([a-z_]+):\s*$", bp_text, re.M))
+        self.assertTrue({"discuss", "breakdown", "issue", "design", "implement", "review", "bugfix", "finish", "close"} <= stage_names)
+        for role_ref in re.findall(r"^      role:\s*([a-z-]+)\s*$", bp_text, re.M):
+            self.assertIn(role_ref, sessions.VALID_ROLES, f"unknown role in blueprint.yaml: {role_ref}")
+        avail_pbs = set(launch.available_playbooks().keys())
+        for pb_ref in re.findall(r"^      playbook:\s*([a-z/-]+)\s*$", bp_text, re.M):
+            self.assertIn(pb_ref, avail_pbs, f"unknown playbook in blueprint.yaml: {pb_ref}")
+        for pb_ref in re.findall(r"^        - ([a-z]+/[a-z-]+)\s*$", bp_text, re.M):
+            self.assertIn(pb_ref, avail_pbs, f"unknown playbook list item in blueprint.yaml: {pb_ref}")
+        for st_ref in re.findall(r"(?:^      to:\s*|^        - stage:\s*)([a-z_]+)\s*$", bp_text, re.M):
+            self.assertIn(st_ref, stage_names | {"end"}, f"unknown target stage in blueprint.yaml: {st_ref}")
 
         stored = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
         self.assertEqual({k: v["role"] for k, v in stored.items()}, {"new-tab": "concierge"})
@@ -638,7 +655,8 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(bash_w("echo x > $UNKNOWN_FACTORY_TEST_VAR/out.log"), {})
 
         bash_c = lambda cmd, sid=CONCIERGE: _hook("PreToolUse", {"cwd": str(self.repo), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}})
-        self.assertEqual(bash_c("cat <<'EOF' > .factory/work/handoff.md\n> STEP 1\n> できた\nEOF"), {})
+        self.assertEqual(bash_c("cat <<'EOF' > .factory/work/decisions/note.md\n> STEP 1\n> できた\nEOF"), {})
+        self.assertEqual(bash_c("cat <<'EOF' > .factory/work/handoff.md\n> STEP 1\nEOF")["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertEqual(bash_c('orca orchestration send --to dispatch:ctx_1 --subject hi --body "$(cat <<\'EOF\'\n> できた\nEOF\n)"'), {})
         self.assertEqual(bash_c("cat <<'EOF' > app.py\nhello\nEOF")["hookSpecificOutput"]["permissionDecision"], "deny")
         _declare(self.repo, "urg", GIT_AGENT)
@@ -683,7 +701,7 @@ class TestSoftwareFactory(unittest.TestCase):
             return _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
 
         deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
-        self.assertEqual(write(self.repo, f"{work}/handoff.md"), {})
+        self.assertEqual(deny(write(self.repo, f"{work}/handoff.md")), "deny")
         self.assertEqual(write(self.repo, f"{work}/decisions/auth.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/review.md"), {})
         self.assertEqual(write(self.repo, f"{work}/active/T-1/draft.md"), {})
@@ -1129,13 +1147,13 @@ class TestSoftwareFactory(unittest.TestCase):
             res_g = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": GIT_AGENT, "toolCall": {"name": "run_command", "args": {"CommandLine": gh_cmd}}})
             self.assertEqual(res_g["decision"], "allow", f"git-operator should be allowed: {gh_cmd}")
 
-        # `handoff.md` and `.factory/project-rule.md` are owned exclusively by `concierge`
+        # `handoff.md` is retired for all roles; `.factory/project-rule.md` is owned exclusively by `concierge`
         work = os.path.realpath(self.repo / ".factory" / "work")
         def write(cwd: Path, path: str, sid: str) -> dict:
             return _hook("PreToolUse", {"cwd": str(cwd), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
         deny = lambda r: r["hookSpecificOutput"]["permissionDecision"]
 
-        self.assertEqual(write(self.repo, f"{work}/handoff.md", CONCIERGE), {})
+        self.assertEqual(deny(write(self.repo, f"{work}/handoff.md", CONCIERGE)), "deny")
         self.assertEqual(write(self.repo, str(self.repo / ".factory" / "project-rule.md"), CONCIERGE), {})
         for sid, cwd in ((PLANNER, self.repo), (ARCHITECT, self.repo), (REVIEWER, self.repo), (WORKER, wt), (GIT_AGENT, self.repo)):
             self.assertEqual(deny(write(cwd, f"{work}/handoff.md", sid)), "deny", f"{sid} must not write handoff.md")
