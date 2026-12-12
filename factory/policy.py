@@ -96,6 +96,10 @@ GH_READONLY = frozenset(
 CONCIERGE_READABLE_DOC_EXTS = frozenset({".md", ".mdx"})
 MARKDOWN_EXTS = frozenset({".md", ".mdx"})
 GH_BODY_SUBCMDS = frozenset({"issue create", "issue edit", "issue comment", "pr create", "pr edit", "pr comment"})
+ORCA_CHAT_SCRATCH_ROOT = os.path.realpath(os.path.expanduser("~/Library/Application Support/orca/chat-scratch"))
+ORCA_INLINE_VISUAL_SKILL_MARKER = "native-chat-visuals/skills/orca-chat-visuals"
+SHELL_FILE_WRITE_EXES = frozenset({"cp", "mv", "tee", "install", "ln", "touch", "mkdir"})
+SHELL_SCRIPT_EXES = frozenset({"node", "ruby", "perl"})
 ORCA_SPAWN_SUBCMDS = frozenset({"worktree", "agent", "orchestration"})
 ORCA_ORCH_REPORT_SUBCMDS = frozenset({"send", "ask", "reply", "worker-done", "inbox", "check", "worker-show", "worker-list", "task-list"})
 
@@ -196,10 +200,44 @@ def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tup
     )
 
 
+def _resolve_path(raw_path: str, ctx: PolicyContext) -> str:
+    expanded = os.path.expanduser(raw_path)
+    return os.path.realpath(expanded if os.path.isabs(expanded) else os.path.join(ctx.cwd or os.getcwd(), expanded))
+
+
+def _is_orca_chat_scratch(raw_path: str, ctx: PolicyContext) -> bool:
+    if "ORCA_CHAT_SCRATCH_DIR" in raw_path:
+        return True
+    resolved = _resolve_path(raw_path, ctx)
+    if layout.is_within(resolved, ORCA_CHAT_SCRATCH_ROOT):
+        return True
+    env_dir = os.environ.get("ORCA_CHAT_SCRATCH_DIR", "").strip()
+    if env_dir and layout.is_within(resolved, os.path.realpath(os.path.expanduser(env_dir))):
+        return True
+    return False
+
+
+def _is_orca_inline_visual_skill(raw_path: str) -> bool:
+    norm = raw_path.replace("\\", "/")
+    return ORCA_INLINE_VISUAL_SKILL_MARKER in norm or norm.endswith("/orca-chat-visuals/SKILL.md")
+
+
+def _inline_visual_error(target_label: str, ctx: PolicyContext) -> tuple[str, str]:
+    return (
+        "STYLE",
+        f"[STYLE:{ctx.role_label}] チャット出力への HTML インライン表示（`orca-chat-visuals` / `::orca-visual`）は禁止されています（{target_label}）。"
+        f"Alternative: HTML ファイルを作る場合は `{ctx.tmp_dir}` や `.factory/design/` 等に保存し、チャット返答には URL またはファイルパスだけを載せてください。",
+    )
+
+
 def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
     role = ctx.role
     label = ctx.role_label
-    resolved = os.path.realpath(raw_path if os.path.isabs(raw_path) else os.path.join(ctx.cwd or os.getcwd(), raw_path))
+    resolved = _resolve_path(raw_path, ctx)
+
+    # 0. Orca inline-visual scratch area is disallowed for all roles (share HTML via filepath/URL instead)
+    if _is_orca_chat_scratch(raw_path, ctx):
+        return _inline_visual_error(resolved, ctx)
 
     # 1. Protected factory wiring files (no declared non-git-operator session edits these by hand)
     if role not in ("git-operator", None):
@@ -818,6 +856,20 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
 
             exe = os.path.basename(toks[0])
 
+            for t in toks[1:]:
+                if _is_orca_inline_visual_skill(t):
+                    return _inline_visual_error(t, ctx)
+            if exe in ("printenv", "env") and any(t == "ORCA_CHAT_SCRATCH_DIR" for t in toks[1:]):
+                return _inline_visual_error("ORCA_CHAT_SCRATCH_DIR", ctx)
+            if exe in SHELL_FILE_WRITE_EXES:
+                for t in toks[1:]:
+                    if not t.startswith("-") and _is_orca_chat_scratch(_expand_vars(t, cmd), ctx):
+                        return _inline_visual_error(t, ctx)
+            if (exe.startswith("python") or exe in SHELL_SCRIPT_EXES) and (
+                "ORCA_CHAT_SCRATCH_DIR" in cmd or "orca/chat-scratch" in cmd
+            ):
+                return _inline_visual_error("ORCA_CHAT_SCRATCH_DIR", ctx)
+
             if exe == "git":
                 sub, rest, git_c = _git_subcmd_and_rest(toks)
                 if _is_destructive_git(sub, rest):
@@ -886,6 +938,8 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                     )
 
         for raw_target in redirects:
+            if "ORCA_CHAT_SCRATCH_DIR" in raw_target:
+                return _inline_visual_error(raw_target, ctx)
             target = _expand_vars(raw_target, cmd)
             if "$" in target:
                 continue
@@ -925,11 +979,16 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
                 break
         if not err:
             err = _check_write_markdown_bold(event.target_paths, event.tool_args, ctx)
-    elif name in READ_TOOLS and ctx.role == "concierge":
+    elif name in READ_TOOLS:
         for p in event.target_paths:
-            err = check_concierge_read_path(p, ctx)
-            if err:
+            if _is_orca_inline_visual_skill(p):
+                err = _inline_visual_error(p, ctx)
                 break
+        if not err and ctx.role == "concierge":
+            for p in event.target_paths:
+                err = check_concierge_read_path(p, ctx)
+                if err:
+                    break
     elif name == "apply_patch":
         patch_text = str(event.tool_args.get("command") or "")
         err = _check_patch_paths(patch_text, ctx) or _check_patch_markdown_bold(patch_text, ctx)

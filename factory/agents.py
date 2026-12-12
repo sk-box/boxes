@@ -222,13 +222,12 @@ def first_prompts(event: Event) -> str:
 
 
 def agent_scratch_dirs(event: Event, main_repo: Optional[Path] = None) -> list[str]:
-    """Each agent's own scratch area, Orca's inline-visual chat-scratch dir, and `/tmp/factory/<repo>`."""
+    """Each agent's own scratch area and `/tmp/factory/<repo>`."""
     dirs: list[str] = []
     if event.artifact_dir:
         dirs.append(os.path.realpath(event.artifact_dir))
     if hasattr(os, "getuid"):
         dirs.append(os.path.realpath(f"/tmp/claude-{os.getuid()}"))
-    dirs.append(os.path.realpath(os.path.expanduser("~/Library/Application Support/orca/chat-scratch")))
     tdir = layout.tmp_dir(main_repo)
     if tdir:
         dirs.append(str(tdir))

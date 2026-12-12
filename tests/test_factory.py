@@ -156,10 +156,12 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": "orca worktree create --name x"}}})["decision"], "deny")
         self.assertEqual(_hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": "git ls-remote origin dev"}}})["decision"], "allow")
         visual_html = os.path.expanduser("~/Library/Application Support/orca/chat-scratch/test-session/er-diagram.html")
-        self.assertEqual(
-            _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": visual_html}}),
-            {},
+        visual_deny = _hook(
+            "PreToolUse",
+            {"cwd": str(self.repo), "session_id": SIDE, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": visual_html}},
         )
+        self.assertEqual(visual_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("[STYLE:", visual_deny["hookSpecificOutput"]["permissionDecisionReason"])
 
         # git: declared via `urg`, allows git commit, blocks --force
         _declare(self.repo, "urg", GIT_AGENT)
@@ -1382,6 +1384,64 @@ class TestSoftwareFactory(unittest.TestCase):
             {"cwd": str(self.repo), "session_id": GIT_AGENT, "toolCall": {"name": "run_command", "args": {"CommandLine": f'gh issue create --title "t" --body-file "{body_ok_file}"'}}},
         )
         self.assertEqual(r_gh_file_ok["decision"], "allow")
+
+    def test_orca_inline_visual_blocked_and_standalone_html_allowed(self) -> None:
+        _declare(self.repo, "urc", CONCIERGE)
+        _declare(self.repo, "urp", SIDE)
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-V", "--title", "Visual"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw", WORKER)
+
+        skill_path = "/Applications/Orca.app/Contents/Resources/native-chat-visuals/skills/orca-chat-visuals/SKILL.md"
+        scratch_html = os.path.expanduser("~/Library/Application Support/orca/chat-scratch/sess-1/report.html")
+
+        # Reading the inline-visual skill is denied across roles (including undeclared)
+        for sid, cwd in ((CONCIERGE, self.repo), (SIDE, self.repo), (WORKER, wt), ("", self.repo)):
+            res_r = _hook(
+                "PreToolUse",
+                {"cwd": str(cwd), "session_id": sid, "toolCall": {"name": "read_file", "args": {"Path": skill_path}}},
+            )
+            self.assertEqual(res_r["decision"], "deny")
+            self.assertIn("[STYLE:", res_r["reason"])
+
+        # Writing into Orca chat-scratch is denied across roles via write_file, apply_patch, and shell
+        for sid, cwd in ((CONCIERGE, self.repo), (SIDE, self.repo), (WORKER, wt), ("", self.repo)):
+            res_w = _hook(
+                "PreToolUse",
+                {"cwd": str(cwd), "session_id": sid, "toolCall": {"name": "write_file", "args": {"Path": scratch_html, "Content": "<h1>x</h1>"}}},
+            )
+            self.assertEqual(res_w["decision"], "deny")
+            self.assertIn("[STYLE:", res_w["reason"])
+
+        patch_bad = f"*** Begin Patch\n*** Add File: {scratch_html}\n+<h1>x</h1>\n*** End Patch\n"
+        self.assertEqual(
+            _hook("PreToolUse", {"cwd": str(self.repo), "session_id": CONCIERGE, "toolCall": {"name": "apply_patch", "args": {"command": patch_bad}}})["decision"],
+            "deny",
+        )
+
+        for cmd in (
+            f'cat "{skill_path}"',
+            "printenv ORCA_CHAT_SCRATCH_DIR",
+            'cat <<EOF > "$ORCA_CHAT_SCRATCH_DIR/report.html"\n<h1>x</h1>\nEOF',
+            f'cp /tmp/a.html "{scratch_html}"',
+            'python3 -c \'import os; open(os.environ["ORCA_CHAT_SCRATCH_DIR"] + "/a.html", "w").write("x")\'',
+        ):
+            r_sh = _hook(
+                "PreToolUse",
+                {"cwd": str(self.repo), "session_id": CONCIERGE, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+            )
+            self.assertEqual(r_sh["decision"], "deny", f"should deny inline visual shell cmd: {cmd!r}")
+            self.assertIn("[STYLE:", r_sh["reason"])
+
+        # Standalone HTML files in `/tmp/factory/<repo>` (to share via filepath/URL) remain allowed
+        tmp_html = f"/tmp/factory/{self.repo.name}/comparison.html"
+        self.assertEqual(
+            _hook(
+                "PreToolUse",
+                {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "write_file", "args": {"Path": tmp_html, "Content": "<h1>ok</h1>"}}},
+            )["decision"],
+            "allow",
+        )
 
 
 if __name__ == "__main__":
