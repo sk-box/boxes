@@ -210,8 +210,8 @@ def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
     if level == "handoff":
         msg = (
             f"[CONTEXT-GUARD:{ctx.role}] Context threshold exceeded ({summary_metric}). "
-            "Run `/compact` or switch to a fresh concierge tab with `/urc` "
-            "(live tasks, git worktrees, and running sessions are injected automatically)."
+            "Switch to a fresh concierge tab with `/urc` instead of `/compact` "
+            "(role instructions are lost on compaction; `/urc` automatically injects them with live tasks, worktrees, and running sessions)."
         )
     else:
         msg = f"[CONTEXT-GUARD:{ctx.role}] Context growing ({summary_metric}). Offload heavy work to specialist sessions."

@@ -28,7 +28,19 @@ blueprint:
         --discussion-context <経緯> --title "<主題>" --spec-file <path>
         （ユーザーにそのタブへ移ってもらい、完了後に close-session で閉じる）
       outputs: decisions/<主題>.md
-      to: end
+      to:
+        - stage: implement
+          when: 実装可能な粒度まで合意が確定した
+        - stage: design
+          when: 方針は決まり UI デザインへ進む
+        - stage: architecture
+          when: 方針は決まり技術設計へ進む
+        - stage: issue
+          when: 合意内容を Issue として起票・更新する
+        - stage: discuss
+          when: 中間合意で次の議論セッションへ引き継ぐ
+        - stage: end
+          when: 方針確認のみで後続タスクがない
 
     breakdown:
       role: planner

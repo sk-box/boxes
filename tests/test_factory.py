@@ -264,6 +264,8 @@ class TestSoftwareFactory(unittest.TestCase):
         r_handoff = _hook("PreInvocation", {"cwd": str(self.repo), "transcriptPath": str(tp_ag)})
         ho_msgs = [s["systemMessage"]["systemMessage"] for s in r_handoff.get("injectSteps", [])]
         self.assertTrue(any("410,000 tokens" in m and "Context threshold exceeded" in m for m in ho_msgs))
+        self.assertTrue(any("Switch to a fresh concierge tab with `/urc` instead of `/compact`" in m for m in ho_msgs))
+        self.assertFalse(any("Run `/compact`" in m for m in ho_msgs))
 
         # Claude Code (`message.usage` with trailing zero-token line) and Codex (`token_count`) token parsing
         tp_cc_tok = self.base / "cc-tokens.jsonl"
