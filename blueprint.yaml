@@ -161,8 +161,8 @@ blueprint:
       invoke: >-
         リポ固有の重い全体ゲート（全テスト・統合テスト・フルビルド・常設 E2E 等）がある場合はこの段階で 1 回だけ通してから、
         git-operator へ factory-git finish を依頼する。
-        通常開発の PR 経路（本番リリースや外部公開リポを除く）は、planner または architect で用意した active/<task>/draft.md を使い、
-        事前確認で止めずにそのまま push・PR 作成まで完了させる
+        通常開発の PR 経路（本番リリースや外部公開リポを除く）は、concierge が手元の元 Issue・完了報告・review.md から
+        active/<task>/draft.md を直接用意し（専用 planner は起動しない）、事前確認で止めずにそのまま push・PR 作成まで完了させる
       outputs: コミット済みブランチ（通常開発の PR 経路は作成済み PR URL を含む）
       gates:
         delivery_confirm:
