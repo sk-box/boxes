@@ -82,8 +82,9 @@ blueprint:
       playbook: dev/architecture
       invoke: >-
         factory-git launch --repo <repo> --role architect --playbook dev/architecture
-        --task <id> --spec-file <path>
-      outputs: active/<task>/report.md
+        --title "<主題>" [--task <id>] --spec-file <path>
+        （worktree 作成済みのタスクがあるときだけ --task <id> を付ける）
+      outputs: active/<タスクまたは主題>/report.md
       to:
         - stage: implement
           when: 設計が固まり実装へ進む
@@ -110,9 +111,9 @@ blueprint:
         - stage: implement
           when: 実装へ進む通常タスク（同じ worktree を引き継ぐ）
         - stage: breakdown
-          when: デザイン合意の結果、共通基盤と個別画面など複数論点に分かれることが判明し、複数の実装 Issue へ分け直すべきとき
+          when: デザイン合意の結果、共通基盤と個別画面など複数論点に分かれることが判明し、複数の実装 Issue へ分け直すべきとき（確定デザイン要点を分割先 Issue 本文または decisions/ へ引き継いでからデザイン用 worktree を factory-git close --outcome discarded で閉じる）
         - stage: end
-          when: 独立した Design Issue（出口＝デザイン合意）
+          when: 独立した Design Issue（出口＝デザイン合意。確定デザイン要点を対象 Issue または decisions/ へ引き継いでからデザイン用 worktree を factory-git close --outcome discarded で閉じる）
 
     implement:
       role: worker
@@ -159,26 +160,23 @@ blueprint:
       role: git-operator
       playbook: ops/git-ops
       invoke: >-
-        リポ固有の重い全体ゲート（全テスト・統合テスト・フルビルド・常設 E2E 等）がある場合はこの段階で 1 回だけ通してから、
-        git-operator へ factory-git finish を依頼する。
-        通常開発の PR 経路（本番リリースや外部公開リポを除く）は、concierge が手元の元 Issue・完了報告・review.md から
-        active/<task>/draft.md を直接用意し（専用 planner は起動しない）、事前確認で止めずにそのまま push・PR 作成まで完了させる
+        git-operator へ factory-git finish（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を依頼する。
+        通常開発の PR 経路は、concierge が手元の元 Issue・完了報告・review.md から active/<task>/draft.md を直接用意し（専用 planner は起動しない）、
+        事前確認で止めずにそのまま push・PR 作成まで完了させる（本番反映や外部公開リポへの PR 公開だけは作成前に承認を得る）
       outputs: コミット済みブランチ（通常開発の PR 経路は作成済み PR URL を含む）
       gates:
         delivery_confirm:
           prompt: >-
-            ユーザーへ結果報告（PR 経路は PR URL を添えて）とマージ承認確認を行う
-            （自動テスト・常設ブラウザテスト・独立レビュー通過を根拠にし、人間確認のために実画面提示で止めない。画面確認を求められたときだけ開く。
-            本番反映や外部公開リポへの PR 公開は作成前に承認を得る）
+            ユーザーへ結果報告（PR 経路は PR URL を添えて）と承認確認を行う
+            （自動テスト・常設ブラウザテスト・独立レビュー通過を根拠にし、人間確認のために実画面提示で止めない。画面確認を求められたときだけ開く）
       to: close
 
     close:
       role: git-operator
       playbook: ops/git-ops
       invoke: >-
-        ローカルマージは承認後に factory-git close --outcome merged-local、
-        PR 経路はマージ承認・マージ後に --outcome merged-pr を実行する
-        （本番反映や外部公開リポなど作成前承認が必要な PR は承認後に作成・マージする）
+        承認後にローカルマージは factory-git close --outcome merged-local、
+        PR 経路はマージ後に --outcome merged-pr を実行する
       outputs: 統合完了と worktree 掃除
       to: end
 
@@ -186,7 +184,7 @@ blueprint:
       role: reviewer
       playbook: dev/review
       invoke: factory-git launch --repo <repo> --role reviewer --title "<PR>" --spec-file <path>
-      outputs: active/<task>/report.md
+      outputs: active/<対象>/review.md
       to: end
 
     external_message:

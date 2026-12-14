@@ -1521,6 +1521,30 @@ class TestSoftwareFactory(unittest.TestCase):
             r = _hook("PreToolUse", {"cwd": str(wt), "session_id": WORKER, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
             self.assertEqual(r["decision"], "deny", f"should deny mutating task-update for worker: {cmd!r}")
 
+    def test_pre_merge_checks_run_only_on_finish_not_stop_gate(self) -> None:
+        cfg_path = self.repo / "factory.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["preMergeChecks"] = ["python3 -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(\"ready.flag\").exists() else 1)'"]
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-PM", "--title", "PreMerge"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw", WORKER)
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n# updated\n", encoding="utf-8")
+
+        # Worker STOP-GATE runs only lightweight `checks`, not `preMergeChecks`
+        self.assertEqual(_hook("Stop", {"cwd": str(wt), "session_id": WORKER, "executionNum": 0})["decision"], "")
+
+        # `factory-git finish` runs `preMergeChecks` and blocks commit when it fails
+        fail_res = _fgit(["finish", "--repo", str(self.repo), "--task", "T-PM"], check=False)
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertIn("Pre-merge check failed", fail_res.stderr)
+
+        # Once `preMergeChecks` passes, `factory-git finish` succeeds
+        (wt / "ready.flag").write_text("ok\n", encoding="utf-8")
+        ok_res = _fgit(["finish", "--repo", str(self.repo), "--task", "T-PM"])
+        self.assertEqual(json.loads(ok_res.stdout)["status"], "ready_for_merge")
+
 
 if __name__ == "__main__":
     unittest.main()
