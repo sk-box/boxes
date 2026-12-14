@@ -5,7 +5,7 @@ blueprint:
       - stage: discuss
         when: 定義・方針の相談、同じ論点で 2 往復、Issue の完了条件や「やらないこと」が曖昧なまま着手しようとしているとき、またはユーザーが議論の席を希望
       - stage: breakdown
-        when: 要件の輪郭が曖昧な大きい要望や Epic 級の新規テーマ
+        when: 要件の輪郭が曖昧な大きい要望や Epic 級の新規テーマ、または複数論点・広範囲横断を含み複数の Issue へ分けるべきタスク（粒度の目安は references/small-cls.md）
       - stage: issue
         when: Issue の新規起票または更新
       - stage: design
@@ -87,6 +87,8 @@ blueprint:
       to:
         - stage: implement
           when: 設計が固まり実装へ進む
+        - stage: breakdown
+          when: 技術設計の結果、複数論点や広範囲横断に分かれることが判明し、複数の実装 Issue へ分け直すべきとき
         - stage: discuss
           when: 本物の設計分岐について方針合意が必要
 
@@ -107,6 +109,8 @@ blueprint:
       to:
         - stage: implement
           when: 実装へ進む通常タスク（同じ worktree を引き継ぐ）
+        - stage: breakdown
+          when: デザイン合意の結果、共通基盤と個別画面など複数論点に分かれることが判明し、複数の実装 Issue へ分け直すべきとき
         - stage: end
           when: 独立した Design Issue（出口＝デザイン合意）
 
