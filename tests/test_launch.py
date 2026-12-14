@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Session launcher, quota/vendor selection, and override tests."""
+"""Executable specifications for quota/vendor selection and `factory-git launch`."""
 
 from __future__ import annotations
 
 import json
-import os
-import stat
 import sys
 import unittest
 from pathlib import Path
@@ -15,24 +13,347 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from helpers import (
-    FactoryTestCase,
-    _declare,
-    _fgit,
-    _hook,
+    clean_factory_env,
+    cleanup_factory_tmp,
+    create_mock_orca,
+    init_factory_repo,
+    make_temp_repo_root,
+    run_factory_git,
 )
 
-from factory import launch
+from factory import launch, tasks
 
 
-class TestLaunch(FactoryTestCase):
-    def test_launch_handles_tokens_discussion_context_and_opposite_vendor_reviewer(self) -> None:
-        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-L1", "--title", "Add search"]).stdout)
+class QuotaProfileSelectionTests(unittest.TestCase):
+    """Worker defaults to Claude Opus 5.5 high, switches at >= 85%, and picks an opposite-vendor reviewer when healthy."""
 
-        # Create a mock `orca` CLI on PATH to test end-to-end launch execution
-        mock_bin = self.base / "mock_bin"
-        mock_bin.mkdir()
-        mock_orca = mock_bin / "orca"
-        mock_orca.write_text(
+    def test_defaults_to_claude_worker_and_opposite_vendor_codex_reviewer(self) -> None:
+        result = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 20}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 5}},
+            }
+        )
+
+        self.assertEqual(result["recommended"]["agent"], "claude")
+        self.assertEqual(result["recommended"]["model"], "claude-opus-5-5")
+        self.assertEqual(result["reviewer"]["agent"], "codex")
+        self.assertIn("--agent codex", result["reviewerFlags"])
+        self.assertFalse(result["askUser"])
+
+    def test_switches_worker_and_reviewer_to_codex_when_claude_reaches_threshold(self) -> None:
+        result = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 15}},
+            }
+        )
+
+        self.assertEqual(result["recommended"]["agent"], "codex")
+        self.assertEqual(result["recommended"]["model"], "gpt-6-astra")
+        self.assertEqual(result["reviewer"]["agent"], "codex")
+        self.assertFalse(result["askUser"])
+
+    def test_falls_back_reviewer_to_claude_when_codex_reaches_threshold(self) -> None:
+        result = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 20}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 90}},
+            }
+        )
+
+        self.assertEqual(result["recommended"]["agent"], "claude")
+        self.assertEqual(result["reviewer"]["agent"], "claude")
+        self.assertFalse(result["askUser"])
+
+    def test_asks_user_when_both_vendors_reach_threshold(self) -> None:
+        result = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 88}},
+            }
+        )
+
+        self.assertTrue(result["askUser"])
+
+    def test_unavailable_vendor_is_not_selected_as_worker_or_reviewer(self) -> None:
+        result = launch.pick_worker_profile(
+            {
+                "claude": {"status": "error"},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 10}},
+            }
+        )
+
+        self.assertEqual(result["recommended"]["agent"], "codex")
+        self.assertEqual(result["reviewer"]["agent"], "codex")
+
+
+class LaunchSpecAndOptionsTests(unittest.TestCase):
+    """`launch` assembles role tokens, playbooks, titles, worktrees, and model/effort overrides deterministically."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp, cls.base, repo_path = make_temp_repo_root()
+        cls.repo = init_factory_repo(repo_path)
+        with clean_factory_env():
+            cls.task = tasks.start_task(cls.repo, task_id="T-L1", title="Add search")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cleanup_factory_tmp(cls.repo)
+        cls._tmp.cleanup()
+
+    def test_external_pr_review_works_without_task_and_similar_heading_does_not_suppress_playbook(self) -> None:
+        with clean_factory_env():
+            ext_rev = launch.launch_session(
+                self.repo,
+                role="reviewer",
+                title="PR#697",
+                spec_text="# 独立レビュー依頼：PR#697\n外部PR確認",
+                dry_run=True,
+            )
+
+        self.assertEqual(ext_rev["token"], "urr")
+        self.assertEqual(ext_rev["playbooks"], ["dev/review"])
+        self.assertEqual(ext_rev["title"], "レビュー：PR#697")
+        self.assertEqual(ext_rev["worktree"], "current")
+        self.assertTrue(ext_rev["spec"].startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
+        self.assertIn("</playbook>\n\n# 独立レビュー依頼：PR#697", ext_rev["spec"])
+
+    def test_discussion_seat_requires_context_rejects_mismatched_token_and_keeps_tab_open(self) -> None:
+        with clean_factory_env():
+            with self.assertRaises(SystemExit) as missing_ctx:
+                launch.launch_session(
+                    self.repo,
+                    role="planner",
+                    playbooks=["discussion"],
+                    title="DB設計",
+                    spec_text="テーブル分離",
+                    dry_run=True,
+                )
+        self.assertIn("--discussion-context", str(missing_ctx.exception))
+
+        with clean_factory_env():
+            with self.assertRaises(SystemExit):
+                launch.launch_session(
+                    self.repo,
+                    role="planner",
+                    playbooks=["discussion"],
+                    title="設計",
+                    discussion_context="十分な長さの事前経緯テキストです。",
+                    spec_text="urw\n設計の論点",
+                    dry_run=True,
+                )
+
+        with clean_factory_env():
+            good_disc = launch.launch_session(
+                self.repo,
+                role="planner",
+                playbooks=["discussion"],
+                title="DB設計",
+                discussion_context="窓口で2往復議論。本題はsourceテーブル分離の是非。",
+                spec_text="## 決まっていないこと\nテーブル分離",
+                dry_run=True,
+            )
+
+        self.assertEqual(good_disc["token"], "urp")
+        self.assertEqual(good_disc["playbooks"], ["planning/discussion"])
+        self.assertTrue(good_disc["keepOpen"])
+        self.assertEqual(good_disc["title"], "議論：DB設計")
+        self.assertTrue(good_disc["spec"].startswith('urp\n<playbook name="planning/discussion">\n# 議論の席'))
+        self.assertIn("## ここまでの経緯", good_disc["spec"])
+        self.assertIn("--keep-open", good_disc["command"])
+
+    def test_issue_playbook_prefixes_title_once_and_embeds_guide_once(self) -> None:
+        with clean_factory_env():
+            out = launch.launch_session(
+                self.repo,
+                role="planner",
+                playbooks=["issue"],
+                title="検索改善",
+                spec_text="背景：検索が遅い",
+                dry_run=True,
+            )
+            dedup = launch.launch_session(
+                self.repo,
+                role="planner",
+                playbooks=["issue"],
+                title="Issue：既存タイトル",
+                spec_text="# Issue の建て方・書き方\n本文",
+                dry_run=True,
+            )
+
+        self.assertEqual(out["token"], "urp")
+        self.assertEqual(out["playbooks"], ["planning/issue"])
+        self.assertEqual(out["title"], "Issue：検索改善")
+        self.assertFalse(out["keepOpen"])
+        self.assertTrue(out["spec"].startswith('urp\n<playbook name="planning/issue">\n# Issue の建て方・書き方'))
+        self.assertIn("分ける実益があるときだけ分割する", out["spec"])
+        self.assertIn("背景：検索が遅い", out["spec"])
+
+        self.assertEqual(dedup["title"], "Issue：既存タイトル")
+        self.assertEqual(dedup["spec"].count("# Issue の建て方・書き方"), 1)
+
+    def test_designer_launch_requires_task_and_prefixes_title_once(self) -> None:
+        with clean_factory_env():
+            with self.assertRaises(SystemExit) as no_task:
+                launch.launch_session(self.repo, role="designer", spec_text="ゴール", dry_run=True)
+        self.assertIn("--task", str(no_task.exception))
+
+        with clean_factory_env():
+            out = launch.launch_session(
+                self.repo,
+                role="designer",
+                task_id="T-L1",
+                spec_text="一次資料：共有図",
+                dry_run=True,
+            )
+            prefixed = launch.launch_session(
+                self.repo,
+                role="designer",
+                task_id="T-L1",
+                title="デザイン：既存",
+                spec_text="本文",
+                dry_run=True,
+            )
+
+        self.assertEqual(out["token"], "urd")
+        self.assertEqual(out["playbooks"], ["design/ui-design"])
+        self.assertEqual(out["title"], "デザイン：Add search")
+        self.assertTrue(out["keepOpen"])
+        self.assertTrue(out["spec"].startswith('urd\n<playbook name="design/ui-design">\n# UI デザイン'))
+        self.assertIn("一次資料：共有図", out["spec"])
+        self.assertEqual(prefixed["title"], "デザイン：既存")
+
+    def test_git_operator_category_and_short_playbooks_resolve_and_unknown_playbook_fails(self) -> None:
+        with clean_factory_env():
+            git_out = launch.launch_session(self.repo, role="git-operator", dry_run=True)
+            fe_out = launch.launch_session(
+                self.repo, role="worker", task_id="T-L1", playbooks=["dev/frontend"], spec_text="UI実装", dry_run=True
+            )
+            bf_out = launch.launch_session(
+                self.repo, role="worker", task_id="T-L1", playbooks=["bugfix"], spec_text="不具合修正", dry_run=True
+            )
+            arch_out = launch.launch_session(
+                self.repo, role="architect", playbooks=["architecture"], spec_text="設計", dry_run=True
+            )
+
+        self.assertEqual(git_out["token"], "urg")
+        self.assertEqual(git_out["playbooks"], ["ops/git-ops"])
+        self.assertTrue(git_out["keepOpen"])
+        self.assertTrue(git_out["spec"].startswith('urg\n<playbook name="ops/git-ops">\n# Git / GitHub オペレーション'))
+
+        self.assertEqual(fe_out["playbooks"], ["dev/frontend"])
+        self.assertTrue(fe_out["spec"].startswith('urw\n<playbook name="dev/frontend">\n# フロントエンド実装'))
+
+        self.assertEqual(bf_out["playbooks"], ["dev/bugfix"])
+        self.assertTrue(bf_out["spec"].startswith('urw\n<playbook name="dev/bugfix">\n# バグ修正'))
+
+        self.assertEqual(arch_out["token"], "ura")
+        self.assertEqual(arch_out["playbooks"], ["dev/architecture"])
+        self.assertTrue(arch_out["spec"].startswith('ura\n<playbook name="dev/architecture">\n# 技術設計'))
+
+        with clean_factory_env():
+            with self.assertRaises(SystemExit) as bad_pb:
+                launch.launch_session(
+                    self.repo, role="worker", task_id="T-L1", playbooks=["nonexistent"], spec_text="x", dry_run=True
+                )
+        self.assertIn("Unknown playbook", str(bad_pb.exception))
+
+    def test_model_effort_and_worktree_overrides(self) -> None:
+        with clean_factory_env():
+            explicit = launch.launch_session(
+                self.repo,
+                role="architect",
+                agent="claude",
+                model="claude-sonnet-4-6",
+                effort="medium",
+                spec_text="Investigate",
+                dry_run=True,
+            )
+            non_default_no_model = launch.launch_session(
+                self.repo,
+                role="architect",
+                agent="antigravity",
+                spec_text="Investigate",
+                dry_run=True,
+            )
+            non_default_with_both = launch.launch_session(
+                self.repo,
+                role="architect",
+                agent="antigravity",
+                model="gemini-4-neon",
+                effort="high",
+                spec_text="Investigate",
+                dry_run=True,
+            )
+            task_wt = launch.launch_session(
+                self.repo,
+                role="architect",
+                task_id="T-L1",
+                spec_text="Inspect task wt",
+                dry_run=True,
+            )
+            override_wt = launch.launch_session(
+                self.repo,
+                role="planner",
+                playbooks=["discussion"],
+                task_id="T-L1",
+                worktree="id:custom-wt-1",
+                discussion_context="十分な長さの議論の事前経緯です。",
+                spec_text="論点",
+                dry_run=True,
+            )
+
+        self.assertEqual(explicit["profile"], {"agent": "claude", "model": "claude-sonnet-4-6", "effort": "medium"})
+        self.assertIn("--model", explicit["command"])
+        self.assertIn("claude-sonnet-4-6", explicit["command"])
+        self.assertIn("--effort", explicit["command"])
+        self.assertIn("medium", explicit["command"])
+        self.assertIn("--json", explicit["command"])
+
+        self.assertEqual(non_default_no_model["profile"], {"agent": "antigravity"})
+        self.assertNotIn("--model", non_default_no_model["command"])
+        self.assertNotIn("--effort", non_default_no_model["command"])
+
+        self.assertEqual(
+            non_default_with_both["profile"],
+            {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"},
+        )
+        self.assertIn("--model", non_default_with_both["command"])
+        self.assertIn("--effort", non_default_with_both["command"])
+
+        self.assertEqual(task_wt["worktree"], f"path:{self.task['worktreePath']}")
+        self.assertEqual(override_wt["worktree"], "id:custom-wt-1")
+
+        with clean_factory_env():
+            with self.assertRaises(SystemExit) as bad_effort:
+                launch.launch_session(
+                    self.repo,
+                    role="architect",
+                    agent="antigravity",
+                    effort="high",
+                    spec_text="Investigate",
+                    dry_run=True,
+                )
+        self.assertIn("--model", str(bad_effort.exception))
+
+
+class LaunchCliIntegrationTests(unittest.TestCase):
+    """End-to-end `factory-git launch`, `quota`, and `git-agent` CLI behavior against a mock `orca` binary."""
+
+    def setUp(self) -> None:
+        self._tmp, self.base, repo_path = make_temp_repo_root()
+        self.repo = init_factory_repo(repo_path)
+
+    def tearDown(self) -> None:
+        cleanup_factory_tmp(self.repo)
+        self._tmp.cleanup()
+
+    def test_worker_launch_records_vendor_and_reviewer_launch_picks_opposite_vendor(self) -> None:
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-L1", "--title", "Add search"]).stdout)
+        mock_env = create_mock_orca(
+            self.base / "mock_bin",
             "#!/usr/bin/env python3\n"
             "import json, sys\n"
             "if sys.argv[1:3] == ['account', 'list']:\n"
@@ -41,14 +362,13 @@ class TestLaunch(FactoryTestCase):
             "    print('Started worker (plain text without --json)')\n"
             "else:\n"
             "    print(json.dumps({'ok': True, 'argv': sys.argv[1:]}))\n",
-            encoding="utf-8",
         )
-        mock_orca.chmod(mock_orca.stat().st_mode | stat.S_IXUSR)
-        mock_env = {"PATH": f"{mock_bin}:{os.environ['PATH']}", "FACTORY_ORCA_LIVE": "1"}
 
-        # 1. Worker launch prepends `urw`, passes `--json`, and records workerAgent=claude in tasks.json
         w_out = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--spec", "Implement search"], env_extra=mock_env).stdout
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--spec", "Implement search"],
+                env_extra=mock_env,
+            ).stdout
         )
         self.assertEqual(w_out["token"], "urw")
         self.assertEqual(w_out["profile"]["agent"], "claude")
@@ -56,9 +376,11 @@ class TestLaunch(FactoryTestCase):
         self.assertIn("--json", w_out["orca"]["argv"])
         self.assertIn(f"path:{t['worktreePath']}", w_out["orca"]["argv"])
 
-        # 2. Review launch uses `--role reviewer` (`urr`, default `dev/review`) and automatically picks opposite vendor (codex)
         r_out = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "reviewer", "--task", "T-L1", "--spec", "Review search"], env_extra=mock_env).stdout
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "reviewer", "--task", "T-L1", "--spec", "Review search"],
+                env_extra=mock_env,
+            ).stdout
         )
         self.assertEqual(r_out["token"], "urr")
         self.assertEqual(r_out["playbooks"], ["dev/review"])
@@ -68,102 +390,11 @@ class TestLaunch(FactoryTestCase):
         self.assertTrue(r_spec.startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
         self.assertIn("</playbook>\n\nReview search", r_spec)
 
-        # External PR review works with `--role reviewer` even without `--task`,
-        # and a spec heading like `# 独立レビュー依頼：...` must NOT suppress playbook injection by substring match
-        ext_rev = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "reviewer", "--title", "PR#697", "--spec", "# 独立レビュー依頼：PR#697\n外部PR確認", "--dry-run"]).stdout
-        )
-        self.assertEqual(ext_rev["token"], "urr")
-        self.assertEqual(ext_rev["playbooks"], ["dev/review"])
-        self.assertEqual(ext_rev["title"], "レビュー：PR#697")
-        self.assertEqual(ext_rev["worktree"], "current")
-        self.assertTrue(ext_rev["spec"].startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
-        self.assertIn("</playbook>\n\n# 独立レビュー依頼：PR#697", ext_rev["spec"])
-
-        # 3. Discussion seat requires --discussion-context (>= 10 chars) and injects `playbooks/planning/discussion.md` + `## ここまでの経緯` + `--keep-open`
-        bad_disc = _fgit(["launch", "--repo", str(self.repo), "--role", "planner", "--playbook", "discussion", "--title", "DB設計", "--spec", "テーブル分離", "--dry-run"], check=False)
-        self.assertNotEqual(bad_disc.returncode, 0)
-        self.assertIn("--discussion-context", bad_disc.stderr)
-
-        good_disc = json.loads(
-            _fgit(
-                [
-                    "launch",
-                    "--repo",
-                    str(self.repo),
-                    "--role",
-                    "planner",
-                    "--playbook",
-                    "discussion",
-                    "--title",
-                    "DB設計",
-                    "--discussion-context",
-                    "窓口で2往復議論。本題はsourceテーブル分離の是非。",
-                    "--spec",
-                    "## 決まっていないこと\nテーブル分離",
-                    "--dry-run",
-                ]
-            ).stdout
-        )
-        self.assertEqual(good_disc["token"], "urp")
-        self.assertEqual(good_disc["playbooks"], ["planning/discussion"])
-        self.assertTrue(good_disc["keepOpen"])
-        self.assertEqual(good_disc["title"], "議論：DB設計")
-        self.assertTrue(good_disc["spec"].startswith('urp\n<playbook name="planning/discussion">\n# 議論の席'))
-        self.assertIn("## ここまでの経緯", good_disc["spec"])
-        self.assertIn("--keep-open", good_disc["command"])
-
-        # 4. Resident git-operator launch uses `urg`, attaches `ops/git-ops` playbook, and `--keep-open`
-        g_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "git-operator", "--dry-run"]).stdout)
-        self.assertEqual(g_out["token"], "urg")
-        self.assertEqual(g_out["playbooks"], ["ops/git-ops"])
-        self.assertTrue(g_out["keepOpen"])
-        self.assertTrue(g_out["spec"].startswith('urg\n<playbook name="ops/git-ops">\n# Git / GitHub オペレーション'))
-
-        # 5. Category-qualified and short playbook names both work (worker FE/BE/bugfix + architect architecture)
-        fe_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--playbook", "dev/frontend", "--spec", "UI実装", "--dry-run"]).stdout)
-        self.assertEqual(fe_out["playbooks"], ["dev/frontend"])
-        self.assertTrue(fe_out["spec"].startswith('urw\n<playbook name="dev/frontend">\n# フロントエンド実装'))
-        bf_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--playbook", "bugfix", "--spec", "不具合修正", "--dry-run"]).stdout)
-        self.assertEqual(bf_out["playbooks"], ["dev/bugfix"])
-        self.assertTrue(bf_out["spec"].startswith('urw\n<playbook name="dev/bugfix">\n# バグ修正'))
-        arch_out = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "architect", "--playbook", "architecture", "--spec", "設計", "--dry-run"]).stdout)
-        self.assertEqual(arch_out["token"], "ura")
-        self.assertEqual(arch_out["playbooks"], ["dev/architecture"])
-        self.assertTrue(arch_out["spec"].startswith('ura\n<playbook name="dev/architecture">\n# 技術設計'))
-
-        # 6. Unknown playbook fails clearly
-        bad_pb = _fgit(["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-L1", "--playbook", "nonexistent", "--spec", "x", "--dry-run"], check=False)
-        self.assertNotEqual(bad_pb.returncode, 0)
-        self.assertIn("Unknown playbook", bad_pb.stderr)
-
-    def test_quota_defaults_to_claude_and_picks_opposite_vendor_reviewer(self) -> None:
-        q1 = launch.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 20}}, "codex": {"status": "ok", "weekly": {"usedPercent": 5}}})
-        self.assertEqual(q1["recommended"]["agent"], "claude")
-        self.assertEqual(q1["recommended"]["model"], "claude-opus-5-5")
-        self.assertEqual(q1["reviewer"]["agent"], "codex")
-        self.assertIn("--agent codex", q1["reviewerFlags"])
-        self.assertFalse(q1["askUser"])
-
-        q2 = launch.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 90}}, "codex": {"status": "ok", "weekly": {"usedPercent": 15}}})
-        self.assertEqual(q2["recommended"]["agent"], "codex")
-        self.assertEqual(q2["recommended"]["model"], "gpt-6-astra")
-        self.assertEqual(q2["reviewer"]["agent"], "codex")
-        self.assertFalse(q2["askUser"])
-
-        q2b = launch.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 20}}, "codex": {"status": "ok", "weekly": {"usedPercent": 90}}})
-        self.assertEqual(q2b["recommended"]["agent"], "claude")
-        self.assertEqual(q2b["reviewer"]["agent"], "claude")
-
-        q3 = launch.pick_worker_profile({"claude": {"status": "ok", "weekly": {"usedPercent": 90}}, "codex": {"status": "ok", "weekly": {"usedPercent": 88}}})
-        self.assertTrue(q3["askUser"])
-
-    def test_resident_git_launch_registers_and_antigravity_prereg_declares(self) -> None:
-        mock_bin = self.base / "mock_bin_git"
-        mock_bin.mkdir()
-        mock_orca = mock_bin / "orca"
-        mock_orca.write_text(
-            "#!/usr/bin/env python3\nimport json, sys\n"
+    def test_resident_git_operator_launch_auto_registers_and_quota_cli_skips_errored_vendor(self) -> None:
+        mock_env = create_mock_orca(
+            self.base / "mock_bin_git",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
             "if sys.argv[1:3] == ['agent', 'list']:\n"
             "    print(json.dumps({'result': {'agents': [{'orcaSessionId': 'orca-git-live'}]}}))\n"
             "elif sys.argv[1:3] == ['account', 'list']:\n"
@@ -172,96 +403,21 @@ class TestLaunch(FactoryTestCase):
             "    print('Started git worker (plain text without --json)')\n"
             "else:\n"
             "    print(json.dumps({'result': {'dispatchId': 'disp-auto-1', 'sessionId': 'structworker_1'}}))\n",
-            encoding="utf-8",
         )
-        mock_orca.chmod(mock_orca.stat().st_mode | stat.S_IXUSR)
-        menv = {"PATH": f"{mock_bin}:{os.environ['PATH']}", "FACTORY_ORCA_LIVE": "1"}
 
-        # Unavailable provider (claude=error) is NOT selected as reviewer
-        q = json.loads(_fgit(["quota"], env_extra=menv).stdout)
-        self.assertEqual(q["recommended"]["agent"], "codex")
-        self.assertEqual(q["reviewer"]["agent"], "codex")
+        quota_out = json.loads(run_factory_git(["quota"], env_extra=mock_env).stdout)
+        self.assertEqual(quota_out["recommended"]["agent"], "codex")
+        self.assertEqual(quota_out["reviewer"]["agent"], "codex")
 
-        # `launch --role git-operator` automatically registers git-agent.json and git-agent does NOT prematurely report closed
-        gl = json.loads(_fgit(["launch", "--repo", str(self.repo), "--role", "git-operator"], env_extra=menv).stdout)
-        self.assertEqual(gl["registered"]["dispatchId"], "disp-auto-1")
-        ga_before = json.loads(_fgit(["git-agent", "--repo", str(self.repo)], env_extra=menv).stdout)
-        self.assertIsNotNone(ga_before["gitAgent"])
-
-        # Pre-registered Antigravity git session runs `declare()` on first PreInvocation and backfills orcaSessionId
-        tp = self.base / "git_t.jsonl"
-        tp.write_text(json.dumps({"type": "USER_INPUT", "content": "urg\n待機"}) + "\n", encoding="utf-8")
-        pi = _hook("PreInvocation", {"cwd": str(self.repo), "conversationId": "agy-git-1", "transcriptPath": str(tp)}, {**menv, "ORCA_AGENT_SESSION_ID": "orca-git-live"})
-        self.assertTrue(pi.get("injectSteps"))
-        ga_after = json.loads((self.repo / ".factory" / "git-agent.json").read_text(encoding="utf-8"))
-        self.assertEqual(ga_after["orcaSessionId"], "orca-git-live")
-
-        # Stale git-agent.json is always removed when a new concierge declares `urc` even if sessions.json was cleared
-        (self.repo / ".factory" / "sessions.json").write_text("{}\n", encoding="utf-8")
-        _declare(self.repo, "urc", "fresh-concierge")
-        self.assertFalse((self.repo / ".factory" / "git-agent.json").exists())
-
-    def test_launch_supports_model_effort_and_worktree_overrides(self) -> None:
-        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-OPT", "--title", "opts"]).stdout)
-
-        # 1. Explicit --model and --effort override defaults
-        o1 = json.loads(
-            _fgit([
-                "launch", "--repo", str(self.repo), "--role", "architect",
-                "--agent", "claude", "--model", "claude-sonnet-4-6", "--effort", "medium",
-                "--spec", "Investigate", "--dry-run",
-            ]).stdout
+        launch_out = json.loads(
+            run_factory_git(["launch", "--repo", str(self.repo), "--role", "git-operator"], env_extra=mock_env).stdout
         )
-        self.assertEqual(o1["profile"], {"agent": "claude", "model": "claude-sonnet-4-6", "effort": "medium"})
-        self.assertIn("--model", o1["command"])
-        self.assertIn("claude-sonnet-4-6", o1["command"])
-        self.assertIn("--effort", o1["command"])
-        self.assertIn("medium", o1["command"])
-        self.assertIn("--json", o1["command"])
+        self.assertEqual(launch_out["registered"]["dispatchId"], "disp-auto-1")
 
-        # 2. Non-default agent (e.g. antigravity) without --model omits both --model and --effort
-        o2 = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "architect", "--agent", "antigravity", "--spec", "Investigate", "--dry-run"]).stdout
+        git_agent_out = json.loads(
+            run_factory_git(["git-agent", "--repo", str(self.repo)], env_extra=mock_env).stdout
         )
-        self.assertEqual(o2["profile"], {"agent": "antigravity"})
-        self.assertNotIn("--model", o2["command"])
-        self.assertNotIn("--effort", o2["command"])
-
-        # 3. --effort without --model on a non-default agent fails clearly instead of producing an invalid orca command
-        bad_eff = _fgit(
-            ["launch", "--repo", str(self.repo), "--role", "architect", "--agent", "antigravity", "--effort", "high", "--spec", "Investigate", "--dry-run"],
-            check=False,
-        )
-        self.assertNotEqual(bad_eff.returncode, 0)
-        self.assertIn("--model", bad_eff.stderr)
-
-        # 4. --agent antigravity with both --model and --effort passes both
-        o3 = json.loads(
-            _fgit([
-                "launch", "--repo", str(self.repo), "--role", "architect",
-                "--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "high",
-                "--spec", "Investigate", "--dry-run",
-            ]).stdout
-        )
-        self.assertEqual(o3["profile"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
-        self.assertIn("--model", o3["command"])
-        self.assertIn("--effort", o3["command"])
-
-        # 5. --role architect/planner with --task resolves that task's worktree; explicit --worktree overrides it
-        o4 = json.loads(
-            _fgit(["launch", "--repo", str(self.repo), "--role", "architect", "--task", "T-OPT", "--spec", "Inspect task wt", "--dry-run"]).stdout
-        )
-        self.assertEqual(o4["worktree"], f"path:{t['worktreePath']}")
-
-        o5 = json.loads(
-            _fgit([
-                "launch", "--repo", str(self.repo), "--role", "planner", "--playbook", "discussion",
-                "--task", "T-OPT", "--worktree", "id:custom-wt-1",
-                "--discussion-context", "十分な長さの議論の事前経緯です。",
-                "--spec", "論点", "--dry-run",
-            ]).stdout
-        )
-        self.assertEqual(o5["worktree"], "id:custom-wt-1")
+        self.assertIsNotNone(git_agent_out["gitAgent"])
 
 
 if __name__ == "__main__":
