@@ -1445,6 +1445,82 @@ class TestSoftwareFactory(unittest.TestCase):
             "allow",
         )
 
+    def test_readonly_git_remote_gh_api_and_orca_task_update_note(self) -> None:
+        _declare(self.repo, "urc", CONCIERGE)
+        t = json.loads(_fgit(["start", "--repo", str(self.repo), "--task", "T-RO", "--title", "Readonly"]).stdout)
+        wt = Path(t["worktreePath"])
+        _declare(wt, "urw", WORKER)
+        _declare(self.repo, "urr", SIDE)
+
+        # Read-only `git remote` allowed; write subcommands still blocked
+        for cmd in (
+            "git remote",
+            "git remote -v",
+            "git remote --verbose",
+            "git remote get-url origin",
+            "git remote get-url --all origin",
+            "git remote show -n origin",
+        ):
+            r = _hook("PreToolUse", {"cwd": str(wt), "session_id": WORKER, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+            self.assertEqual(r["decision"], "allow", f"should allow read-only git remote: {cmd!r}")
+
+        for cmd in (
+            "git remote add upstream https://example.com/repo.git",
+            "git remote set-url origin https://example.com/repo.git",
+            "git remote remove origin",
+            "git remote -v add upstream https://example.com/repo.git",
+            "git remote prune origin",
+        ):
+            r = _hook("PreToolUse", {"cwd": str(wt), "session_id": WORKER, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+            self.assertEqual(r["decision"], "deny", f"should deny write git remote: {cmd!r}")
+
+        # Read-only `gh api` (GET/HEAD) allowed; POST/PATCH/DELETE, implicit POST via -f/-F/--input, and graphql blocked
+        for cmd in (
+            "gh api repos/org/repo/pulls/1/comments",
+            "gh api repos/org/repo/issues/1/comments --paginate --jq '.[].body'",
+            "gh api -X GET search/issues -f q='repo:org/repo is:open'",
+            "gh api --method=HEAD repos/org/repo",
+            "gh api -H 'Accept: application/vnd.github.v3.raw+json' repos/org/repo/contents/README.md",
+        ):
+            r = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+            self.assertEqual(r["decision"], "allow", f"should allow read-only gh api: {cmd!r}")
+
+        for cmd in (
+            "gh api repos/org/repo/issues/1/comments -f body='hi'",
+            "gh api repos/org/repo/issues/1/comments -F body='hi'",
+            "gh api -X POST repos/org/repo/issues",
+            "gh api --method=DELETE repos/org/repo/issues/comments/1",
+            "gh api -X PATCH repos/org/repo/pulls/1 -f title='x'",
+            "gh api repos/org/repo/rulesets --input body.json",
+            "gh api -X GET repos/org/repo/rulesets --input body.json",
+            "gh api graphql -f query='query { viewer { login } }'",
+            "gh api -X GET graphql",
+            "gh api",
+        ):
+            r = _hook("PreToolUse", {"cwd": str(self.repo), "session_id": SIDE, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+            self.assertEqual(r["decision"], "deny", f"should deny non-readonly gh api: {cmd!r}")
+
+        # `orca orchestration task-update`: passive `--note`/`--note-file` only; `--id`/`--status`/`--result`/`--run` stay blocked
+        for cmd in (
+            'orca orchestration task-update --from orca_session_id:abc --note "running tests"',
+            'orca orchestration task-update --note="done step 1" --json',
+            "orca orchestration task-update --note-file /tmp/note.txt",
+        ):
+            r = _hook("PreToolUse", {"cwd": str(wt), "session_id": WORKER, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+            self.assertEqual(r["decision"], "allow", f"should allow worker task-update --note: {cmd!r}")
+
+        for cmd in (
+            "orca orchestration task-update --id task_1 --status completed",
+            'orca orchestration task-update --id task_1 --note "spoof"',
+            'orca orchestration task-update --status failed --note "bad"',
+            'orca orchestration task-update --status=completed --note="bad"',
+            'orca orchestration task-update --result cancelled --note "bad"',
+            'orca orchestration task-update --run run_1 --note "bad"',
+            "orca orchestration task-update --from orca_session_id:abc",
+        ):
+            r = _hook("PreToolUse", {"cwd": str(wt), "session_id": WORKER, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+            self.assertEqual(r["decision"], "deny", f"should deny mutating task-update for worker: {cmd!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -721,6 +721,121 @@ def _is_git_branch_readonly(rest: list[str]) -> bool:
     return True
 
 
+GIT_REMOTE_READONLY_SUBCMDS = frozenset({"get-url", "show"})
+GH_API_READONLY_VAL_FLAGS = frozenset({"--cache", "-H", "--header", "--hostname", "-q", "--jq", "-p", "--preview", "-t", "--template"})
+GH_API_READONLY_BOOL_FLAGS = frozenset({"--allow-escape-sequences", "-i", "--include", "--paginate", "--silent", "--slurp", "--verbose", "-h", "--help"})
+GH_API_FIELD_FLAGS = frozenset({"-f", "--raw-field", "-F", "--field"})
+ORCA_TASK_UPDATE_NOTE_VAL_FLAGS = frozenset(
+    {"--note", "--note-file", "--from", "--dispatch-capability", "--retry-request", "--environment", "--pairing-code"}
+)
+ORCA_TASK_UPDATE_NOTE_BOOL_FLAGS = frozenset({"--json", "--full", "--help"})
+
+
+def _is_git_remote_readonly(rest: list[str]) -> bool:
+    i = 0
+    while i < len(rest) and rest[i] in ("-v", "--verbose"):
+        i += 1
+    if i >= len(rest):
+        return True
+    return rest[i] in GIT_REMOTE_READONLY_SUBCMDS
+
+
+def _is_gh_api_readonly(rest: list[str]) -> bool:
+    if not rest:
+        return False
+    explicit_method: Optional[str] = None
+    has_fields = False
+    endpoints: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        t = rest[i]
+        if t == "--":
+            endpoints.extend(rest[i + 1 :])
+            break
+        if t in ("-X", "--method"):
+            if i + 1 >= n:
+                return False
+            explicit_method = rest[i + 1].upper()
+            i += 2
+            continue
+        if t.startswith("--method="):
+            explicit_method = t.split("=", 1)[1].upper()
+            i += 1
+            continue
+        if t.startswith("-X") and len(t) > 2:
+            explicit_method = t[2:].upper()
+            i += 1
+            continue
+        if t == "--input" or t.startswith("--input="):
+            return False
+        if t in GH_API_FIELD_FLAGS:
+            if i + 1 >= n:
+                return False
+            has_fields = True
+            i += 2
+            continue
+        if any(t.startswith(f + "=") for f in ("--raw-field", "--field")) or (
+            (t.startswith("-f") or t.startswith("-F")) and len(t) > 2
+        ):
+            has_fields = True
+            i += 1
+            continue
+        if t in GH_API_READONLY_VAL_FLAGS:
+            if i + 1 >= n:
+                return False
+            i += 2
+            continue
+        if "=" in t and t.split("=", 1)[0] in GH_API_READONLY_VAL_FLAGS:
+            i += 1
+            continue
+        if any(t.startswith(sf) and len(t) > 2 for sf in ("-H", "-q", "-p", "-t")):
+            i += 1
+            continue
+        if t in GH_API_READONLY_BOOL_FLAGS or ("=" in t and t.split("=", 1)[0] in GH_API_READONLY_BOOL_FLAGS):
+            i += 1
+            continue
+        if t.startswith("-"):
+            return False
+        endpoints.append(t)
+        i += 1
+    if not endpoints:
+        return False
+    if any(ep.strip("/").lower() == "graphql" for ep in endpoints):
+        return False
+    if explicit_method is not None:
+        return explicit_method in ("GET", "HEAD")
+    return not has_fields
+
+
+def _is_orca_task_update_note_only(rest: list[str]) -> bool:
+    has_note = False
+    i = 0
+    n = len(rest)
+    while i < n:
+        t = rest[i]
+        if t in ORCA_TASK_UPDATE_NOTE_VAL_FLAGS:
+            if i + 1 >= n:
+                return False
+            if t in ("--note", "--note-file"):
+                has_note = True
+            i += 2
+            continue
+        if "=" in t:
+            opt = t.split("=", 1)[0]
+            if opt in ORCA_TASK_UPDATE_NOTE_VAL_FLAGS:
+                if opt in ("--note", "--note-file"):
+                    has_note = True
+                i += 1
+                continue
+            return False
+        if t in ORCA_TASK_UPDATE_NOTE_BOOL_FLAGS:
+            i += 1
+            continue
+        return False
+    return has_note
+
+
 def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
     if not sub:
         return True
@@ -730,6 +845,8 @@ def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
         return True
     if sub == "branch":
         return _is_git_branch_readonly(rest)
+    if sub == "remote":
+        return _is_git_remote_readonly(rest)
     return False
 
 
@@ -893,7 +1010,8 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
             if exe == "gh":
                 s1 = toks[1] if len(toks) > 1 else ""
                 pair = f"{s1} {toks[2]}".strip() if len(toks) > 2 else s1
-                if s1 not in GH_READONLY and pair not in GH_READONLY and not can_git_write:
+                is_gh_ro = s1 in GH_READONLY or pair in GH_READONLY or (s1 == "api" and _is_gh_api_readonly(toks[2:]))
+                if not is_gh_ro and not can_git_write:
                     return (
                         "GIT-GATE",
                         f"[GIT-GATE:{label}] `gh {pair}` is restricted to the resident git-operator session (ROLE=git-operator). "
@@ -921,7 +1039,10 @@ def _check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
             if exe in ("orca", "orca-dev"):
                 sub = toks[1] if len(toks) > 1 else ""
                 sub2 = toks[2] if len(toks) > 2 else ""
-                is_report = sub == "orchestration" and sub2 in ORCA_ORCH_REPORT_SUBCMDS
+                is_report = sub == "orchestration" and (
+                    sub2 in ORCA_ORCH_REPORT_SUBCMDS
+                    or (sub2 == "task-update" and _is_orca_task_update_note_only(toks[3:]))
+                )
                 if sub in ORCA_SPAWN_SUBCMDS and not is_report and not can_orca_spawn:
                     cmd_label = f"orca {sub} {sub2}".strip()
                     return (
