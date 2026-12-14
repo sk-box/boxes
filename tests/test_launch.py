@@ -338,6 +338,30 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 )
         self.assertIn("--model", str(bad_effort.exception))
 
+    def test_git_operator_defaults_to_medium_effort_while_judgment_roles_stay_high(self) -> None:
+        with clean_factory_env():
+            git_default = launch.launch_session(self.repo, role="git-operator", dry_run=True)
+            git_codex = launch.launch_session(self.repo, role="git-operator", agent="codex", dry_run=True)
+            git_override = launch.launch_session(self.repo, role="git-operator", effort="high", dry_run=True)
+            git_no_model = launch.launch_session(self.repo, role="git-operator", agent="antigravity", dry_run=True)
+            judgment_launches = [
+                ("planner", launch.launch_session(self.repo, role="planner", spec_text="起票", dry_run=True)),
+                ("architect", launch.launch_session(self.repo, role="architect", spec_text="設計", dry_run=True)),
+                ("designer", launch.launch_session(self.repo, role="designer", task_id="T-L1", spec_text="画面", dry_run=True)),
+                ("worker", launch.launch_session(self.repo, role="worker", task_id="T-L1", spec_text="実装", dry_run=True)),
+                ("reviewer", launch.launch_session(self.repo, role="reviewer", task_id="T-L1", spec_text="確認", dry_run=True)),
+            ]
+
+        self.assertEqual(git_default["profile"]["effort"], "medium")
+        self.assertEqual(git_codex["profile"]["effort"], "medium")
+        self.assertEqual(git_override["profile"]["effort"], "high")
+        self.assertEqual(git_no_model["profile"], {"agent": "antigravity"})
+        self.assertNotIn("--effort", git_no_model["command"])
+
+        for role_name, out in judgment_launches:
+            with self.subTest(role=role_name):
+                self.assertEqual(out["profile"]["effort"], "high")
+
 
 class LaunchCliIntegrationTests(unittest.TestCase):
     """End-to-end `factory-git launch`, `quota`, and `git-agent` CLI behavior against a mock `orca` binary."""
