@@ -124,6 +124,7 @@ blueprint:
         worktree が未作成なら git-operator で作成し、
         factory-git launch --repo <repo> --role worker --playbook dev/frontend|dev/backend|dev/bugfix
         --task <id> --spec-file <path>
+        （元 Issue の完了条件・Non-Goals・確定デザイン／技術設計（あれば）・対象テスト／checks コマンドを渡し、未確定の仮説や議論ログ・細かい実装手順の押し付けは入れない）
       outputs: worktree 上の実装・対象自動テスト・factory.json チェック通過
       to:
         - stage: finish
@@ -136,7 +137,7 @@ blueprint:
       playbook: dev/review
       invoke: >-
         factory-git launch --repo <repo> --role reviewer --task <id> --spec-file <path>
-        （元 Issue の完了条件・確定デザイン（あれば）・技術設計 active/<task>/report.md（あれば）・実装 spec・出力先 active/<task>/review.md を渡す）
+        （元 Issue の完了条件・確定デザイン（あれば）・技術設計 active/<task>/report.md（あれば）・実装 spec・出力先 active/<task>/review.md だけを渡し、worker の完了報告や前回周回の review.md 全文は渡さない）
       outputs: active/<task>/review.md
       to:
         - stage: bugfix
@@ -149,7 +150,8 @@ blueprint:
       playbook: dev/bugfix
       invoke: >-
         factory-git launch --repo <repo> --role worker --playbook dev/bugfix
-        --task <id> --spec-file <path>（再現テスト先行で P0/P1 を修正）
+        --task <id> --spec-file <path>
+        （直近 1 回分の P0/P1 の再現事実（該当箇所・再現コマンド・実出力・本来の挙動）だけを渡し、P2・Dropped・修正案の推測・古い周回の履歴は渡さない。再現テスト先行で修正）
       outputs: 修正済みコードと回帰テスト通過
       to: review
 
