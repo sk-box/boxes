@@ -25,6 +25,9 @@ DEFAULT_AGENT_PROFILES: dict[str, dict[str, str]] = {
     "claude": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
     "codex": {"agent": "codex", "model": "gpt-6-astra", "effort": "high"},
 }
+ROLE_DEFAULT_EFFORT: dict[str, str] = {
+    "git-operator": "medium",
+}
 QUOTA_SWITCH_THRESHOLD = 85
 
 LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
@@ -167,6 +170,7 @@ def pick_worker_profile(
 
 
 def _resolve_profile(
+    role: str,
     prefer_reviewer: bool,
     agent_override: Optional[str],
     model_override: Optional[str],
@@ -189,6 +193,8 @@ def _resolve_profile(
         if not prof.get("model"):
             raise SystemExit("`--effort` requires `--model` (or an agent with a default model).")
         prof["effort"] = effort_override
+    elif prof.get("model") and role in ROLE_DEFAULT_EFFORT:
+        prof["effort"] = ROLE_DEFAULT_EFFORT[role]
     return prof
 
 
@@ -306,7 +312,7 @@ def launch_session(
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
 
     final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context)
-    prof = _resolve_profile(is_review, agent, model, effort, task_rec)
+    prof = _resolve_profile(role, is_review, agent, model, effort, task_rec)
 
     if role == "git-operator":
         effective_title = title or f"Git 常駐 {repo.name}"
