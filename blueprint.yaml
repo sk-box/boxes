@@ -120,7 +120,7 @@ blueprint:
         worktree が未作成なら git-operator で作成し、
         factory-git launch --repo <repo> --role worker --playbook dev/frontend|dev/backend|dev/bugfix
         --task <id> --spec-file <path>
-      outputs: worktree 上の実装と factory.json チェック通過
+      outputs: worktree 上の実装・対象自動テスト・factory.json チェック通過
       to:
         - stage: finish
           when: 文言・プロンプトのみの変更
@@ -153,6 +153,7 @@ blueprint:
       role: git-operator
       playbook: ops/git-ops
       invoke: >-
+        リポ固有の重い全体ゲート（全テスト・統合テスト・フルビルド・常設 E2E 等）がある場合はこの段階で 1 回だけ通してから、
         git-operator へ factory-git finish を依頼する。
         PR 経路のタスクは planner または architect で active/<task>/draft.md に PR 本文を用意しておく
       outputs: コミット済みブランチ（および PR 経路時は active/<task>/draft.md）
@@ -160,7 +161,7 @@ blueprint:
         delivery_confirm:
           prompt: >-
             ユーザーへ結果報告とマージ／PR 公開の承認確認を行う
-            （UI・見た目・配置が変わるタスクは実画面や UI カタログを先に開いて見せる）
+            （自動テスト・常設ブラウザテスト・独立レビュー通過を根拠にし、人間確認のために実画面提示で止めない。画面確認を求められたときだけ開く）
       to: close
 
     close:
