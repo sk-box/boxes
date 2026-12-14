@@ -28,7 +28,7 @@ Role（人＝独立セッション・責任・権限境界） × Playbook（手�
 - `blueprint.yaml` — 工場の工程図（`stages`・呼び出し方・`gates`・`to`/`when` の遷移条件）
 - `conventions/` — 全 Role 共通の規約（`reply.md`）
 - `references/` — 繰り返し参照する外部ガイド・一次仕様の原典（`README.md` に一覧と昇格基準）
-- `factory/` — 設計判断ごとの 6 モジュール（`layout.py` / `agents.py` / `sessions.py` / `tasks.py` / `launch.py` / `policy.py`）
+- `factory/` — 設計判断ごとの 6 モジュール（`layout.py` / `agents.py` / `sessions.py` / `tasks.py` / `launch.py` / `policy/`）
 - `harness/hook.py` / `git_ops/factory_git.py` — 薄い CLI エントリポイント（`bin/factory-{hook,git}` から実行）
 
 ## 使い方
