@@ -24,7 +24,7 @@ Role（人＝独立セッション・責任・権限境界） × Playbook（手�
   - `planning/`：`task-breakdown.md` / `issue.md` / `discussion.md`
   - `design/`：`ui-design.md`
   - `dev/`：`architecture.md` / `frontend.md` / `backend.md` / `bugfix.md` / `review.md`
-  - `ops/`：`git-ops.md` / `session-dispatch.md`
+  - `ops/`：`concierge.md` / `git-ops.md`
 - `blueprint.yaml` — 工場の工程図（`stages`・呼び出し方・`gates`・`to`/`when` の遷移条件）
 - `conventions/` — 全 Role 共通の規約（`reply.md`）
 - `references/` — 繰り返し参照する外部ガイド・一次仕様の原典（`README.md` に一覧と昇格基準）

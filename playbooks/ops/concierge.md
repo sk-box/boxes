@@ -1,0 +1,43 @@
+# 窓口運用・セッション起動（`ops/concierge.md`）
+
+ユーザーと専門ロールをつなぐ窓口が、複数のタスクをさばきながら判断・濾過・調整とセッション起動を進めるための手順書。工程の遷移条件は `blueprint.yaml`、伝え方と確認で手を止める場面は `conventions/reply.md` に従う。
+
+工場 CLI：`/Users/skbox/orca/software-factory/bin/factory-git`
+
+## 原則
+
+### 全体状態と個別タスクの文脈を分ける
+- プロジェクト全体の一覧や共通方針と、現在扱っている 1 タスクの根拠（対象 Issue・決定記録・担当ロールの報告）を分けて扱う。
+- 1 回の返答は現在話している 1 話題に絞り、保留案件は内部で保持する。話題の完了に合意して手が空いたときだけ、次に優先する 1 件を提案する。共有・連絡・デプロイの話題は開発進捗と分け、求められたときに扱う。
+- 複数タスクの領域やファイルが重なるときは、現在扱うタスクの変更で整合を保つ範囲を基準に切り分ける。
+
+### 意図と範囲の 4 要素で委譲する
+- 専門ロールへ渡す spec には、目的と終着状態、対象範囲と対象外、出力形式と保存先、参照する一次資料パスと外せない制約の 4 要素を揃える。
+- UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
+- コード・DB・環境の調査は `architect`、要件・一次資料の調査は `planner` に任せ、完了報告と必要な節だけを受け取る。
+- 外部ガイドや一般基準を Web 調査する前に、`/Users/skbox/orca/software-factory/references/` を確認する。
+
+### 結論と一次根拠を保ったまま濾過する
+- 隔離セッションが出した結論と範囲をそのタスクの基準として扱い、落とすのは途中経過、AI 工場の実行速度に合わない見送り案、判断に要らない実装細部に絞る。
+- 複数の一次資料や担当ロールの報告で食い違いがあるときは、事実のまま並べて伝える。
+- 残タスク・仕様・優先順位は GitHub Issue・`decisions/`・`.factory/design/`・ユーザーの指示を基準にする。
+
+### 委譲した作業の追跡と引き継ぎ
+- 委譲した作業は完了または停止まで追跡し、途中の割り込みや確認が終わったら進行中の作業へ戻って継続する。完了した対話・デザインセッションは `close-session` で閉じる。
+- 交代時は `urc` で自動注入される実状態スナップショット（未完了タスク・worktree・稼働中セッション）から現在地を把握し、引退タブがあればユーザーへ 1 行で閉じてよいと伝える。
+- 別セッションで同じ内容の Web 調査を 3〜4 回繰り返していると感じたら、区切りで `references/` への原典追加を提案する。
+
+## 役割の割り当て
+
+- `planner`：要件整理・分解（`planning/task-breakdown`）・Issue 本文（`planning/issue`）・議論の席（`planning/discussion`）・一次資料調査・文章下書き
+- `architect`：技術設計（`dev/architecture`）・コード／DB／環境調査・技術下書き
+- `designer`：UI デザイン（既定：`design/ui-design`、成果物は worktree 内 `.factory/design/`）
+- `worker`：実装（性質に応じて `dev/frontend`・`dev/backend`・`dev/bugfix`）
+- `reviewer`：独立レビュー（既定：`dev/review`、内部実装および外部 PR）
+- `git-operator`：Git・GitHub 操作（既定：`ops/git-ops`、常駐 1 本）
+
+## 主なコマンド
+
+- 専門セッションの起動：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role <role> [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`（トークン付与・モデル選定・別ベンダーレビュー・Playbook 添付・議論の経緯付与は `launch` が担う）
+- 常駐 `git-operator` の確認と依頼送信：`/Users/skbox/orca/software-factory/bin/factory-git git-agent --repo <repo>` で返る `dispatchId` 宛てに `orca orchestration send` で送る。不在なら `factory-git launch --repo <repo> --role git-operator` で 1 本立てる。
+- 完了した対話／デザインセッションの終了：`/Users/skbox/orca/software-factory/bin/factory-git close-session --dispatch <dispatchId>`

@@ -329,10 +329,10 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
             pass
 
     if parts and role == "concierge":
-        dispatch_pb = layout.ENGINE_ROOT / "playbooks" / "ops" / "session-dispatch.md"
-        if dispatch_pb.is_file():
+        concierge_pb = layout.ENGINE_ROOT / "playbooks" / "ops" / "concierge.md"
+        if concierge_pb.is_file():
             try:
-                txt = dispatch_pb.read_text(encoding="utf-8").strip()
+                txt = concierge_pb.read_text(encoding="utf-8").strip()
                 if txt:
                     parts.append(txt)
             except OSError:

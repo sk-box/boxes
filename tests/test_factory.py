@@ -595,7 +595,7 @@ class TestSoftwareFactory(unittest.TestCase):
         self.assertIn(CONCIERGE, ctx_text)
         self.assertIn("old-git", ctx_text)
         self.assertNotIn("handoff.md", ctx_text)
-        self.assertIn("# セッション割り当て・起動（`ops/session-dispatch.md`）", ctx_text)
+        self.assertIn("# 窓口運用・セッション起動（`ops/concierge.md`）", ctx_text)
         self.assertIn("## 工程ブループリント（`blueprint.yaml`）", ctx_text)
 
         # Verify blueprint.yaml stage/role/playbook references stay consistent
