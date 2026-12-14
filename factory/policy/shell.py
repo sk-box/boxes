@@ -96,9 +96,9 @@ ORCA_TASK_UPDATE_NOTE_VAL_FLAGS = frozenset(
 )
 ORCA_TASK_UPDATE_NOTE_BOOL_FLAGS = frozenset({"--json", "--full", "--help"})
 
-FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "git-agent"})
+FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "git-agent", "sandbox list"})
 FGIT_ORCH_SUBCMDS = frozenset({"launch", "close-session", "register-session"})
-FGIT_GIT_WRITE_SUBCMDS = frozenset({"init", "start", "finish", "close"})
+FGIT_GIT_WRITE_SUBCMDS = frozenset({"init", "start", "finish", "close", "sandbox create", "sandbox rm", "sandbox prune"})
 
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
 SEGMENT_SEPS = frozenset({"&&", "||", ";", "|", "|&", "&", "(", ")", "\n"})
@@ -450,11 +450,17 @@ def _push_targets_protected(rest: list[str], git_c: Optional[str], ctx: PolicyCo
 
 def _factory_git_subcmd(toks: list[str]) -> Optional[str]:
     exe = os.path.basename(toks[0])
+    idx: Optional[int] = None
     if exe == "factory-git":
-        return toks[1] if len(toks) > 1 else ""
-    if exe.startswith("python") and len(toks) >= 2 and os.path.basename(toks[1]) == "factory_git.py":
-        return toks[2] if len(toks) > 2 else ""
-    return None
+        idx = 1
+    elif exe.startswith("python") and len(toks) >= 2 and os.path.basename(toks[1]) == "factory_git.py":
+        idx = 2
+    if idx is None:
+        return None
+    sub = toks[idx] if len(toks) > idx else ""
+    if sub == "sandbox" and len(toks) > idx + 1:
+        return f"sandbox {toks[idx + 1]}"
+    return sub
 
 
 def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:

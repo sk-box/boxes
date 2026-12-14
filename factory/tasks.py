@@ -1,10 +1,11 @@
-"""Task lifecycle and `.factory/tasks.json` persistence.
+"""Task lifecycle, disposable sandboxes, and `.factory/{tasks,sandboxes}.json` persistence.
 
 Hides:
-- `tasks.json` file location, schema, and status strings
+- `tasks.json` and `sandboxes.json` file locations, schemas, and status strings
 - Worktree creation and teardown (local git vs Orca)
 - Deterministic check execution and branch commits
 - Unified task closing (`merged-local` | `merged-pr` | `discarded`) with lossless branch safety check
+- Disposable sandbox worktree creation (with optional uncommitted-change transfer) and immediate teardown
 """
 
 from __future__ import annotations
@@ -15,12 +16,15 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from factory import agents, layout
 
 CLOSED_STATUSES = frozenset({"merged", "discarded"})
+SANDBOX_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SANDBOX_TRANSFER_EXCLUDED_DIRS = frozenset({".git", ".factory", "node_modules"})
 
 
 def _now() -> str:
@@ -449,3 +453,275 @@ def close_task(
         "docsCleaned": docs_cleaned,
         **({"discarded": would_lose} if would_lose else {}),
     }
+
+
+def _sandboxes_file(repo: Path) -> Path:
+    return layout.state_file(repo, "sandboxes.json")
+
+
+def load_sandboxes(repo: Path) -> dict[str, dict[str, Any]]:
+    raw = layout.load_dict(_sandboxes_file(repo))
+    return {k: v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def save_sandboxes(repo: Path, sandboxes: dict[str, dict[str, Any]]) -> None:
+    layout.save_json(_sandboxes_file(repo), sandboxes)
+
+
+def sandbox_paths(repo: Path) -> tuple[Path, ...]:
+    """Return resolved worktree paths of all registered sandboxes for `repo`."""
+    out: list[Path] = []
+    for rec in load_sandboxes(repo).values():
+        p = rec.get("worktreePath")
+        if isinstance(p, str) and p.strip():
+            out.append(Path(os.path.realpath(p)))
+    return tuple(out)
+
+
+def _is_sandbox_transfer_excluded(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    if not norm:
+        return True
+    parts = Path(norm).parts
+    if any(part in SANDBOX_TRANSFER_EXCLUDED_DIRS for part in parts):
+        return True
+    for p in (*layout.FINISH_UNSTAGE_PATHS, *layout.PROTECTED_PATHS):
+        p_norm = p.strip("/")
+        if norm == p_norm or norm.startswith(p_norm + "/"):
+            return True
+    return False
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _copy_path(src: Path, dst: Path, dst_root: Path) -> None:
+    if src.is_dir() and not src.is_symlink():
+        return
+    cur = dst_root
+    for part in dst.relative_to(dst_root).parts[:-1]:
+        cur = cur / part
+        if cur.is_file() or cur.is_symlink():
+            cur.unlink()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _remove_path(dst)
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst)
+
+
+def _copy_uncommitted_changes(src_wt: Path, dst_wt: Path) -> None:
+    """Copy tracked modifications/deletions and non-ignored untracked files from `src_wt` to `dst_wt`."""
+    diff_res = _run(["git", "diff", "--name-status", "--no-renames", "-z", "HEAD"], cwd=src_wt, check=False)
+    raw_parts = diff_res.stdout.split("\0")
+    if raw_parts and raw_parts[-1] == "":
+        raw_parts.pop()
+    i = 0
+    while i + 1 < len(raw_parts):
+        status = raw_parts[i]
+        rel = raw_parts[i + 1]
+        i += 2
+        if _is_sandbox_transfer_excluded(rel):
+            continue
+        src = src_wt / rel
+        dst = dst_wt / rel
+        if status == "D" or not (src.exists() or src.is_symlink()):
+            _remove_path(dst)
+        else:
+            _copy_path(src, dst, dst_wt)
+
+    untracked_res = _run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=src_wt, check=False)
+    for rel in untracked_res.stdout.split("\0"):
+        if not rel or _is_sandbox_transfer_excluded(rel):
+            continue
+        src = src_wt / rel
+        dst = dst_wt / rel
+        if src.exists() or src.is_symlink():
+            _copy_path(src, dst, dst_wt)
+
+
+def create_sandbox(
+    repo: Path,
+    name: Optional[str] = None,
+    task_id: Optional[str] = None,
+    ref: Optional[str] = None,
+    mode: str = "local",
+) -> dict[str, Any]:
+    """Create a disposable verification sandbox worktree recorded in `.factory/sandboxes.json`."""
+    if task_id and ref:
+        raise SystemExit("`--task` and `--ref` are mutually exclusive.")
+
+    repo = repo.resolve()
+    cfg = layout.load_config(repo)
+    sandboxes = load_sandboxes(repo)
+
+    if name is not None:
+        sb_name = name.strip()
+        if not SANDBOX_NAME_RE.match(sb_name) or ".." in sb_name:
+            raise SystemExit(f"Invalid sandbox name: {name!r}")
+        if sb_name in sandboxes:
+            raise SystemExit(f"Sandbox already exists: {sb_name}")
+    else:
+        hint = _slug(task_id) if task_id else (_slug(ref) if ref else "")
+        while True:
+            cand = f"{hint}-{uuid.uuid4().hex[:6]}" if hint else uuid.uuid4().hex[:8]
+            if cand not in sandboxes:
+                sb_name = cand
+                break
+
+    src_wt: Optional[Path] = None
+    source_task: Optional[str] = None
+    source_ref: Optional[str] = None
+
+    if task_id:
+        task_rec = load_tasks(repo).get(task_id)
+        if not task_rec:
+            raise SystemExit(f"Unknown task: {task_id}")
+        src_wt = Path(task_rec["worktreePath"]).resolve()
+        if not src_wt.is_dir():
+            raise SystemExit(f"Task worktree not found: {src_wt}")
+        head_res = _run(["git", "rev-parse", "HEAD"], cwd=src_wt, check=False)
+        if head_res.returncode != 0 or not head_res.stdout.strip():
+            raise SystemExit(f"Could not resolve HEAD in task worktree: {src_wt}")
+        base_ref = head_res.stdout.strip()
+        source_task = task_id
+        source_ref = base_ref
+    elif ref:
+        base_ref = ref
+        source_ref = ref
+    else:
+        base_ref = str(cfg.get("defaultBranch") or "HEAD")
+        source_ref = base_ref
+
+    sb_id = _slug(sb_name)
+    wt_name = f"sandbox-{sb_id}"
+    wt_path = (repo.parent / f"{repo.name}-worktrees" / wt_name).resolve()
+    branch: Optional[str] = None
+    orca_wt_id: Optional[str] = None
+
+    if mode == "orca":
+        orca_bin = shutil.which("orca")
+        if not orca_bin:
+            raise SystemExit("`orca` CLI not found on PATH.")
+        br = f"sandbox/{sb_id}"
+        if _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{br}"], cwd=repo, check=False).returncode == 0:
+            suffix = uuid.uuid4().hex[:6]
+            wt_name = f"{wt_name}-{suffix}"
+            br = f"{br}-{suffix}"
+        cmd = [
+            orca_bin,
+            "worktree",
+            "create",
+            "--repo",
+            f"path:{repo}",
+            "--name",
+            wt_name,
+            "--branch",
+            br,
+            "--no-parent",
+            "--json",
+        ]
+        if base_ref and base_ref != "HEAD":
+            cmd.extend(["--base-branch", base_ref])
+        res = _run(cmd, cwd=repo, check=False)
+        if res.returncode != 0:
+            raise SystemExit(f"orca worktree create failed: {res.stderr or res.stdout}")
+        try:
+            parsed = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            raise SystemExit(f"Could not parse worktree path from orca output: {res.stdout[:400]}")
+        p_str, orca_wt_id = _extract_orca_wt(parsed)
+        if not p_str:
+            raise SystemExit(f"Could not parse worktree path from orca output: {res.stdout[:400]}")
+        wt_path = Path(p_str).resolve()
+        cur_br = _run(["git", "branch", "--show-current"], cwd=wt_path, check=False).stdout.strip()
+        branch = cur_br or br
+    else:
+        if wt_path.exists():
+            wt_name = f"{wt_name}-{uuid.uuid4().hex[:6]}"
+            wt_path = (repo.parent / f"{repo.name}-worktrees" / wt_name).resolve()
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        res = _run(["git", "worktree", "add", "--detach", str(wt_path), base_ref], cwd=repo, check=False)
+        if res.returncode != 0:
+            raise SystemExit(f"git worktree add failed: {res.stderr or res.stdout}")
+
+    if src_wt is not None:
+        _copy_uncommitted_changes(src_wt, wt_path)
+
+    layout.exclude_wiring(repo)
+    agents.wire_hooks(wt_path)
+
+    rec: dict[str, Any] = {
+        "name": sb_name,
+        "worktreePath": str(wt_path),
+        "mode": mode,
+        "sourceTask": source_task,
+        "sourceRef": source_ref,
+        "branch": branch,
+        "orcaWorktreeId": orca_wt_id,
+        "createdAt": _now(),
+    }
+    sandboxes[sb_name] = rec
+    save_sandboxes(repo, sandboxes)
+    return rec
+
+
+def list_sandboxes(repo: Path) -> dict[str, Any]:
+    """Return all registered sandboxes for `repo` with directory existence checks."""
+    repo = repo.resolve()
+    items = [
+        {**rec, "exists": bool(rec.get("worktreePath") and Path(rec["worktreePath"]).is_dir())}
+        for rec in load_sandboxes(repo).values()
+    ]
+    return {"repo": str(repo), "sandboxes": items}
+
+
+def remove_sandbox(repo: Path, name: str) -> dict[str, Any]:
+    """Immediately delete a disposable sandbox worktree and any temporary branch without safety prompts."""
+    repo = repo.resolve()
+    cfg = layout.load_config(repo)
+    sandboxes = load_sandboxes(repo)
+    rec = sandboxes.get(name)
+    if not rec:
+        raise SystemExit(f"Unknown sandbox: {name}")
+
+    wt_path = Path(rec["worktreePath"]) if rec.get("worktreePath") else None
+    worktree_removed = _remove_worktree(repo, rec)
+    if wt_path and wt_path.exists():
+        shutil.rmtree(wt_path, ignore_errors=True)
+        _run(["git", "worktree", "prune"], cwd=repo, check=False)
+        worktree_removed = worktree_removed or (not wt_path.exists())
+
+    branch = str(rec.get("branch") or "")
+    protected = set(cfg.get("protectedBranches") or [])
+    default_branch = str(cfg.get("defaultBranch") or "")
+    branch_deleted = False
+    if branch and branch != default_branch and branch not in protected:
+        exists = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo, check=False).returncode == 0
+        if exists:
+            res = _run(["git", "branch", "-D", branch], cwd=repo, check=False)
+            branch_deleted = res.returncode == 0
+
+    _run(["git", "worktree", "prune"], cwd=repo, check=False)
+    sandboxes.pop(name, None)
+    save_sandboxes(repo, sandboxes)
+    return {
+        **rec,
+        "removed": True,
+        "worktreeRemoved": worktree_removed,
+        "branchDeleted": branch_deleted,
+    }
+
+
+def prune_sandboxes(repo: Path) -> dict[str, Any]:
+    """Remove all registered sandboxes for `repo` and prune git worktree metadata."""
+    repo = repo.resolve()
+    names = list(load_sandboxes(repo).keys())
+    removed = [remove_sandbox(repo, name) for name in names]
+    _run(["git", "worktree", "prune"], cwd=repo, check=False)
+    return {"repo": str(repo), "removed": removed, "count": len(removed)}

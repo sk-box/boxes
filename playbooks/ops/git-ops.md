@@ -18,6 +18,9 @@
   - ローカルマージ：`/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome merged-local [--into <branch>]`
   - PR マージ後：`/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome merged-pr [--pr <url>] [--merge-sha <sha>]`（squash マージ済みでも安全判定して掃除）
   - タスク破棄：`/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome discarded`
+- 使い捨てサンドボックス worktree（タスク管理外・確認なしで即削除）：
+  - 作成：`/Users/skbox/orca/software-factory/bin/factory-git sandbox create --repo <repo> [--name <name>] [--task <id> | --ref <ref>] [--mode local|orca]`
+  - 一覧・削除・一括掃除：`factory-git sandbox list --repo <repo>` / `sandbox rm --repo <repo> --name <name>` / `sandbox prune --repo <repo>`
 - GitHub 操作：`gh issue create/comment/edit/close`、`git rebase`、`git push`、`gh pr create`
 
 ## 完了報告

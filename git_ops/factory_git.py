@@ -3,6 +3,7 @@
 
 Commands:
 - init, start, finish, close, status : deterministic repo & task lifecycle (`factory.tasks`)
+- sandbox create|list|rm|prune       : disposable verification sandbox worktrees (`factory.tasks`)
 - launch, quota                      : model selection & Orca session launch (`factory.launch`)
 - register-session, git-agent        : resident Git session registry (`factory.sessions`)
 - close-session                      : close a kept-open Orca session tab
@@ -83,6 +84,34 @@ def cmd_close(args: argparse.Namespace) -> int:
     return code
 
 
+def cmd_sandbox_create(args: argparse.Namespace) -> int:
+    _dump(
+        tasks.create_sandbox(
+            Path(args.repo),
+            name=args.name,
+            task_id=args.task,
+            ref=args.ref,
+            mode=args.mode,
+        )
+    )
+    return 0
+
+
+def cmd_sandbox_list(args: argparse.Namespace) -> int:
+    _dump(tasks.list_sandboxes(Path(args.repo)))
+    return 0
+
+
+def cmd_sandbox_rm(args: argparse.Namespace) -> int:
+    _dump(tasks.remove_sandbox(Path(args.repo), name=args.name))
+    return 0
+
+
+def cmd_sandbox_prune(args: argparse.Namespace) -> int:
+    _dump(tasks.prune_sandboxes(Path(args.repo)))
+    return 0
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     _dump(
         launch.launch_session(
@@ -98,6 +127,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             model=args.model,
             effort=args.effort,
             worktree=args.worktree,
+            sandbox=args.sandbox,
             keep_open=args.keep_open,
             dry_run=args.dry_run,
         )
@@ -216,6 +246,31 @@ def main() -> int:
     p_cl.add_argument("--force", action="store_true", help="Proceed even when unmerged/uncommitted work would be lost")
     p_cl.set_defaults(func=cmd_close)
 
+    p_sb = sub.add_parser("sandbox", help="Manage disposable verification sandbox worktrees")
+    sb_sub = p_sb.add_subparsers(dest="sandbox_command", required=True)
+
+    p_sb_create = sb_sub.add_parser("create", help="Create a disposable sandbox worktree")
+    p_sb_create.add_argument("--repo", required=True)
+    p_sb_create.add_argument("--name", default=None)
+    sb_src = p_sb_create.add_mutually_exclusive_group()
+    sb_src.add_argument("--task", default=None)
+    sb_src.add_argument("--ref", default=None)
+    p_sb_create.add_argument("--mode", choices=("local", "orca"), default="local")
+    p_sb_create.set_defaults(func=cmd_sandbox_create)
+
+    p_sb_list = sb_sub.add_parser("list", help="List registered sandbox worktrees")
+    p_sb_list.add_argument("--repo", required=True)
+    p_sb_list.set_defaults(func=cmd_sandbox_list)
+
+    p_sb_rm = sb_sub.add_parser("rm", help="Immediately remove a sandbox worktree without safety prompts")
+    p_sb_rm.add_argument("--repo", required=True)
+    p_sb_rm.add_argument("--name", required=True)
+    p_sb_rm.set_defaults(func=cmd_sandbox_rm)
+
+    p_sb_prune = sb_sub.add_parser("prune", help="Remove all registered sandbox worktrees")
+    p_sb_prune.add_argument("--repo", required=True)
+    p_sb_prune.set_defaults(func=cmd_sandbox_prune)
+
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
     p_la.add_argument("--repo", required=True)
     p_la.add_argument("--role", choices=("planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
@@ -229,6 +284,7 @@ def main() -> int:
     p_la.add_argument("--model", default=None)
     p_la.add_argument("--effort", default=None)
     p_la.add_argument("--worktree", default=None, help="Explicit Orca --worktree value (e.g. current, id:..., path:...)")
+    p_la.add_argument("--sandbox", default=None, help="Registered sandbox name from .factory/sandboxes.json")
     p_la.add_argument("--keep-open", action="store_true")
     p_la.add_argument("--dry-run", action="store_true", help="Write spec and print command without invoking orca")
     p_la.set_defaults(func=cmd_launch)

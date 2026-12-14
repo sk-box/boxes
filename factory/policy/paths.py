@@ -28,6 +28,7 @@ class PolicyContext:
     scratch_dirs: tuple[str, ...]
     protected_branches: tuple[str, ...]
     cwd: str
+    sandbox_roots: tuple[Path, ...] = ()
 
     @property
     def role_label(self) -> str:
@@ -123,6 +124,21 @@ def inline_visual_error(target_label: str, ctx: PolicyContext) -> tuple[str, str
     )
 
 
+def _is_in_sandbox(resolved: str, ctx: PolicyContext) -> bool:
+    """True when `resolved` lies inside a registered disposable sandbox worktree (excluding `.git`)."""
+    main_real = os.path.realpath(str(ctx.main_repo))
+    for sb in ctx.sandbox_roots:
+        sb_real = os.path.realpath(str(sb))
+        if not sb_real or sb_real == main_real:
+            continue
+        if layout.is_within(resolved, sb_real):
+            sb_git = os.path.realpath(os.path.join(sb_real, ".git"))
+            if resolved == sb_git or layout.is_within(resolved, sb_git):
+                return False
+            return True
+    return False
+
+
 def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
     role = ctx.role
     label = ctx.role_label
@@ -158,7 +174,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
 
     # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` for `concierge`
     #    and isolated worktree `.factory/design/` artifacts for `designer`)
-    for root in {ctx.worktree_root, ctx.main_repo}:
+    for root in {ctx.worktree_root, ctx.main_repo, *ctx.sandbox_roots}:
         fdir = os.path.realpath(os.path.join(str(root), ".factory"))
         if layout.is_within(resolved, fdir):
             if role == "concierge" and resolved == os.path.realpath(str(layout.project_rule_path(ctx.main_repo))):
@@ -190,6 +206,9 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
                 f"[RBAC:concierge] {why}（{resolved}）。Alternative: 常駐 git-operator で worktree を作り、`factory-git launch` でワーカーへ渡す。"
                 "リポが追跡していないファイルと、リポの外のファイルは窓口が自分で編集できる。",
             )
+        return None
+
+    if role in ("reviewer", "architect") and _is_in_sandbox(resolved, ctx):
         return None
 
     if role in ("planner", "architect", "reviewer", "designer", "git-operator"):

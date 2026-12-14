@@ -69,6 +69,7 @@ def resolve_context(event: Event) -> Optional[HookContext]:
         scratch_dirs=tuple(agents.agent_scratch_dirs(event, main_repo)),
         protected_branches=tuple(cfg.get("protectedBranches") or ()),
         cwd=event.cwd,
+        sandbox_roots=tasks.sandbox_paths(main_repo),
     )
     return HookContext(
         main_repo=main_repo,

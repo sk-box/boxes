@@ -274,6 +274,7 @@ def launch_session(
     model: Optional[str] = None,
     effort: Optional[str] = None,
     worktree: Optional[str] = None,
+    sandbox: Optional[str] = None,
     keep_open: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -337,7 +338,18 @@ def launch_session(
         effective_title = title or (task_rec["title"] if task_rec else role)
         effective_keep_open = keep_open
 
-    if worktree:
+    if worktree and sandbox:
+        raise SystemExit("Cannot specify both `--worktree` and `--sandbox`.")
+
+    if sandbox:
+        sb_rec = tasks.load_sandboxes(repo).get(sandbox)
+        if not sb_rec:
+            raise SystemExit(f"Unknown sandbox: {sandbox}")
+        sb_path_raw = sb_rec.get("worktreePath")
+        if not sb_path_raw or not Path(sb_path_raw).is_dir():
+            raise SystemExit(f"Sandbox worktree directory not found for `{sandbox}`: {sb_path_raw or '(missing)'}")
+        wt_arg = f"path:{Path(sb_path_raw).resolve()}"
+    elif worktree:
         wt_arg = worktree
     elif task_rec and role != "git-operator":
         if task_rec.get("orcaWorktreeId"):
@@ -376,6 +388,7 @@ def launch_session(
         "token": token,
         "profile": prof,
         "worktree": wt_arg,
+        **({"sandbox": sandbox} if sandbox else {}),
         "title": effective_title,
         "keepOpen": effective_keep_open,
         "specFile": str(out_spec),

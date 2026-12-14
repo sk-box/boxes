@@ -138,7 +138,8 @@ blueprint:
       playbook: dev/review
       invoke: >-
         factory-git launch --repo <repo> --role reviewer --task <id> --spec-file <path>
-        （元 Issue の完了条件・確定デザイン（あれば）・技術設計 active/<task>/report.md（あれば）・実装 spec・出力先 active/<task>/review.md だけを渡し、worker の完了報告や前回周回の review.md 全文は渡さない）
+        （元 Issue の完了条件・確定デザイン（あれば）・技術設計 active/<task>/report.md（あれば）・実装 spec・出力先 active/<task>/review.md だけを渡し、worker の完了報告や前回周回の review.md 全文は渡さない。
+        本命 worktree を汚さずに再現テスト等を書いて動かしたいときだけ、任意で事前に git-operator へ factory-git sandbox create --task <id> を作らせ --sandbox <name> を付けて起動し、完了後に sandbox rm で破棄する）
       outputs: active/<task>/review.md
       to:
         - stage: bugfix
@@ -184,7 +185,9 @@ blueprint:
     external_review:
       role: reviewer
       playbook: dev/review
-      invoke: factory-git launch --repo <repo> --role reviewer --title "<PR>" --spec-file <path>
+      invoke: >-
+        factory-git launch --repo <repo> --role reviewer --title "<PR>" --spec-file <path>
+        （対象 ref を手元で動かして確認したいときだけ、任意で事前に git-operator へ factory-git sandbox create --ref <ref> を作らせ --sandbox <name> を付けて起動し、完了後に sandbox rm で破棄する）
       outputs: active/<対象>/review.md
       to: end
 

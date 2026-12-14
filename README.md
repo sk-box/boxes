@@ -62,6 +62,13 @@ Role（人＝独立セッション・責任・権限境界） × Playbook（手�
   --repo /path/to/repo --task T-001 --outcome merged-local --into main
 # （PR マージ後は --outcome merged-pr --pr <url>、破棄は --outcome discarded）
 
+# 5b) 任意：レビュー・外部 PR 確認用の使い捨てサンドボックス（tasks.json とは独立・即削除）
+/Users/skbox/orca/software-factory/bin/factory-git sandbox create \
+  --repo /path/to/repo --name repro-1 --task T-001   # または --ref <ref>（Orca 経由なら --mode orca）
+/Users/skbox/orca/software-factory/bin/factory-git launch \
+  --repo /path/to/repo --role reviewer --task T-001 --sandbox repro-1 --spec-file /tmp/factory/repo/review-spec.md
+/Users/skbox/orca/software-factory/bin/factory-git sandbox rm --repo /path/to/repo --name repro-1
+
 # 6) テスト実行
 python3 -m unittest discover -s /Users/skbox/orca/software-factory/tests -v
 ```
