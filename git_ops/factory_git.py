@@ -305,9 +305,9 @@ def main() -> int:
     p_la.add_argument("--dry-run", action="store_true", help="Write spec and print command without invoking orca")
     p_la.set_defaults(func=cmd_launch)
 
-    p_fu = sub.add_parser("followup", help="Send a same-context follow-up to an existing task worker or reviewer dispatch")
+    p_fu = sub.add_parser("followup", help="Send a same-context follow-up to an existing task-lead, worker, or reviewer dispatch")
     p_fu.add_argument("--repo", required=True)
-    p_fu.add_argument("--role", choices=("worker", "reviewer"), required=True)
+    p_fu.add_argument("--role", choices=("task-lead", "worker", "reviewer"), required=True)
     p_fu.add_argument("--task", required=True)
     p_fu.add_argument("--subject", default=None)
     p_fu.add_argument("--spec-file", default=None)

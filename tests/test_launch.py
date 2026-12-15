@@ -690,6 +690,41 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         self.assertEqual(stored_sessions["sess_oneshot"]["role"], "git-operator")
         self.assertTrue(stored_sessions["sess_oneshot"]["ephemeral"])
 
+    def test_task_lead_launch_with_task_records_dispatch_and_supports_followup(self) -> None:
+        run_factory_git(["start", "--repo", str(self.repo), "--task", "T-LEAD", "--title", "Lead task"])
+        mock_env = create_mock_orca(
+            self.base / "mock_bin_lead_fu",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "argv = sys.argv[1:]\n"
+            "if argv[:2] == ['account', 'list']:\n"
+            "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'ok', 'weekly': {'usedPercent': 10}}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
+            "elif argv[:2] == ['orchestration', 'worker-start']:\n"
+            "    print(json.dumps({'ok': True, 'result': {'dispatchId': 'disp_lead_1'}}))\n"
+            "elif argv[:2] == ['orchestration', 'send']:\n"
+            "    print(json.dumps({'ok': True, 'result': {'dispatchId': 'disp_lead_2'}}))\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True}))\n",
+        )
+
+        lead = json.loads(
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "task-lead", "--task", "T-LEAD", "--spec", "アイコンを差し替えてレビューまで"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(tasks.get_task_dispatch(self.repo, "T-LEAD", "task-lead"), lead["dispatchId"])
+
+        fu = json.loads(
+            run_factory_git(
+                ["followup", "--repo", str(self.repo), "--role", "task-lead", "--task", "T-LEAD", "--spec", "やっぱり色も変えて"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(fu["targetDispatchId"], "disp_lead_1")
+        self.assertEqual(fu["dispatchId"], "disp_lead_2")
+        self.assertEqual(Path(fu["specFile"]).read_text(encoding="utf-8"), "urt\nやっぱり色も変えて\n")
+
 
 if __name__ == "__main__":
     unittest.main()

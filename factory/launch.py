@@ -40,7 +40,7 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "reviewer": "urr",
     "git-operator": "urg",
 }
-FOLLOWUP_ROLES = frozenset({"worker", "reviewer"})
+FOLLOWUP_ROLES = frozenset({"task-lead", "worker", "reviewer"})
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
     "task-lead": ("ops/task-lead",),
     "designer": ("design/ui-design",),
@@ -588,7 +588,7 @@ def followup_session(
 
     token = LAUNCH_ROLE_TO_TOKEN[role]
     final_spec = _prepare_followup_spec(token, raw_spec)
-    role_label = "ワーカー" if role == "worker" else "レビュアー"
+    role_label = {"task-lead": "タスクリード", "worker": "ワーカー", "reviewer": "レビュアー"}.get(role, role)
     effective_subject = (subject or "").strip() or f"追指示（{role_label}）：{task_rec.get('title') or task_id}"
 
     tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")

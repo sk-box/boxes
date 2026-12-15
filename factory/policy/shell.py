@@ -8,7 +8,7 @@ import shlex
 import subprocess
 from typing import Optional
 
-from factory import layout
+from factory import layout, sessions
 from factory.policy.paths import (
     PolicyContext,
     check_write_path,
@@ -463,19 +463,22 @@ def _factory_git_subcmd(toks: list[str]) -> Optional[str]:
     return sub
 
 
-def _launch_role_and_has_spec(toks: list[str]) -> tuple[Optional[str], bool]:
+def _launch_flags(toks: list[str]) -> tuple[Optional[str], bool, bool]:
     target_role: Optional[str] = None
     has_spec = False
+    has_task = False
     i = 0
     n = len(toks)
     while i < n:
         t = toks[i]
         if t == "--role" and i + 1 < n:
-            target_role = toks[i + 1].strip().lower()
+            raw = toks[i + 1].strip().lower()
+            target_role = sessions.normalize_role(raw) or raw
             i += 2
             continue
         if t.startswith("--role="):
-            target_role = t.split("=", 1)[1].strip().lower()
+            raw = t.split("=", 1)[1].strip().lower()
+            target_role = sessions.normalize_role(raw) or raw
             i += 1
             continue
         if t in ("--spec", "--spec-file"):
@@ -488,8 +491,18 @@ def _launch_role_and_has_spec(toks: list[str]) -> tuple[Optional[str], bool]:
                 has_spec = True
             i += 1
             continue
+        if t == "--task":
+            if i + 1 < n and toks[i + 1].strip():
+                has_task = True
+            i += 2
+            continue
+        if t.startswith("--task="):
+            if t.split("=", 1)[1].strip():
+                has_task = True
+            i += 1
+            continue
         i += 1
-    return target_role, has_spec
+    return target_role, has_spec, has_task
 
 
 def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
@@ -562,6 +575,28 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                         f"[RBAC:{label}] `factory-git {fgit_sub}` is prohibited for `{label}`. "
                         "Alternative: report back to your coordinator via `orca orchestration send`.",
                     )
+                if role == "concierge" and fgit_sub == "launch":
+                    target_role, _, has_task = _launch_flags(toks)
+                    if target_role in ("worker", "designer"):
+                        return (
+                            "RBAC",
+                            f"[RBAC:concierge] Direct launch of `{target_role}` from concierge is blocked to keep intermediate notifications out of the chat. "
+                            f'Alternative: delegate the task via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role task-lead [--task <id>] --title "<title>" --spec-file <path>` (or `followup --role task-lead`).',
+                        )
+                    if target_role in ("reviewer", "architect") and has_task:
+                        return (
+                            "RBAC",
+                            f"[RBAC:concierge] Task-scoped `{target_role}` (`--task ...`) must run under `task-lead` so internal loops do not interrupt concierge. "
+                            f'Alternative: delegate via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role task-lead --task <id> ...` (one-off investigation or external PR review without `--task` stays allowed directly).',
+                        )
+                if role == "concierge" and fgit_sub == "followup":
+                    target_role, _, _ = _launch_flags(toks)
+                    if target_role != "task-lead":
+                        return (
+                            "RBAC",
+                            f"[RBAC:concierge] Direct `followup` to `{target_role or 'worker'}` is restricted to `task-lead`. "
+                            f'Alternative: steer the task via `{layout.GIT_BIN} followup --repo "{ctx.main_repo}" --role task-lead --task <id> --spec-file <path>` (or `launch --role task-lead --task <id>`).',
+                        )
                 if role == "task-lead" and fgit_sub == "register-session":
                     return (
                         "RBAC",
@@ -569,7 +604,7 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                         "Alternative: launch task-scoped helpers with `factory-git launch`.",
                     )
                 if role == "task-lead" and fgit_sub == "launch":
-                    target_role, has_spec = _launch_role_and_has_spec(toks)
+                    target_role, has_spec, _ = _launch_flags(toks)
                     if target_role == "task-lead":
                         return (
                             "RBAC",
@@ -581,6 +616,14 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                             "RBAC",
                             "[RBAC:task-lead] Resident `git-operator` launch (without `--spec-file`/`--spec`) belongs exclusively to `concierge`. "
                             "Alternative: pass `--spec-file <path>` to launch a one-shot task-scoped `git-operator` helper.",
+                        )
+                if role == "task-lead" and fgit_sub == "followup":
+                    target_role, _, _ = _launch_flags(toks)
+                    if target_role == "task-lead":
+                        return (
+                            "RBAC",
+                            "[RBAC:task-lead] `task-lead` cannot send `followup` to another `task-lead`. "
+                            "Alternative: send `followup` only to `worker` or `reviewer` helpers.",
                         )
                 if fgit_sub in FGIT_GIT_WRITE_SUBCMDS and not can_git_write:
                     alt = (
