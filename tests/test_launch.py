@@ -305,6 +305,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
             lead = launch.launch_session(
                 self.repo,
                 role="task-lead",
+                task_id="T-L1",
                 title="検索改善",
                 spec_text="Issue #10 を設計からPR作成まで進める",
                 dry_run=True,
@@ -321,6 +322,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(lead["token"], "urt")
         self.assertEqual(lead["playbooks"], ["ops/task-lead"])
         self.assertEqual(lead["title"], "タスクリード：検索改善")
+        self.assertEqual(lead["worktree"], "current")
         self.assertFalse(lead["keepOpen"])
         self.assertEqual(lead["profile"]["effort"], "high")
         self.assertTrue(lead["spec"].startswith('urt\n<playbook name="ops/task-lead">\n# タスク実行監督'))
@@ -328,6 +330,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(ephemeral_git["token"], "urg")
         self.assertEqual(ephemeral_git["playbooks"], ["ops/git-ops"])
         self.assertEqual(ephemeral_git["title"], "Git：finish と PR 作成")
+        self.assertEqual(ephemeral_git["worktree"], "current")
         self.assertTrue(ephemeral_git["ephemeral"])
         self.assertFalse(ephemeral_git["keepOpen"])
         self.assertNotIn("--keep-open", ephemeral_git["command"])

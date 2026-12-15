@@ -424,7 +424,7 @@ def launch_session(
         wt_arg = f"path:{Path(sb_path_raw).resolve()}"
     elif worktree:
         wt_arg = worktree
-    elif task_rec and role != "git-operator":
+    elif task_rec and role not in ("git-operator", "task-lead"):
         if task_rec.get("orcaWorktreeId"):
             wt_arg = f"id:{task_rec['orcaWorktreeId']}"
         elif task_rec.get("worktreePath"):
