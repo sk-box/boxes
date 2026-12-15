@@ -25,9 +25,9 @@ from factory import launch, tasks
 
 
 class QuotaProfileSelectionTests(unittest.TestCase):
-    """Worker defaults to Claude Opus 5.5 high, switches at >= 85%, and picks an opposite-vendor reviewer when healthy."""
+    """Tiered 3-vendor selection (`deep` / `light`): Claude -> Codex (>= 85%) -> Antigravity (both constrained), keeping opposite-vendor reviewers."""
 
-    def test_defaults_to_claude_worker_and_opposite_vendor_codex_reviewer(self) -> None:
+    def test_defaults_to_claude_worker_and_opposite_vendor_codex_reviewer_in_deep_tier(self) -> None:
         result = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "weekly": {"usedPercent": 20}},
@@ -35,13 +35,42 @@ class QuotaProfileSelectionTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(result["recommended"]["agent"], "claude")
-        self.assertEqual(result["recommended"]["model"], "claude-opus-5-5")
-        self.assertEqual(result["reviewer"]["agent"], "codex")
-        self.assertIn("--agent codex", result["reviewerFlags"])
+        self.assertEqual(result["tier"], "deep")
+        self.assertEqual(result["recommended"], {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"})
+        self.assertEqual(result["reviewer"], {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"})
+        self.assertIn("--agent codex --model gpt-6.3-astra --effort high", result["reviewerFlags"])
         self.assertFalse(result["askUser"])
 
-    def test_switches_worker_and_reviewer_to_codex_when_claude_reaches_threshold(self) -> None:
+    def test_light_tier_uses_mid_models_with_medium_effort_across_all_three_vendors(self) -> None:
+        claude_res = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 20}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 10}},
+            },
+            tier="light",
+        )
+        codex_res = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 15}},
+            },
+            tier="light",
+        )
+        agy_res = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 88}},
+            },
+            tier="light",
+        )
+
+        self.assertEqual(claude_res["tier"], "light")
+        self.assertEqual(claude_res["recommended"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
+        self.assertEqual(codex_res["recommended"], {"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+        self.assertEqual(agy_res["recommended"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "medium"})
+        self.assertFalse(agy_res["askUser"])
+
+    def test_switches_worker_to_codex_and_reviewer_to_antigravity_when_claude_reaches_threshold(self) -> None:
         result = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
@@ -49,12 +78,11 @@ class QuotaProfileSelectionTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(result["recommended"]["agent"], "codex")
-        self.assertEqual(result["recommended"]["model"], "gpt-6-astra")
-        self.assertEqual(result["reviewer"]["agent"], "codex")
+        self.assertEqual(result["recommended"], {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"})
+        self.assertEqual(result["reviewer"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
         self.assertFalse(result["askUser"])
 
-    def test_falls_back_reviewer_to_claude_when_codex_reaches_threshold(self) -> None:
+    def test_switches_reviewer_to_antigravity_when_codex_reaches_threshold(self) -> None:
         result = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "weekly": {"usedPercent": 20}},
@@ -62,19 +90,29 @@ class QuotaProfileSelectionTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(result["recommended"]["agent"], "claude")
-        self.assertEqual(result["reviewer"]["agent"], "claude")
+        self.assertEqual(result["recommended"], {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"})
+        self.assertEqual(result["reviewer"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
         self.assertFalse(result["askUser"])
 
-    def test_asks_user_when_both_vendors_reach_threshold(self) -> None:
-        result = launch.pick_worker_profile(
+    def test_falls_back_to_antigravity_when_both_claude_and_codex_reach_threshold_or_error(self) -> None:
+        near_limit = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
                 "codex": {"status": "ok", "weekly": {"usedPercent": 88}},
             }
         )
+        both_error = launch.pick_worker_profile(
+            {
+                "claude": {"status": "error"},
+                "codex": {"status": "error"},
+            }
+        )
 
-        self.assertTrue(result["askUser"])
+        self.assertEqual(near_limit["recommended"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
+        self.assertEqual(near_limit["reviewer"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
+        self.assertFalse(near_limit["askUser"])
+        self.assertEqual(both_error["recommended"]["agent"], "antigravity")
+        self.assertEqual(both_error["reviewer"]["agent"], "antigravity")
 
     def test_unavailable_vendor_is_not_selected_as_worker_or_reviewer(self) -> None:
         result = launch.pick_worker_profile(
@@ -85,9 +123,9 @@ class QuotaProfileSelectionTests(unittest.TestCase):
         )
 
         self.assertEqual(result["recommended"]["agent"], "codex")
-        self.assertEqual(result["reviewer"]["agent"], "codex")
+        self.assertEqual(result["reviewer"]["agent"], "antigravity")
 
-    def test_exhausted_claude_switches_to_codex_with_extra_usage_or_remaining_quota(self) -> None:
+    def test_extra_usage_keeps_vendor_healthy_and_exhausted_without_extra_falls_back_to_antigravity(self) -> None:
         with_extra = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "session": {"usedPercent": 100}, "weekly": {"usedPercent": 26}, "extraUsage": None},
@@ -100,18 +138,18 @@ class QuotaProfileSelectionTests(unittest.TestCase):
             }
         )
         self.assertEqual(with_extra["recommended"]["agent"], "codex")
-        self.assertEqual(with_extra["reviewer"]["agent"], "codex")
+        self.assertEqual(with_extra["reviewer"]["agent"], "antigravity")
         self.assertFalse(with_extra["askUser"])
 
-        no_extra_but_alive = launch.pick_worker_profile(
+        both_constrained = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "session": {"usedPercent": 100}, "extraUsage": None},
                 "codex": {"status": "ok", "session": {"usedPercent": 90}, "extraUsage": None},
             }
         )
-        self.assertEqual(no_extra_but_alive["recommended"]["agent"], "codex")
-        self.assertEqual(no_extra_but_alive["reviewer"]["agent"], "codex")
-        self.assertTrue(no_extra_but_alive["askUser"])
+        self.assertEqual(both_constrained["recommended"]["agent"], "antigravity")
+        self.assertEqual(both_constrained["reviewer"]["agent"], "antigravity")
+        self.assertFalse(both_constrained["askUser"])
 
         opposite_with_extra = launch.pick_worker_profile(
             {
@@ -126,6 +164,62 @@ class QuotaProfileSelectionTests(unittest.TestCase):
         self.assertEqual(opposite_with_extra["recommended"]["agent"], "claude")
         self.assertEqual(opposite_with_extra["reviewer"]["agent"], "codex")
         self.assertFalse(opposite_with_extra["askUser"])
+
+    def test_opposite_vendor_for_antigravity_worker_picks_first_healthy_vendor_and_unknown_tier_fails(self) -> None:
+        from_agy = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 20}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 10}},
+            },
+            prefer_opposite_of="antigravity",
+        )
+        self.assertEqual(from_agy["reviewer"]["agent"], "claude")
+
+        from_agy_claude_busy = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 92}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 10}},
+            },
+            prefer_opposite_of="antigravity",
+        )
+        self.assertEqual(from_agy_claude_busy["reviewer"]["agent"], "codex")
+
+        with self.assertRaises(SystemExit) as bad_tier:
+            launch.pick_worker_profile({}, tier="ultra")
+        self.assertIn("Unknown model tier", str(bad_tier.exception))
+
+    def test_respects_antigravity_quota_when_reported_and_asks_user_if_all_three_are_constrained(self) -> None:
+        agy_ok = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 88}},
+                "antigravity": {"status": "ok", "session": {"usedPercent": 9}, "weekly": {"usedPercent": 51}},
+            }
+        )
+        self.assertEqual(agy_ok["recommended"]["agent"], "antigravity")
+        self.assertEqual(agy_ok["usage"]["antigravityUsedPercent"], 51)
+        self.assertFalse(agy_ok["askUser"])
+
+        all_busy = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 90}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 88}},
+                "antigravity": {"status": "ok", "weekly": {"usedPercent": 95}},
+            }
+        )
+        self.assertTrue(all_busy["askUser"])
+        self.assertEqual(all_busy["usage"]["antigravityUsedPercent"], 95)
+
+        codex_and_agy_busy = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 20}},
+                "codex": {"status": "ok", "weekly": {"usedPercent": 90}},
+                "antigravity": {"status": "ok", "weekly": {"usedPercent": 95}},
+            }
+        )
+        self.assertEqual(codex_and_agy_busy["recommended"]["agent"], "claude")
+        self.assertEqual(codex_and_agy_busy["reviewer"]["agent"], "claude")
+        self.assertFalse(codex_and_agy_busy["askUser"])
 
 
 class LaunchSpecAndOptionsTests(unittest.TestCase):
@@ -324,7 +418,8 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(lead["title"], "タスクリード：検索改善")
         self.assertEqual(lead["worktree"], "current")
         self.assertFalse(lead["keepOpen"])
-        self.assertEqual(lead["profile"]["effort"], "high")
+        self.assertEqual(lead["tier"], "light")
+        self.assertEqual(lead["profile"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
         self.assertTrue(lead["spec"].startswith('urt\n<playbook name="ops/task-lead">\n# タスク実行監督'))
 
         self.assertEqual(ephemeral_git["token"], "urg")
@@ -334,7 +429,8 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertTrue(ephemeral_git["ephemeral"])
         self.assertFalse(ephemeral_git["keepOpen"])
         self.assertNotIn("--keep-open", ephemeral_git["command"])
-        self.assertEqual(ephemeral_git["profile"]["effort"], "medium")
+        self.assertEqual(ephemeral_git["tier"], "light")
+        self.assertEqual(ephemeral_git["profile"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
 
         with clean_factory_env():
             w = launch.launch_session(self.repo, role="worker", task_id="T-L1", spec_text="実装", dry_run=True)
@@ -350,23 +446,30 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 self.repo,
                 role="architect",
                 agent="claude",
-                model="claude-sonnet-4-6",
-                effort="medium",
+                model="claude-fable-5-2",
+                effort="high",
                 spec_text="Investigate",
                 dry_run=True,
             )
-            non_default_no_model = launch.launch_session(
+            agy_deep = launch.launch_session(
                 self.repo,
                 role="architect",
                 agent="antigravity",
                 spec_text="Investigate",
                 dry_run=True,
             )
-            non_default_with_both = launch.launch_session(
+            unknown_no_model = launch.launch_session(
                 self.repo,
                 role="architect",
-                agent="antigravity",
-                model="gemini-4-neon",
+                agent="opencode",
+                spec_text="Investigate",
+                dry_run=True,
+            )
+            unknown_with_both = launch.launch_session(
+                self.repo,
+                role="architect",
+                agent="opencode",
+                model="custom-model-1",
                 effort="high",
                 spec_text="Investigate",
                 dry_run=True,
@@ -389,23 +492,27 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 dry_run=True,
             )
 
-        self.assertEqual(explicit["profile"], {"agent": "claude", "model": "claude-sonnet-4-6", "effort": "medium"})
+        self.assertEqual(explicit["profile"], {"agent": "claude", "model": "claude-fable-5-2", "effort": "high"})
         self.assertIn("--model", explicit["command"])
-        self.assertIn("claude-sonnet-4-6", explicit["command"])
+        self.assertIn("claude-fable-5-2", explicit["command"])
         self.assertIn("--effort", explicit["command"])
-        self.assertIn("medium", explicit["command"])
+        self.assertIn("high", explicit["command"])
         self.assertIn("--json", explicit["command"])
 
-        self.assertEqual(non_default_no_model["profile"], {"agent": "antigravity"})
-        self.assertNotIn("--model", non_default_no_model["command"])
-        self.assertNotIn("--effort", non_default_no_model["command"])
+        self.assertEqual(agy_deep["profile"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
+        self.assertIn("--model", agy_deep["command"])
+        self.assertIn("--effort", agy_deep["command"])
+
+        self.assertEqual(unknown_no_model["profile"], {"agent": "opencode"})
+        self.assertNotIn("--model", unknown_no_model["command"])
+        self.assertNotIn("--effort", unknown_no_model["command"])
 
         self.assertEqual(
-            non_default_with_both["profile"],
-            {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"},
+            unknown_with_both["profile"],
+            {"agent": "opencode", "model": "custom-model-1", "effort": "high"},
         )
-        self.assertIn("--model", non_default_with_both["command"])
-        self.assertIn("--effort", non_default_with_both["command"])
+        self.assertIn("--model", unknown_with_both["command"])
+        self.assertIn("--effort", unknown_with_both["command"])
 
         self.assertEqual(task_wt["worktree"], f"path:{self.task['worktreePath']}")
         self.assertEqual(override_wt["worktree"], "id:custom-wt-1")
@@ -415,20 +522,22 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 launch.launch_session(
                     self.repo,
                     role="architect",
-                    agent="antigravity",
+                    agent="opencode",
                     effort="high",
                     spec_text="Investigate",
                     dry_run=True,
                 )
         self.assertIn("--model", str(bad_effort.exception))
 
-    def test_git_operator_defaults_to_medium_effort_while_judgment_roles_stay_high(self) -> None:
+    def test_role_tier_assignment_maps_task_lead_and_git_operator_to_light_and_judgment_roles_to_deep(self) -> None:
         with clean_factory_env():
+            lead_default = launch.launch_session(self.repo, role="task-lead", spec_text="進行", dry_run=True)
+            lead_codex = launch.launch_session(self.repo, role="task-lead", agent="codex", spec_text="進行", dry_run=True)
+            lead_agy = launch.launch_session(self.repo, role="task-lead", agent="antigravity", spec_text="進行", dry_run=True)
+            lead_override = launch.launch_session(self.repo, role="task-lead", effort="high", spec_text="進行", dry_run=True)
             git_default = launch.launch_session(self.repo, role="git-operator", dry_run=True)
-            git_codex = launch.launch_session(self.repo, role="git-operator", agent="codex", dry_run=True)
-            git_override = launch.launch_session(self.repo, role="git-operator", effort="high", dry_run=True)
-            git_no_model = launch.launch_session(self.repo, role="git-operator", agent="antigravity", dry_run=True)
-            judgment_launches = [
+            git_unknown = launch.launch_session(self.repo, role="git-operator", agent="opencode", dry_run=True)
+            deep_launches = [
                 ("planner", launch.launch_session(self.repo, role="planner", spec_text="起票", dry_run=True)),
                 ("architect", launch.launch_session(self.repo, role="architect", spec_text="設計", dry_run=True)),
                 ("designer", launch.launch_session(self.repo, role="designer", task_id="T-L1", spec_text="画面", dry_run=True)),
@@ -436,14 +545,20 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 ("reviewer", launch.launch_session(self.repo, role="reviewer", task_id="T-L1", spec_text="確認", dry_run=True)),
             ]
 
-        self.assertEqual(git_default["profile"]["effort"], "medium")
-        self.assertEqual(git_codex["profile"]["effort"], "medium")
-        self.assertEqual(git_override["profile"]["effort"], "high")
-        self.assertEqual(git_no_model["profile"], {"agent": "antigravity"})
-        self.assertNotIn("--effort", git_no_model["command"])
+        self.assertEqual(lead_default["tier"], "light")
+        self.assertEqual(lead_default["profile"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
+        self.assertEqual(lead_codex["profile"], {"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+        self.assertEqual(lead_agy["profile"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "medium"})
+        self.assertEqual(lead_override["profile"]["effort"], "high")
 
-        for role_name, out in judgment_launches:
+        self.assertEqual(git_default["tier"], "light")
+        self.assertEqual(git_default["profile"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
+        self.assertEqual(git_unknown["profile"], {"agent": "opencode"})
+        self.assertNotIn("--effort", git_unknown["command"])
+
+        for role_name, out in deep_launches:
             with self.subTest(role=role_name):
+                self.assertEqual(out["tier"], "deep")
                 self.assertEqual(out["profile"]["effort"], "high")
 
 
@@ -514,8 +629,13 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         )
 
         quota_out = json.loads(run_factory_git(["quota"], env_extra=mock_env).stdout)
-        self.assertEqual(quota_out["recommended"]["agent"], "codex")
-        self.assertEqual(quota_out["reviewer"]["agent"], "codex")
+        self.assertEqual(quota_out["tier"], "deep")
+        self.assertEqual(quota_out["recommended"], {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"})
+        self.assertEqual(quota_out["reviewer"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"})
+
+        quota_light_out = json.loads(run_factory_git(["quota", "--tier", "light"], env_extra=mock_env).stdout)
+        self.assertEqual(quota_light_out["tier"], "light")
+        self.assertEqual(quota_light_out["recommended"], {"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
 
         launch_out = json.loads(
             run_factory_git(["launch", "--repo", str(self.repo), "--role", "git-operator"], env_extra=mock_env).stdout

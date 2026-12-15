@@ -165,7 +165,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_quota(args: argparse.Namespace) -> int:
-    _dump(launch.pick_worker_profile())
+    _dump(launch.pick_worker_profile(tier=args.tier))
     return 0
 
 
@@ -321,6 +321,7 @@ def main() -> int:
     p_st.set_defaults(func=cmd_status)
 
     p_q = sub.add_parser("quota", help="Inspect Orca rateLimits and show recommended worker & reviewer flags")
+    p_q.add_argument("--tier", choices=tuple(launch.MODEL_TIERS.keys()), default=launch.DEFAULT_TIER)
     p_q.set_defaults(func=cmd_quota)
 
     p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=git-operator) in .factory/sessions.json")

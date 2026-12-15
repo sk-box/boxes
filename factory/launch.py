@@ -1,11 +1,11 @@
 """Model/quota selection and unified Orca session launching (`factory-git launch` / `followup`).
 
 Hides:
-- Orthogonal Role (`planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
-- Default agent/model profiles, quota fallback thresholds, and opposite-vendor reviewer selection
-- Prepending role tokens (`urp` / `ura` / `urd` / `urw` / `urr` / `urg`) and playbooks to launch specs
+- Orthogonal Role (`task-lead` / `planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
+- Two-layer model selection: `deep` / `light` tier presets across hook-supported agents (`claude` / `codex` / `antigravity`) and role-to-tier mapping, with quota fallback and opposite-vendor reviewer selection
+- Prepending role tokens (`urt` / `urp` / `ura` / `urd` / `urw` / `urr` / `urg`) and playbooks to launch specs
 - Enforcing non-empty discussion context for `discussion` playbook seats
-- Tracking per-task `worker` / `reviewer` dispatch IDs for same-context follow-ups (`factory-git followup`) vs fresh launches
+- Tracking per-task `task-lead` / `worker` / `reviewer` dispatch IDs for same-context follow-ups (`factory-git followup`) vs fresh launches
 - Assembling `orca orchestration worker-start` / `send` / `worker-release` arguments
 """
 
@@ -22,12 +22,28 @@ from typing import Any, Optional
 
 from factory import layout, sessions, tasks
 
-DEFAULT_AGENT_PROFILES: dict[str, dict[str, str]] = {
-    "claude": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
-    "codex": {"agent": "codex", "model": "gpt-6-astra", "effort": "high"},
+DEFAULT_TIER = "deep"
+VENDOR_PRIORITY: tuple[str, ...] = ("claude", "codex", "antigravity")
+MODEL_TIERS: dict[str, dict[str, dict[str, str]]] = {
+    "deep": {
+        "claude": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+        "codex": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+        "antigravity": {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"},
+    },
+    "light": {
+        "claude": {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"},
+        "codex": {"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+        "antigravity": {"agent": "antigravity", "model": "gemini-4-neon", "effort": "medium"},
+    },
 }
-ROLE_DEFAULT_EFFORT: dict[str, str] = {
-    "git-operator": "medium",
+ROLE_TIERS: dict[str, str] = {
+    "worker": "deep",
+    "reviewer": "deep",
+    "architect": "deep",
+    "planner": "deep",
+    "designer": "deep",
+    "task-lead": "light",
+    "git-operator": "light",
 }
 QUOTA_SWITCH_THRESHOLD = 85
 
@@ -111,8 +127,8 @@ def _provider_has_extra_usage(rl: dict[str, Any]) -> bool:
     return isinstance(bal, (int, float)) and bal > 0
 
 
-def _provider_exhausted(pct: Optional[int], has_extra: bool) -> bool:
-    return pct is not None and pct >= 100 and not has_extra
+def _provider_errored(rl: dict[str, Any]) -> bool:
+    return isinstance(rl, dict) and bool(rl) and rl.get("status") not in (None, "ok")
 
 
 def _provider_healthy(pct: Optional[int], has_extra: bool) -> bool:
@@ -133,14 +149,29 @@ def _profile_args(prof: dict[str, str]) -> list[str]:
     return out
 
 
+def _tier_profiles(tier: str) -> dict[str, dict[str, str]]:
+    if tier not in MODEL_TIERS:
+        raise SystemExit(f"Unknown model tier: {tier} (expected one of: {', '.join(MODEL_TIERS)})")
+    return MODEL_TIERS[tier]
+
+
+def _role_tier(role: str, prefer_reviewer: bool = False) -> str:
+    if prefer_reviewer:
+        return "deep"
+    return ROLE_TIERS.get(role, DEFAULT_TIER)
+
+
 def pick_worker_profile(
     rate_limits: Optional[dict[str, Any]] = None,
     prefer_opposite_of: Optional[str] = None,
+    tier: str = DEFAULT_TIER,
 ) -> dict[str, Any]:
-    """Default to Claude Opus 5.5 high; switch to Codex Astra high if Claude >= 85%.
+    """Select an agent profile from `tier` (`deep` or `light`) with 3-vendor quota fallback.
 
-    Also selects `reviewer` from the opposite vendor whenever its quota is below the threshold.
+    Order: `claude` -> `codex` (when `claude` >= 85% or unavailable) -> `antigravity` (when both are constrained/unavailable).
+    Also selects an opposite-vendor `reviewer` within the tier whenever another healthy vendor is available.
     """
+    profiles = _tier_profiles(tier)
     if rate_limits is None:
         orca_bin = shutil.which("orca") if os.environ.get("FACTORY_ORCA_LIVE") != "0" else None
         if orca_bin:
@@ -154,53 +185,83 @@ def pick_worker_profile(
 
     claude_rl = rate_limits.get("claude", {})
     codex_rl = rate_limits.get("codex", {})
+    agy_rl = rate_limits.get("antigravity", {})
     claude_pct = _provider_used_percent(claude_rl)
     codex_pct = _provider_used_percent(codex_rl)
+    agy_pct = _provider_used_percent(agy_rl)
     claude_extra = _provider_has_extra_usage(claude_rl)
     codex_extra = _provider_has_extra_usage(codex_rl)
-    claude_exhausted = _provider_exhausted(claude_pct, claude_extra)
-    codex_exhausted = _provider_exhausted(codex_pct, codex_extra)
+    agy_extra = _provider_has_extra_usage(agy_rl)
     claude_healthy = _provider_healthy(claude_pct, claude_extra)
     codex_healthy = _provider_healthy(codex_pct, codex_extra)
+    claude_err = _provider_errored(claude_rl)
+    codex_err = _provider_errored(codex_rl)
+    agy_err = _provider_errored(agy_rl)
+    # Antigravity may not report quota percentages in every environment; treat absent non-error data as usable fallback.
+    agy_healthy = _provider_healthy(agy_pct, agy_extra) if agy_pct is not None else not agy_err
+    no_quota_data = (
+        claude_pct is None
+        and codex_pct is None
+        and agy_pct is None
+        and not claude_err
+        and not codex_err
+        and not agy_err
+    )
 
-    chosen = "claude"
     ask_user = False
-    reason = "default (claude)"
-
-    if claude_pct is not None and not claude_healthy:
-        if codex_healthy:
-            chosen = "codex"
+    if no_quota_data or claude_healthy:
+        chosen = "claude"
+        reason = "default (claude)"
+    elif codex_healthy:
+        chosen = "codex"
+        if claude_pct is not None:
             extra_note = " with extraUsage" if codex_extra and codex_pct is not None and codex_pct >= QUOTA_SWITCH_THRESHOLD else ""
             reason = f"claude at {claude_pct}% (>= {QUOTA_SWITCH_THRESHOLD}%), falling back to codex ({codex_pct}%{extra_note})"
-        elif claude_exhausted and codex_pct is not None and not codex_exhausted:
-            chosen = "codex"
-            ask_user = True
-            reason = f"claude is exhausted ({claude_pct}%), falling back to codex ({codex_pct}%) while near limit"
         else:
-            ask_user = True
-            reason = f"both claude ({claude_pct}%) and codex ({codex_pct}%) are near limit (>= {QUOTA_SWITCH_THRESHOLD}%)"
-    elif claude_pct is None and codex_pct is not None:
-        chosen = "codex"
-        reason = "claude quota unavailable, using codex"
-
-    prof = dict(DEFAULT_AGENT_PROFILES[chosen])
-
-    base_for_review = prefer_opposite_of if prefer_opposite_of in DEFAULT_AGENT_PROFILES else chosen
-    other = "codex" if base_for_review == "claude" else "claude"
-    other_healthy = codex_healthy if other == "codex" else claude_healthy
-    base_exhausted = claude_exhausted if base_for_review == "claude" else codex_exhausted
-    other_exhausted = codex_exhausted if other == "codex" else claude_exhausted
-    other_pct = codex_pct if other == "codex" else claude_pct
-    no_quota_data = claude_pct is None and codex_pct is None
-    if no_quota_data or other_healthy or (base_exhausted and other_pct is not None and not other_exhausted):
-        rev_key = other
-    elif base_exhausted:
-        rev_key = chosen
+            reason = "claude quota unavailable, using codex"
+    elif agy_healthy:
+        chosen = "antigravity"
+        agy_note = f" ({agy_pct}%)" if agy_pct is not None else ""
+        if claude_pct is not None and codex_pct is not None:
+            reason = (
+                f"both claude ({claude_pct}%) and codex ({codex_pct}%) are near limit "
+                f"(>= {QUOTA_SWITCH_THRESHOLD}%), falling back to antigravity{agy_note}"
+            )
+        else:
+            reason = f"claude and codex are unavailable or near limit, falling back to antigravity{agy_note}"
     else:
-        rev_key = base_for_review
-    rev = dict(DEFAULT_AGENT_PROFILES[rev_key])
+        ask_user = True
+        pct_by_vendor = {"claude": claude_pct, "codex": codex_pct, "antigravity": agy_pct}
+        err_by_vendor = {"claude": claude_err, "codex": codex_err, "antigravity": agy_err}
+        chosen = next(
+            (v for v in VENDOR_PRIORITY if not err_by_vendor[v] and pct_by_vendor[v] is not None and pct_by_vendor[v] < 100),
+            next((v for v in VENDOR_PRIORITY if not err_by_vendor[v]), "claude"),
+        )
+        reason = (
+            f"all vendors are unavailable or near limit (>= {QUOTA_SWITCH_THRESHOLD}%): "
+            f"claude={claude_pct}%, codex={codex_pct}%, antigravity={agy_pct}%"
+        )
+
+    prof = dict(profiles[chosen])
+
+    def _vendor_available_for_review(vendor: str) -> bool:
+        if vendor == "claude":
+            return no_quota_data or claude_healthy
+        if vendor == "codex":
+            return no_quota_data or codex_healthy
+        if vendor == "antigravity":
+            return no_quota_data or agy_healthy
+        return vendor in profiles
+
+    base_for_review = prefer_opposite_of if prefer_opposite_of in profiles else chosen
+    rev_key = next(
+        (v for v in VENDOR_PRIORITY if v in profiles and v != base_for_review and _vendor_available_for_review(v)),
+        base_for_review,
+    )
+    rev = dict(profiles[rev_key])
 
     return {
+        "tier": tier,
         "recommended": prof,
         "flags": _profile_flags(prof),
         "reviewer": rev,
@@ -210,8 +271,10 @@ def pick_worker_profile(
         "usage": {
             "claudeUsedPercent": claude_pct,
             "codexUsedPercent": codex_pct,
+            "antigravityUsedPercent": agy_pct,
             "claudeExtraUsage": claude_extra,
             "codexExtraUsage": codex_extra,
+            "antigravityExtraUsage": agy_extra,
         },
     }
 
@@ -223,15 +286,17 @@ def _resolve_profile(
     model_override: Optional[str],
     effort_override: Optional[str],
     task_rec: Optional[dict[str, Any]],
-) -> dict[str, str]:
+) -> tuple[str, dict[str, str]]:
+    tier = _role_tier(role, prefer_reviewer)
+    profiles = _tier_profiles(tier)
     if agent_override:
-        if agent_override in DEFAULT_AGENT_PROFILES:
-            prof = dict(DEFAULT_AGENT_PROFILES[agent_override])
+        if agent_override in profiles:
+            prof = dict(profiles[agent_override])
         else:
             prof = {"agent": agent_override}
     else:
         worker_agent = str(task_rec.get("workerAgent") or "") if isinstance(task_rec, dict) else ""
-        q = pick_worker_profile(prefer_opposite_of=worker_agent or None)
+        q = pick_worker_profile(prefer_opposite_of=worker_agent or None, tier=tier)
         prof = dict(q["reviewer"] if prefer_reviewer else q["recommended"])
 
     if model_override:
@@ -240,9 +305,7 @@ def _resolve_profile(
         if not prof.get("model"):
             raise SystemExit("`--effort` requires `--model` (or an agent with a default model).")
         prof["effort"] = effort_override
-    elif prof.get("model") and role in ROLE_DEFAULT_EFFORT:
-        prof["effort"] = ROLE_DEFAULT_EFFORT[role]
-    return prof
+    return tier, prof
 
 
 def _read_text_or_file(value: str) -> str:
@@ -360,7 +423,7 @@ def launch_session(
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
 
     final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context)
-    prof = _resolve_profile(role, is_review, agent, model, effort, task_rec)
+    tier, prof = _resolve_profile(role, is_review, agent, model, effort, task_rec)
 
     is_ephemeral_git = role == "git-operator" and bool(raw_spec.strip())
     if role == "git-operator":
@@ -459,6 +522,7 @@ def launch_session(
         "role": role,
         "playbooks": effective_playbooks,
         "token": token,
+        "tier": tier,
         "profile": prof,
         "worktree": wt_arg,
         **({"sandbox": sandbox} if sandbox else {}),
