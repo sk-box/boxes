@@ -2,11 +2,10 @@
 """Software Factory CLI (`factory-git`).
 
 Commands:
-- init, start, finish, close, status : deterministic repo & task lifecycle (`factory.tasks`)
-- sandbox create|list|rm|prune       : disposable verification sandbox worktrees (`factory.tasks`)
-- launch, followup, quota            : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
-- register-session, git-agent        : resident Git session registry (`factory.sessions`)
-- close-session                      : close a kept-open Orca session tab
+- init, start, finish, push, rebase, pr create|edit, close, status : deterministic repo & task lifecycle (`factory.tasks`)
+- sandbox create|list|rm|prune                                     : disposable verification sandbox worktrees (`factory.tasks`)
+- launch, followup, quota                                          : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
+- close-session                                                    : close a kept-open Orca session tab
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from factory import launch, layout, sessions, tasks
+from factory import launch, layout, tasks
 
 
 def _dump(data: Any) -> None:
@@ -64,6 +63,58 @@ def cmd_finish(args: argparse.Namespace) -> int:
             task_id=args.task,
             message=args.message,
             checks_override=args.check,
+        )
+    )
+    return 0
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    _dump(
+        tasks.push_task(
+            Path(args.repo),
+            task_id=args.task,
+            remote=args.remote,
+        )
+    )
+    return 0
+
+
+def cmd_rebase(args: argparse.Namespace) -> int:
+    _dump(
+        tasks.rebase_task(
+            Path(args.repo),
+            task_id=args.task,
+            onto=args.onto,
+            remote=args.remote,
+            fetch=not args.no_fetch,
+        )
+    )
+    return 0
+
+
+def cmd_pr_create(args: argparse.Namespace) -> int:
+    _dump(
+        tasks.create_pr_task(
+            Path(args.repo),
+            task_id=args.task,
+            title=args.title,
+            body_file=args.body_file,
+            base=args.base,
+            draft=args.draft,
+            remote=args.remote,
+            push=not args.no_push,
+        )
+    )
+    return 0
+
+
+def cmd_pr_edit(args: argparse.Namespace) -> int:
+    _dump(
+        tasks.edit_pr_task(
+            Path(args.repo),
+            task_id=args.task,
+            title=args.title,
+            body_file=args.body_file,
         )
     )
     return 0
@@ -169,24 +220,6 @@ def cmd_quota(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_register_session(args: argparse.Namespace) -> int:
-    _dump(
-        sessions.register_session(
-            Path(args.repo).resolve(),
-            role=args.role,
-            session_id=args.session_id,
-            pane_key=args.pane_key,
-            dispatch_id=args.dispatch_id,
-        )
-    )
-    return 0
-
-
-def cmd_git_agent(args: argparse.Namespace) -> int:
-    _dump(sessions.git_agent_info(Path(args.repo).resolve()))
-    return 0
-
-
 def cmd_close_session(args: argparse.Namespace) -> int:
     """Close the tab of a session this caller started with `worker-start` (a discussion seat, a kept-open side).
 
@@ -251,6 +284,41 @@ def main() -> int:
     p_fin.add_argument("--check", action="append", default=[])
     p_fin.set_defaults(func=cmd_finish)
 
+    p_push = sub.add_parser("push", help="Push a task's feature branch from its isolated worktree under repo_lock")
+    p_push.add_argument("--repo", required=True)
+    p_push.add_argument("--task", required=True)
+    p_push.add_argument("--remote", default="origin")
+    p_push.set_defaults(func=cmd_push)
+
+    p_reb = sub.add_parser("rebase", help="Rebase a task's branch inside its isolated worktree (auto-aborts on conflict)")
+    p_reb.add_argument("--repo", required=True)
+    p_reb.add_argument("--task", required=True)
+    p_reb.add_argument("--onto", default=None)
+    p_reb.add_argument("--remote", default="origin")
+    p_reb.add_argument("--no-fetch", action="store_true")
+    p_reb.set_defaults(func=cmd_rebase)
+
+    p_pr = sub.add_parser("pr", help="Create or update a task-scoped pull request under repo_lock")
+    pr_sub = p_pr.add_subparsers(dest="pr_command", required=True)
+
+    p_pr_create = pr_sub.add_parser("create", help="Push the task branch (unless --no-push) and open a PR")
+    p_pr_create.add_argument("--repo", required=True)
+    p_pr_create.add_argument("--task", required=True)
+    p_pr_create.add_argument("--title", default=None)
+    p_pr_create.add_argument("--body-file", default=None)
+    p_pr_create.add_argument("--base", default=None)
+    p_pr_create.add_argument("--draft", action="store_true")
+    p_pr_create.add_argument("--remote", default="origin")
+    p_pr_create.add_argument("--no-push", action="store_true")
+    p_pr_create.set_defaults(func=cmd_pr_create)
+
+    p_pr_edit = pr_sub.add_parser("edit", help="Edit title/body of a task's PR")
+    p_pr_edit.add_argument("--repo", required=True)
+    p_pr_edit.add_argument("--task", required=True)
+    p_pr_edit.add_argument("--title", default=None)
+    p_pr_edit.add_argument("--body-file", default=None)
+    p_pr_edit.set_defaults(func=cmd_pr_edit)
+
     p_cl = sub.add_parser("close", help="Close a task (merged-local, merged-pr, or discarded) and clean up worktree, branch, and active docs")
     p_cl.add_argument("--repo", required=True)
     p_cl.add_argument("--task", required=True)
@@ -289,7 +357,7 @@ def main() -> int:
 
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
     p_la.add_argument("--repo", required=True)
-    p_la.add_argument("--role", choices=("task-lead", "planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
+    p_la.add_argument("--role", choices=("task-lead", "planner", "architect", "designer", "worker", "reviewer"), required=True)
     p_la.add_argument("--playbook", action="append", default=[], help="Playbook(s) under playbooks/<category>/<name>.md (short name or category/name, e.g. dev/frontend, design/ui-design, review, issue)")
     p_la.add_argument("--task", default=None)
     p_la.add_argument("--title", default=None)
@@ -323,18 +391,6 @@ def main() -> int:
     p_q = sub.add_parser("quota", help="Inspect Orca rateLimits and show recommended worker & reviewer flags")
     p_q.add_argument("--tier", choices=tuple(launch.MODEL_TIERS.keys()), default=launch.DEFAULT_TIER)
     p_q.set_defaults(func=cmd_quota)
-
-    p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=git-operator) in .factory/sessions.json")
-    p_reg.add_argument("--repo", required=True)
-    p_reg.add_argument("--role", choices=("concierge", "task-lead", "planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
-    p_reg.add_argument("--session-id", default=None)
-    p_reg.add_argument("--pane-key", default=None)
-    p_reg.add_argument("--dispatch-id", default=None)
-    p_reg.set_defaults(func=cmd_register_session)
-
-    p_ga = sub.add_parser("git-agent", help="Show the registered resident Git/GitHub session for this repo")
-    p_ga.add_argument("--repo", required=True)
-    p_ga.set_defaults(func=cmd_git_agent)
 
     p_cs = sub.add_parser("close-session", help="Close the tab of a session you started with worker-start")
     p_cs.add_argument("--dispatch", required=True)

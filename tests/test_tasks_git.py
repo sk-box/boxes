@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 import unittest
 from pathlib import Path
@@ -306,6 +308,193 @@ class CloseSafetyAndCleanupTests(_IsolatedGitOpsTestCase):
         closed = json.loads(run_factory_git(["close", "--repo", str(self.repo), "--task", "PR-REM", "--outcome", "merged-pr"]).stdout)
         self.assertEqual(closed["status"], "merged")
         self.assertFalse(wt.exists())
+
+
+class TaskScopedWrapperAndSyncTests(_IsolatedGitOpsTestCase):
+    """Task-scoped `push` / `rebase` / `pr create|edit` wrappers and `merged-pr` target branch sync."""
+
+    def _setup_origin(self) -> Path:
+        origin = self.base / "origin.git"
+        run_git(["init", "--bare", "-b", "main", str(origin)], self.base)
+        run_git(["remote", "add", "origin", str(origin)], self.repo)
+        run_git(["push", "-qu", "origin", "main"], self.repo)
+        return origin
+
+    def _make_mock_gh_env(self, log_file: Path) -> dict[str, str]:
+        bin_dir = self.base / "mock_gh_bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        gh_path = bin_dir / "gh"
+        gh_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"log = pathlib.Path({str(log_file)!r})\n"
+            "with log.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['pr', 'create']:\n"
+            "    print('https://github.com/example/repo/pull/77')\n"
+            "else:\n"
+            "    print('ok')\n",
+            encoding="utf-8",
+        )
+        gh_path.chmod(gh_path.stat().st_mode | stat.S_IXUSR)
+        return {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+    def test_push_and_pr_create_and_edit_wrappers_enforce_branch_bold_and_record_pr_url(self) -> None:
+        origin = self._setup_origin()
+        task = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "WRAP-1", "--title", "Add helper"]).stdout)
+        wt = Path(task["worktreePath"])
+        (wt / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "WRAP-1"])
+
+        # Explicit push publishes the task's feature branch to origin
+        pushed = json.loads(run_factory_git(["push", "--repo", str(self.repo), "--task", "WRAP-1"]).stdout)
+        self.assertTrue(pushed["pushed"])
+        self.assertEqual(pushed["branch"], task["branch"])
+        remote_heads = run_git(["ls-remote", "--heads", str(origin), task["branch"]], self.repo).stdout
+        self.assertIn(f"refs/heads/{task['branch']}", remote_heads)
+
+        # PR body with Markdown bold is rejected before touching gh
+        gh_log = self.base / "gh_calls.jsonl"
+        gh_env = self._make_mock_gh_env(gh_log)
+        bad_body = self.base / "bad-pr.md"
+        bad_body.write_text("## 概要\n- **太字**: 禁止\n", encoding="utf-8")
+        bad_res = run_factory_git(
+            ["pr", "create", "--repo", str(self.repo), "--task", "WRAP-1", "--body-file", str(bad_body)],
+            env_extra=gh_env,
+            check=False,
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("Markdown bold", bad_res.stderr)
+        self.assertFalse(gh_log.exists())
+
+        # Valid PR body pushes + creates PR and persists URL in tasks.json
+        ok_body = self.base / "ok-pr.md"
+        ok_body.write_text("## 概要\n- ヘルパー追加\n", encoding="utf-8")
+        created = json.loads(
+            run_factory_git(
+                ["pr", "create", "--repo", str(self.repo), "--task", "WRAP-1", "--body-file", str(ok_body), "--draft"],
+                env_extra=gh_env,
+            ).stdout
+        )
+        self.assertEqual(created["pr"], "https://github.com/example/repo/pull/77")
+        self.assertEqual(created["head"], task["branch"])
+        self.assertEqual(created["base"], "main")
+        self.assertTrue(created["draft"])
+
+        # PR edit targets the persisted PR URL and rejects bold bodies too
+        bad_edit = run_factory_git(
+            ["pr", "edit", "--repo", str(self.repo), "--task", "WRAP-1", "--body-file", str(bad_body)],
+            env_extra=gh_env,
+            check=False,
+        )
+        self.assertNotEqual(bad_edit.returncode, 0)
+
+        edited = json.loads(
+            run_factory_git(
+                ["pr", "edit", "--repo", str(self.repo), "--task", "WRAP-1", "--title", "Updated title", "--body-file", str(ok_body)],
+                env_extra=gh_env,
+            ).stdout
+        )
+        self.assertTrue(edited["edited"])
+        self.assertEqual(edited["pr"], "https://github.com/example/repo/pull/77")
+
+        calls = [json.loads(ln) for ln in gh_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[0][:4], ["pr", "create", "--head", task["branch"]])
+        self.assertIn("--draft", calls[0])
+        self.assertEqual(calls[1][:3], ["pr", "edit", "https://github.com/example/repo/pull/77"])
+
+    def test_rebase_wrapper_rebases_cleanly_rejects_dirty_and_auto_aborts_on_conflict(self) -> None:
+        self._setup_origin()
+        task = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "REB-1", "--title", "Rebase me"]).stdout)
+        wt = Path(task["worktreePath"])
+        (wt / "feature.py").write_text("X = 1\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "REB-1"])
+
+        # Advance main with a non-conflicting commit and push to origin
+        (self.repo / "upstream.txt").write_text("from main\n", encoding="utf-8")
+        run_git(["add", "upstream.txt"], self.repo)
+        run_git(["commit", "-qm", "upstream change"], self.repo)
+        run_git(["push", "-q", "origin", "main"], self.repo)
+
+        # Dirty worktree is refused before rebasing
+        (wt / "scratch.txt").write_text("dirty\n", encoding="utf-8")
+        dirty_res = run_factory_git(["rebase", "--repo", str(self.repo), "--task", "REB-1"], check=False)
+        self.assertNotEqual(dirty_res.returncode, 0)
+        self.assertIn("uncommitted changes", dirty_res.stderr)
+        (wt / "scratch.txt").unlink()
+
+        # Clean rebase succeeds and picks up upstream.txt
+        rebased = json.loads(run_factory_git(["rebase", "--repo", str(self.repo), "--task", "REB-1"]).stdout)
+        self.assertTrue(rebased["rebased"])
+        self.assertEqual(rebased["onto"], "origin/main")
+        self.assertTrue((wt / "upstream.txt").is_file())
+
+        # Conflicting change on both main and task branch aborts cleanly
+        (self.repo / "app.py").write_text("def add(a, b):\n    return a + b  # main\n", encoding="utf-8")
+        run_git(["add", "app.py"], self.repo)
+        run_git(["commit", "-qm", "main edits app.py"], self.repo)
+        run_git(["push", "-q", "origin", "main"], self.repo)
+
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b  # feature\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "REB-1"])
+
+        conflict = run_factory_git(["rebase", "--repo", str(self.repo), "--task", "REB-1"], check=False)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("aborted cleanly", conflict.stderr)
+        # No half-rebased state left behind in worktree
+        self.assertEqual(run_git(["status", "--porcelain"], wt).stdout.strip(), "")
+        self.assertEqual(run_git(["branch", "--show-current"], wt).stdout.strip(), task["branch"])
+
+    def test_close_merged_pr_syncs_local_target_from_origin_and_preserves_dirty_main_checkout(self) -> None:
+        origin = self._setup_origin()
+
+        # Case 1: PR merged on remote (via separate clone) while local main is still behind
+        t1 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "SYNC-1", "--title", "Remote PR"]).stdout)
+        wt1 = Path(t1["worktreePath"])
+        (wt1 / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef remote_ok():\n    return 1\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "SYNC-1"])
+        run_factory_git(["push", "--repo", str(self.repo), "--task", "SYNC-1"])
+
+        # Simulate GitHub squash-merge on origin/main from a separate clone
+        remote_clone = self.base / "remote_clone"
+        run_git(["clone", "-q", str(origin), str(remote_clone)], self.base)
+        run_git(["config", "user.name", "Test"], remote_clone)
+        run_git(["config", "user.email", "test@example.com"], remote_clone)
+        run_git(["merge", "-q", "--squash", f"origin/{t1['branch']}"], remote_clone)
+        run_git(["commit", "-qm", "Squash PR #1"], remote_clone)
+        run_git(["push", "-q", "origin", "main"], remote_clone)
+        remote_main_sha = run_git(["rev-parse", "HEAD"], remote_clone).stdout.strip()
+
+        closed1 = json.loads(
+            run_factory_git(
+                ["close", "--repo", str(self.repo), "--task", "SYNC-1", "--outcome", "merged-pr", "--pr", "https://example/pr/1"]
+            ).stdout
+        )
+        self.assertEqual(closed1["status"], "merged")
+        self.assertTrue(closed1["targetSynced"])
+        self.assertFalse(wt1.exists())
+        self.assertEqual(run_git(["rev-parse", "main"], self.repo).stdout.strip(), remote_main_sha)
+
+        # Case 2: Main checkout has uncommitted edits; merged-pr still closes safely without clobbering main checkout
+        t2 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "SYNC-2", "--title", "Dirty main"]).stdout)
+        wt2 = Path(t2["worktreePath"])
+        (wt2 / "second.py").write_text("Y = 2\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "SYNC-2"])
+        run_factory_git(["push", "--repo", str(self.repo), "--task", "SYNC-2"])
+
+        run_git(["fetch", "-q", "origin"], remote_clone)
+        run_git(["merge", "-q", "--squash", f"origin/{t2['branch']}"], remote_clone)
+        run_git(["commit", "-qm", "Squash PR #2"], remote_clone)
+        run_git(["push", "-q", "origin", "main"], remote_clone)
+
+        (self.repo / "local_note.txt").write_text("keep me untouched\n", encoding="utf-8")
+        closed2 = json.loads(
+            run_factory_git(["close", "--repo", str(self.repo), "--task", "SYNC-2", "--outcome", "merged-pr"]).stdout
+        )
+        self.assertEqual(closed2["status"], "merged")
+        self.assertFalse(closed2["targetSynced"])
+        self.assertFalse(wt2.exists())
+        self.assertEqual((self.repo / "local_note.txt").read_text(encoding="utf-8"), "keep me untouched\n")
 
 
 if __name__ == "__main__":

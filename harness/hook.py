@@ -231,13 +231,11 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
         raw_prompt = agents.first_prompts(event)
         new_role = sessions.parse_role_token(raw_prompt)
         if new_role:
-            ephemeral = new_role == "git-operator" and sessions.is_ephemeral_git_prompt(raw_prompt)
             res = sessions.declare(
                 ctx.main_repo,
                 event.own_session_ids,
                 new_role,
                 worktree=ctx.worktree_root,
-                ephemeral=ephemeral,
             )
             if res.get("changed"):
                 messages.append(f"このセッションの役割は `{new_role}` として登録された。")

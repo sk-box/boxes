@@ -1,9 +1,9 @@
 """Model/quota selection and unified Orca session launching (`factory-git launch` / `followup`).
 
 Hides:
-- Orthogonal Role (`task-lead` / `planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
+- Orthogonal Role (`task-lead` / `planner` / `architect` / `designer` / `worker` / `reviewer`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
 - Two-layer model selection: `deep` / `light` tier presets across hook-supported agents (`claude` / `codex` / `antigravity`) and role-to-tier mapping, with quota fallback and opposite-vendor reviewer selection
-- Prepending role tokens (`urt` / `urp` / `ura` / `urd` / `urw` / `urr` / `urg`) and playbooks to launch specs
+- Prepending role tokens (`urt` / `urp` / `ura` / `urd` / `urw` / `urr`) and playbooks to launch specs
 - Enforcing non-empty discussion context for `discussion` playbook seats
 - Tracking per-task `task-lead` / `worker` / `reviewer` dispatch IDs for same-context follow-ups (`factory-git followup`) vs fresh launches
 - Assembling `orca orchestration worker-start` / `send` / `worker-release` arguments
@@ -43,7 +43,6 @@ ROLE_TIERS: dict[str, str] = {
     "planner": "deep",
     "designer": "deep",
     "task-lead": "light",
-    "git-operator": "light",
 }
 QUOTA_SWITCH_THRESHOLD = 85
 
@@ -54,14 +53,12 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "designer": "urd",
     "worker": "urw",
     "reviewer": "urr",
-    "git-operator": "urg",
 }
 FOLLOWUP_ROLES = frozenset({"task-lead", "worker", "reviewer"})
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
     "task-lead": ("ops/task-lead",),
     "designer": ("design/ui-design",),
     "reviewer": ("dev/review",),
-    "git-operator": ("ops/git-ops",),
 }
 
 DISCUSSION_CTX_HEADING_RE = re.compile(r"^[ \t]*#{1,4}[ \t]*(?:ここまでの経緯|これまでの経緯)", re.M)
@@ -419,22 +416,13 @@ def launch_session(
         raw_spec = sp.read_text(encoding="utf-8")
     elif spec_text:
         raw_spec = spec_text
-    elif role != "git-operator":
+    else:
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
 
     final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context)
     tier, prof = _resolve_profile(role, is_review, agent, model, effort, task_rec)
 
-    is_ephemeral_git = role == "git-operator" and bool(raw_spec.strip())
-    if role == "git-operator":
-        if is_ephemeral_git:
-            base_title = title or (task_rec["title"] if task_rec else (task_id or repo.name))
-            effective_title = base_title if base_title.startswith(("Git：", "Git:", "Git ")) else f"Git：{base_title}"
-            effective_keep_open = keep_open
-        else:
-            effective_title = title or f"Git 常駐 {repo.name}"
-            effective_keep_open = True
-    elif role == "task-lead":
+    if role == "task-lead":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "タスク"))
         effective_title = (
             base_title
@@ -487,7 +475,7 @@ def launch_session(
         wt_arg = f"path:{Path(sb_path_raw).resolve()}"
     elif worktree:
         wt_arg = worktree
-    elif task_rec and role not in ("git-operator", "task-lead"):
+    elif task_rec and role != "task-lead":
         if task_rec.get("orcaWorktreeId"):
             wt_arg = f"id:{task_rec['orcaWorktreeId']}"
         elif task_rec.get("worktreePath"):
@@ -526,7 +514,6 @@ def launch_session(
         "profile": prof,
         "worktree": wt_arg,
         **({"sandbox": sandbox} if sandbox else {}),
-        **({"ephemeral": True} if is_ephemeral_git else {}),
         "title": effective_title,
         "keepOpen": effective_keep_open,
         "specFile": str(out_spec),
@@ -563,19 +550,6 @@ def launch_session(
         tasks.record_task_dispatch(repo, task_id, role, dispatch_id)
         info["dispatchId"] = dispatch_id
 
-    if role == "git-operator" and isinstance(orca_out, dict):
-        result_obj = orca_out.get("result") if isinstance(orca_out.get("result"), dict) else orca_out
-        session_id = result_obj.get("orcaSessionId") or result_obj.get("sessionId")
-        pane_key = result_obj.get("paneKey")
-        if dispatch_id or session_id:
-            info["registered"] = sessions.register_session(
-                repo,
-                role="git-operator",
-                session_id=str(session_id) if session_id else None,
-                pane_key=str(pane_key) if pane_key else None,
-                dispatch_id=str(dispatch_id) if dispatch_id else None,
-                ephemeral=is_ephemeral_git,
-            )
     return info
 
 

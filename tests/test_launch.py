@@ -359,9 +359,8 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertIn("一次資料：共有図", out["spec"])
         self.assertEqual(prefixed["title"], "デザイン：既存")
 
-    def test_git_operator_category_and_short_playbooks_resolve_and_unknown_playbook_fails(self) -> None:
+    def test_category_and_short_playbooks_resolve_and_unknown_role_or_playbook_fails(self) -> None:
         with clean_factory_env():
-            git_out = launch.launch_session(self.repo, role="git-operator", dry_run=True)
             fe_out = launch.launch_session(
                 self.repo, role="worker", task_id="T-L1", playbooks=["dev/frontend"], spec_text="UI実装", dry_run=True
             )
@@ -371,11 +370,6 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
             arch_out = launch.launch_session(
                 self.repo, role="architect", playbooks=["architecture"], spec_text="設計", dry_run=True
             )
-
-        self.assertEqual(git_out["token"], "urg")
-        self.assertEqual(git_out["playbooks"], ["ops/git-ops"])
-        self.assertTrue(git_out["keepOpen"])
-        self.assertTrue(git_out["spec"].startswith('urg\n<playbook name="ops/git-ops">\n# Git / GitHub オペレーション'))
 
         self.assertEqual(fe_out["playbooks"], ["dev/frontend"])
         self.assertTrue(fe_out["spec"].startswith('urw\n<playbook name="dev/frontend">\n# フロントエンド実装'))
@@ -392,9 +386,12 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 launch.launch_session(
                     self.repo, role="worker", task_id="T-L1", playbooks=["nonexistent"], spec_text="x", dry_run=True
                 )
+            with self.assertRaises(SystemExit) as removed_role:
+                launch.launch_session(self.repo, role="git-operator", spec_text="x", dry_run=True)
         self.assertIn("Unknown playbook", str(bad_pb.exception))
+        self.assertIn("Unsupported launch role", str(removed_role.exception))
 
-    def test_task_lead_and_one_shot_git_operator_launch_options(self) -> None:
+    def test_task_lead_and_specialist_launch_titles_and_options(self) -> None:
         with clean_factory_env():
             lead = launch.launch_session(
                 self.repo,
@@ -402,14 +399,6 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 task_id="T-L1",
                 title="検索改善",
                 spec_text="Issue #10 を設計からPR作成まで進める",
-                dry_run=True,
-            )
-            ephemeral_git = launch.launch_session(
-                self.repo,
-                role="git-operator",
-                task_id="T-L1",
-                title="finish と PR 作成",
-                spec_text="factory-git finish と PR 作成を実行して結果を返す",
                 dry_run=True,
             )
 
@@ -421,16 +410,6 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(lead["tier"], "light")
         self.assertEqual(lead["profile"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
         self.assertTrue(lead["spec"].startswith('urt\n<playbook name="ops/task-lead">\n# タスク実行監督'))
-
-        self.assertEqual(ephemeral_git["token"], "urg")
-        self.assertEqual(ephemeral_git["playbooks"], ["ops/git-ops"])
-        self.assertEqual(ephemeral_git["title"], "Git：finish と PR 作成")
-        self.assertEqual(ephemeral_git["worktree"], "current")
-        self.assertTrue(ephemeral_git["ephemeral"])
-        self.assertFalse(ephemeral_git["keepOpen"])
-        self.assertNotIn("--keep-open", ephemeral_git["command"])
-        self.assertEqual(ephemeral_git["tier"], "light")
-        self.assertEqual(ephemeral_git["profile"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
 
         with clean_factory_env():
             w = launch.launch_session(self.repo, role="worker", task_id="T-L1", spec_text="実装", dry_run=True)
@@ -529,14 +508,13 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 )
         self.assertIn("--model", str(bad_effort.exception))
 
-    def test_role_tier_assignment_maps_task_lead_and_git_operator_to_light_and_judgment_roles_to_deep(self) -> None:
+    def test_role_tier_assignment_maps_task_lead_to_light_and_judgment_roles_to_deep(self) -> None:
         with clean_factory_env():
             lead_default = launch.launch_session(self.repo, role="task-lead", spec_text="進行", dry_run=True)
             lead_codex = launch.launch_session(self.repo, role="task-lead", agent="codex", spec_text="進行", dry_run=True)
             lead_agy = launch.launch_session(self.repo, role="task-lead", agent="antigravity", spec_text="進行", dry_run=True)
             lead_override = launch.launch_session(self.repo, role="task-lead", effort="high", spec_text="進行", dry_run=True)
-            git_default = launch.launch_session(self.repo, role="git-operator", dry_run=True)
-            git_unknown = launch.launch_session(self.repo, role="git-operator", agent="opencode", dry_run=True)
+            lead_unknown = launch.launch_session(self.repo, role="task-lead", agent="opencode", spec_text="進行", dry_run=True)
             deep_launches = [
                 ("planner", launch.launch_session(self.repo, role="planner", spec_text="起票", dry_run=True)),
                 ("architect", launch.launch_session(self.repo, role="architect", spec_text="設計", dry_run=True)),
@@ -550,11 +528,8 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(lead_codex["profile"], {"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
         self.assertEqual(lead_agy["profile"], {"agent": "antigravity", "model": "gemini-4-neon", "effort": "medium"})
         self.assertEqual(lead_override["profile"]["effort"], "high")
-
-        self.assertEqual(git_default["tier"], "light")
-        self.assertEqual(git_default["profile"], {"agent": "claude", "model": "claude-sonnet-5-5", "effort": "medium"})
-        self.assertEqual(git_unknown["profile"], {"agent": "opencode"})
-        self.assertNotIn("--effort", git_unknown["command"])
+        self.assertEqual(lead_unknown["profile"], {"agent": "opencode"})
+        self.assertNotIn("--effort", lead_unknown["command"])
 
         for role_name, out in deep_launches:
             with self.subTest(role=role_name):
@@ -563,7 +538,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
 
 
 class LaunchCliIntegrationTests(unittest.TestCase):
-    """End-to-end `factory-git launch`, `quota`, and `git-agent` CLI behavior against a mock `orca` binary."""
+    """End-to-end `factory-git launch`, `followup`, and `quota` CLI behavior against a mock `orca` binary."""
 
     def setUp(self) -> None:
         self._tmp, self.base, repo_path = make_temp_repo_root()
@@ -613,19 +588,15 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         self.assertTrue(r_spec.startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
         self.assertIn("</playbook>\n\nReview search", r_spec)
 
-    def test_resident_git_operator_launch_auto_registers_and_quota_cli_skips_errored_vendor(self) -> None:
+    def test_quota_cli_skips_errored_vendor_and_supports_light_tier(self) -> None:
         mock_env = create_mock_orca(
-            self.base / "mock_bin_git",
+            self.base / "mock_bin_quota",
             "#!/usr/bin/env python3\n"
             "import json, sys\n"
-            "if sys.argv[1:3] == ['agent', 'list']:\n"
-            "    print(json.dumps({'result': {'agents': [{'orcaSessionId': 'orca-git-live'}]}}))\n"
-            "elif sys.argv[1:3] == ['account', 'list']:\n"
+            "if sys.argv[1:3] == ['account', 'list']:\n"
             "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'error'}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
-            "elif '--json' not in sys.argv:\n"
-            "    print('Started git worker (plain text without --json)')\n"
             "else:\n"
-            "    print(json.dumps({'result': {'dispatchId': 'disp-auto-1', 'sessionId': 'structworker_1'}}))\n",
+            "    print(json.dumps({'ok': True}))\n",
         )
 
         quota_out = json.loads(run_factory_git(["quota"], env_extra=mock_env).stdout)
@@ -637,15 +608,12 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         self.assertEqual(quota_light_out["tier"], "light")
         self.assertEqual(quota_light_out["recommended"], {"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
 
-        launch_out = json.loads(
-            run_factory_git(["launch", "--repo", str(self.repo), "--role", "git-operator"], env_extra=mock_env).stdout
+        removed_role = run_factory_git(
+            ["launch", "--repo", str(self.repo), "--role", "git-operator", "--spec", "x"],
+            env_extra=mock_env,
+            check=False,
         )
-        self.assertEqual(launch_out["registered"]["dispatchId"], "disp-auto-1")
-
-        git_agent_out = json.loads(
-            run_factory_git(["git-agent", "--repo", str(self.repo)], env_extra=mock_env).stdout
-        )
-        self.assertIsNotNone(git_agent_out["gitAgent"])
+        self.assertNotEqual(removed_role.returncode, 0)
 
     def test_worker_and_reviewer_followup_reuses_and_advances_dispatch_and_fresh_launch_releases_previous(self) -> None:
         run_factory_git(["start", "--repo", str(self.repo), "--task", "T-FU", "--title", "Polish release notes"])
@@ -785,41 +753,6 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         )
         self.assertNotEqual(closed.returncode, 0)
         self.assertIn("already `discarded`", closed.stderr)
-
-    def test_one_shot_git_operator_does_not_overwrite_resident_git_agent_json(self) -> None:
-        mock_env = create_mock_orca(
-            self.base / "mock_bin_ephemeral_git",
-            "#!/usr/bin/env python3\n"
-            "import json, sys\n"
-            "argv = sys.argv[1:]\n"
-            "if argv[:2] == ['account', 'list']:\n"
-            "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'ok', 'weekly': {'usedPercent': 10}}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
-            "elif argv[:2] == ['orchestration', 'worker-start']:\n"
-            "    is_resident = '--keep-open' in argv\n"
-            "    did = 'ctx_resident' if is_resident else 'ctx_oneshot'\n"
-            "    sid = 'sess_resident' if is_resident else 'sess_oneshot'\n"
-            "    print(json.dumps({'ok': True, 'result': {'dispatchId': did, 'orcaSessionId': sid}}))\n"
-            "elif argv[:2] == ['agent', 'list']:\n"
-            "    print(json.dumps({'result': {'agents': [{'orcaSessionId': 'sess_resident'}, {'orcaSessionId': 'sess_oneshot'}]}}))\n"
-            "else:\n"
-            "    print(json.dumps({'ok': True}))\n",
-        )
-
-        run_factory_git(["launch", "--repo", str(self.repo), "--role", "git-operator"], env_extra=mock_env)
-        oneshot = json.loads(
-            run_factory_git(
-                ["launch", "--repo", str(self.repo), "--role", "git-operator", "--title", "start worktree", "--spec", "worktree作成"],
-                env_extra=mock_env,
-            ).stdout
-        )
-        self.assertTrue(oneshot["ephemeral"])
-        self.assertTrue(oneshot["registered"]["ephemeral"])
-
-        ga = json.loads((self.repo / ".factory" / "git-agent.json").read_text(encoding="utf-8"))
-        self.assertEqual(ga["dispatchId"], "ctx_resident")
-        stored_sessions = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
-        self.assertEqual(stored_sessions["sess_oneshot"]["role"], "git-operator")
-        self.assertTrue(stored_sessions["sess_oneshot"]["ephemeral"])
 
     def test_task_lead_launch_with_task_records_dispatch_and_supports_followup(self) -> None:
         run_factory_git(["start", "--repo", str(self.repo), "--task", "T-LEAD", "--title", "Lead task"])

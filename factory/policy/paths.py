@@ -19,7 +19,7 @@ PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to
 
 @dataclass(frozen=True)
 class PolicyContext:
-    role: Optional[str]  # "concierge" | "task-lead" | "planner" | "architect" | "designer" | "worker" | "reviewer" | "git-operator" | None (undeclared)
+    role: Optional[str]  # "concierge" | "task-lead" | "planner" | "architect" | "designer" | "worker" | "reviewer" | None (undeclared)
     main_repo: Path
     worktree_root: Path
     allowed_root: Path
@@ -148,8 +148,8 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     if is_orca_chat_scratch(raw_path, ctx):
         return inline_visual_error(resolved, ctx)
 
-    # 1. Protected factory wiring files (no declared non-git-operator session edits these by hand)
-    if role not in ("git-operator", None):
+    # 1. Protected factory wiring files (no declared session edits these by hand)
+    if role is not None:
         norm = resolved.replace("\\", "/")
         for prot in layout.PROTECTED_PATHS:
             if norm.endswith("/" + prot):
@@ -203,7 +203,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
         if why:
             return (
                 "RBAC",
-                f"[RBAC:concierge] {why}（{resolved}）。Alternative: 常駐 git-operator で worktree を作り、`factory-git launch` でワーカーへ渡す。"
+                f"[RBAC:concierge] {why}（{resolved}）。Alternative: `factory-git launch --role task-lead` でタスク実行監督へ委譲する。"
                 "リポが追跡していないファイルと、リポの外のファイルは窓口が自分で編集できる。",
             )
         return None
@@ -211,7 +211,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     if role in ("reviewer", "architect") and _is_in_sandbox(resolved, ctx):
         return None
 
-    if role in ("task-lead", "planner", "architect", "reviewer", "designer", "git-operator"):
+    if role in ("task-lead", "planner", "architect", "reviewer", "designer"):
         return (
             "RBAC",
             f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). "

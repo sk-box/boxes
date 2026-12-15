@@ -24,15 +24,14 @@
 - 同一論点で 3 周目に入る、またはテスト・環境・権限の詰まりが配下で抜けないときは、自動リトライを止め、再現事実・試行結果・詰まっている判断点を圧縮して `concierge` へ上げる。
 - `concierge` から途中の方針変更や追加指示（`send`）が届いたとき、古い前提で稼働中のヘルパーがあるなら、そのまま放置せず `orca orchestration worker-stop`（または `send --interrupt`）で止めてから新方針へ切り替える。
 
-### タスク内の Git / GitHub 操作は自分の配下ヘルパーとして短命 `git-operator` を呼ぶ
-- Orca の仕様上、`concierge` が起動した常駐 `git-operator` へ別ワーカーから `send` することはできない。
-- タスク内の `start`・`finish`・`git push`・`gh pr create`・`close`・`sandbox` 操作は、必ず依頼文を `/tmp/factory/<リポ名>/` へ書いたうえで、自分の配下ヘルパーとして短命 `git-operator` を起動する。
-  `/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role git-operator [--task <id>] --title "<操作名>" --spec-file <path>`
-- `--spec-file` を付けて起動した `git-operator` は常駐化せず、1 依頼を完了して `worker_done` を返したあと自動終了する。main リポ操作の直列排他は `factory-git` 側のファイルロックが担保する。
+### タスク内の Git / PR 操作は `factory-git` ラッパーで直接実行する
+- タスク内の `start`・`finish`・`push`・`rebase`・`pr create|edit`・`sandbox` 操作は、別セッションを立てず `task-lead` 自身が `factory-git` ラッパーで直接実行する。
+- main リポ操作の直列排他・対象 worktree / ブランチ固定・競合時の自動 `--abort`・PR 本文の太字禁止は `factory-git` 側が担保する。
+- 生の書き込み系 `git`・書き込み系 `gh`（`gh pr merge`・Issue 操作含む）・`factory-git close` は Hook で禁止されている。`rebase` で競合が起きて自動 `--abort` された場合は、自分でプロダクトソースを触らず `worker` に解消を委譲する。
 
 ### 人間ゲートでの一時停止と完了報告（1 ゲート 1 通）
 - 途中ゲート（`lofi_confirm`・`hifi_confirm`・本物の設計分岐）：確認可能な状態（デザイン HTML をブラウザで開く等）を整えたら、`orca orchestration ask`（`--wait` なし）を 1 通だけ送り、そのままターンを終えて `concierge` の `reply` を待つ。回答前に推奨案で勝手に先行進行したり、追加の `--type status` を送って二重通知にしたりしない。
-- 最終ゲート（`delivery_confirm` ＝ PR 作成＋画面変更タスクの実画面オープン完了）：長時間待機による `Worker stopped / lost` を防ぐため、`ask` で生きたまま待たずにここでタスクを完了させる。開いたままにした `designer` 等があれば `factory-git close-session --dispatch <dispatchId>` で閉じ、PR URL・確認用 URL・要点・詳細ファイルパス（`review.md` / `report.md`）を圧縮して `orca orchestration send --type worker_done --outcome succeeded` の 1 通だけで `concierge` へ返す（承認後のマージ・`close` は `concierge` が短命 `git-operator` で実行し、修正指示があれば `concierge` から `followup` / `send` で再開される）。
+- 最終ゲート（`delivery_confirm` ＝ PR 作成＋画面変更タスクの実画面オープン完了）：長時間待機による `Worker stopped / lost` を防ぐため、`ask` で生きたまま待たずにここでタスクを完了させる。開いたままにした `designer` 等があれば `factory-git close-session --dispatch <dispatchId>` で閉じ、PR URL・確認用 URL・要点・詳細ファイルパス（`review.md` / `report.md`）を圧縮して `orca orchestration send --type worker_done --outcome succeeded` の 1 通だけで `concierge` へ返す（承認後のマージ・`close` は `concierge` が直接実行し、修正指示があれば `concierge` から `followup` / `send` で再開される）。
 - `concierge` へ送る `ask` や最終 `worker_done` には配下ログをそのまま貼らず、結論・判断に必要な事実（確認 URL・PR URL・対立する選択肢と推奨）・詳細ファイルパスだけに圧縮して返す。
 - 途中ゲートで `concierge` から承認や方針変更（`reply` または `send`）が戻ったら、そのまま次工程へ進める。
 
@@ -40,8 +39,13 @@
 
 - ヘルパー起動：
   `/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role architect|designer|worker|reviewer|planner [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`
-- タスク専属の短命 `git-operator` 起動（`--spec-file` 必須）：
-  `/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role git-operator [--task <id>] --title "<操作名>" --spec-file <path>`
+- タスク限定 Git / PR 操作（`task-lead` が直接実行）：
+  - worktree 作成：`/Users/skbox/orca/software-factory/bin/factory-git start --repo <repo> --task <id> --title "<title>" --mode orca`
+  - チェック＆ブランチコミット：`/Users/skbox/orca/software-factory/bin/factory-git finish --repo <repo> --task <id>`
+  - タスクブランチの push：`/Users/skbox/orca/software-factory/bin/factory-git push --repo <repo> --task <id>`
+  - worktree 限定の安全 rebase（競合時自動 `--abort`）：`/Users/skbox/orca/software-factory/bin/factory-git rebase --repo <repo> --task <id>`
+  - PR 作成（自動 push 付き）／更新：`/Users/skbox/orca/software-factory/bin/factory-git pr create --repo <repo> --task <id> --body-file <draft.md>` / `pr edit --repo <repo> --task <id> --body-file <draft.md>`
+  - 検証用サンドボックス：`/Users/skbox/orca/software-factory/bin/factory-git sandbox create --repo <repo> --task <id>` / `sandbox rm --repo <repo> --name <name>`
 - 同一文脈での追指示（`worker` / `reviewer`）：
   `/Users/skbox/orca/software-factory/bin/factory-git followup --repo <repo> --role worker|reviewer --task <id> --spec-file <path>`
 - 完了した対話／デザインヘルパーの終了：

@@ -44,7 +44,7 @@ class _SharedShellRepoMixin(unittest.TestCase):
 
 
 class DestructiveCommandSafetyTests(_SharedShellRepoMixin):
-    """Destructive filesystem and git commands are blocked across roles, including `git-operator`."""
+    """Destructive filesystem and git commands are blocked across all roles, including undeclared sessions."""
 
     def test_destructive_rm_targets_are_blocked_while_safe_tmp_cleanup_is_allowed(self) -> None:
         ctx = make_policy_context("concierge", self.repo)
@@ -60,8 +60,7 @@ class DestructiveCommandSafetyTests(_SharedShellRepoMixin):
                 verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), ctx)
                 self.assertEqual(verdict.allow, expected_allow, verdict.reason)
 
-    def test_destructive_git_and_protected_branch_pushes_are_blocked_even_for_git_operator(self) -> None:
-        ctx = make_policy_context("git-operator", self.repo, protected_branches=("main",), cwd=self.repo)
+    def test_destructive_git_and_protected_branch_pushes_are_blocked_across_roles(self) -> None:
         blocked_commands = [
             f"git -C {self.repo} reset --hard HEAD",
             f"git -C {self.repo} push --force origin feat",
@@ -73,14 +72,16 @@ class DestructiveCommandSafetyTests(_SharedShellRepoMixin):
             "git push origin +main",
         ]
 
-        for cmd in blocked_commands:
-            with self.subTest(cmd=cmd):
-                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), ctx)
-                self.assertFalse(verdict.allow)
-                self.assertEqual(verdict.code, "SAFETY")
+        for role in ("concierge", "task-lead", None):
+            ctx = make_policy_context(role, self.repo, protected_branches=("main",), cwd=self.repo)
+            for cmd in blocked_commands:
+                with self.subTest(role=role, cmd=cmd):
+                    verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), ctx)
+                    self.assertFalse(verdict.allow)
+                    self.assertEqual(verdict.code, "SAFETY")
 
     def test_heredoc_body_mentioning_git_reset_hard_is_not_blocked(self) -> None:
-        ctx = make_policy_context("git-operator", self.repo, protected_branches=("main",), cwd=self.repo)
+        ctx = make_policy_context("concierge", self.repo, protected_branches=("main",), cwd=self.repo)
         cmd = f"cat <<'EOF' > {ctx.tmp_dir}/note.md\nDo not run git reset --hard\nEOF"
 
         verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), ctx)
@@ -89,7 +90,7 @@ class DestructiveCommandSafetyTests(_SharedShellRepoMixin):
 
 
 class GitAndGitHubGateTests(_SharedShellRepoMixin):
-    """Git and GitHub write operations belong exclusively to `git-operator`; read-only queries stay open."""
+    """Raw git writes are blocked for all declared roles; GitHub writes belong to `concierge`; read-only queries stay open."""
 
     def test_readonly_git_commands_are_allowed_for_non_git_roles(self) -> None:
         cases = [
@@ -163,24 +164,34 @@ class GitAndGitHubGateTests(_SharedShellRepoMixin):
                 self.assertFalse(verdict.allow)
                 self.assertEqual(verdict.code, "GIT-GATE")
 
-    def test_git_and_github_writes_are_restricted_to_git_operator(self) -> None:
-        write_commands = [
+    def test_raw_git_writes_are_blocked_for_all_declared_roles_and_gh_writes_belong_to_concierge(self) -> None:
+        gh_write_commands = [
             'gh issue create --title "Backend: add endpoint" --body-file /tmp/factory/b.md',
             'gh issue edit 123 --body-file /tmp/factory/b.md',
             'gh issue comment 123 --body "updated"',
             "gh issue close 123",
-            'gh pr create --title "x" --body "y"',
+            "gh pr merge 42 --squash",
+        ]
+        raw_git_writes = [
             "git commit -m ok",
+            "git checkout -b rogue",
+            "git push origin feat-x",
+            "git rebase main",
         ]
 
-        git_ctx = make_policy_context("git-operator", self.repo)
-        for cmd in write_commands:
-            with self.subTest(role="git-operator", cmd=cmd):
-                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), git_ctx)
+        concierge = make_policy_context("concierge", self.repo)
+        for cmd in gh_write_commands:
+            with self.subTest(role="concierge", gh_cmd=cmd):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), concierge)
                 self.assertTrue(verdict.allow, verdict.reason)
+        for cmd in raw_git_writes:
+            with self.subTest(role="concierge", raw_git=cmd):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), concierge)
+                self.assertFalse(verdict.allow)
+                self.assertEqual(verdict.code, "GIT-GATE")
 
         for role, wt in (
-            ("concierge", self.repo),
+            ("task-lead", self.repo),
             ("planner", self.repo),
             ("architect", self.repo),
             ("reviewer", self.repo),
@@ -188,7 +199,7 @@ class GitAndGitHubGateTests(_SharedShellRepoMixin):
             ("worker", self.wt),
         ):
             ctx = make_policy_context(role, self.repo, worktree_root=wt)
-            for cmd in write_commands:
+            for cmd in gh_write_commands + raw_git_writes + ['gh pr create --title "x" --body "y"']:
                 with self.subTest(role=role, cmd=cmd):
                     verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=wt), ctx)
                     self.assertFalse(verdict.allow)
@@ -200,18 +211,18 @@ class GitAndGitHubGateTests(_SharedShellRepoMixin):
         self.assertFalse(chained.allow)
         self.assertEqual(chained.code, "GIT-GATE")
 
-    def test_readonly_gh_subcommands_are_allowed_and_write_subcommands_are_denied(self) -> None:
-        concierge = make_policy_context("concierge", self.repo)
+    def test_readonly_gh_subcommands_are_allowed_and_write_subcommands_are_denied_for_non_concierge(self) -> None:
+        task_lead = make_policy_context("task-lead", self.repo)
 
         for cmd in ("gh label list", "gh run list --limit 5", "gh release view v1", "gh search issues foo"):
             with self.subTest(allowed=cmd):
-                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), concierge)
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), task_lead)
                 self.assertTrue(verdict.allow, verdict.reason)
 
-        denied = policy.decide_pre_tool_use(shell_tool_event("gh label create foo", cwd=self.repo), concierge)
+        denied = policy.decide_pre_tool_use(shell_tool_event("gh label create foo", cwd=self.repo), task_lead)
         self.assertFalse(denied.allow)
         self.assertEqual(denied.code, "GIT-GATE")
-        self.assertIn("[GIT-GATE:concierge]", denied.reason)
+        self.assertIn("[GIT-GATE:task-lead]", denied.reason)
 
     def test_gh_api_allows_get_and_head_and_blocks_mutating_or_graphql_calls(self) -> None:
         reviewer = make_policy_context("reviewer", self.repo)
@@ -294,7 +305,7 @@ class ShellRedirectionAndHeredocTests(_SharedShellRepoMixin):
 
     def test_heredoc_body_quotes_and_dev_null_subshells_are_parsed_safely(self) -> None:
         concierge = make_policy_context("concierge", self.repo)
-        git_ctx = make_policy_context("git-operator", self.repo)
+        task_lead = make_policy_context("task-lead", self.repo)
 
         cases = [
             (
@@ -323,13 +334,13 @@ class ShellRedirectionAndHeredocTests(_SharedShellRepoMixin):
             ),
             (
                 "subshell stderr to /dev/null",
-                git_ctx,
+                task_lead,
                 "echo $(git status 2>/dev/null)",
                 True,
             ),
             (
                 "nested parentheses stderr to /dev/null",
-                git_ctx,
+                task_lead,
                 "((git status 2>/dev/null))",
                 True,
             ),
@@ -414,25 +425,25 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
         reviewer = make_policy_context("reviewer", self.repo)
         concierge = make_policy_context("concierge", self.repo)
         task_lead = make_policy_context("task-lead", self.repo)
-        git_op = make_policy_context("git-operator", self.repo)
 
         matrix = [
             (worker, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", False),
             (worker, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", False),
             (worker, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
-            (worker, f"{FGIT_BIN} register-session --repo {self.repo} --role git", False),
+            (worker, f"{FGIT_BIN} push --repo {self.repo} --task T-SH", False),
+            (worker, f"{FGIT_BIN} pr create --repo {self.repo} --task T-SH", False),
+            (worker, f"{FGIT_BIN} close --repo {self.repo} --task T-SH --outcome merged-pr", False),
             (worker, f"{FGIT_BIN} status --repo {self.repo}", True),
             (planner, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", False),
             (planner, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", False),
             (planner, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
-            (planner, f"{FGIT_BIN} register-session --repo {self.repo} --role git", False),
             (planner, f"{FGIT_BIN} status --repo {self.repo}", True),
             (reviewer, f"{FGIT_BIN} followup --repo {self.repo} --role reviewer --task T-SH --spec check --dry-run", False),
+            (reviewer, f"{FGIT_BIN} rebase --repo {self.repo} --task T-SH", False),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role task-lead --spec hi --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role reviewer --title PR1 --spec hi --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role architect --title inv --spec hi --dry-run", True),
-            (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role git-operator --spec-file /tmp/req.md --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role worker --task T-SH --spec hi --dry-run", False),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role designer --task T-SH --spec hi --dry-run", False),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role reviewer --task T-SH --spec hi --dry-run", False),
@@ -440,21 +451,31 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
             (concierge, f"{FGIT_BIN} followup --repo {self.repo} --role task-lead --task T-SH --spec fix --dry-run", True),
             (concierge, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", False),
             (concierge, f"{FGIT_BIN} followup --repo {self.repo} --role reviewer --task T-SH --spec check --dry-run", False),
-            (concierge, f"{FGIT_BIN} git-agent --repo {self.repo}", True),
+            (concierge, f"{FGIT_BIN} close --repo {self.repo} --task T-SH --outcome merged-pr", True),
+            (concierge, f"{FGIT_BIN} init {self.repo}", True),
+            (concierge, f"{FGIT_BIN} start --repo {self.repo} --task T-SH --title x", False),
             (concierge, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
+            (concierge, f"{FGIT_BIN} push --repo {self.repo} --task T-SH", False),
+            (concierge, f"{FGIT_BIN} rebase --repo {self.repo} --task T-SH", False),
+            (concierge, f"{FGIT_BIN} pr create --repo {self.repo} --task T-SH", False),
+            (concierge, f"{FGIT_BIN} pr edit --repo {self.repo} --task T-SH --title x", False),
             (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role worker --task T-SH --spec hi --dry-run", True),
             (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role designer --task T-SH --spec hi --dry-run", True),
             (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role reviewer --task T-SH --spec hi --dry-run", True),
-            (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role git-operator --spec-file /tmp/req.md --dry-run", True),
-            (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role git-operator --dry-run", False),
             (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role task-lead --spec nested --dry-run", False),
             (task_lead, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", True),
             (task_lead, f"{FGIT_BIN} followup --repo {self.repo} --role reviewer --task T-SH --spec check --dry-run", True),
             (task_lead, f"{FGIT_BIN} followup --repo {self.repo} --role task-lead --task T-SH --spec loop --dry-run", False),
             (task_lead, f"{FGIT_BIN} close-session --dispatch ctx_1", True),
-            (task_lead, f"{FGIT_BIN} register-session --repo {self.repo} --role git-operator", False),
-            (task_lead, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
-            (git_op, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", True),
+            (task_lead, f"{FGIT_BIN} start --repo {self.repo} --task T-SH --title x", True),
+            (task_lead, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", True),
+            (task_lead, f"{FGIT_BIN} push --repo {self.repo} --task T-SH", True),
+            (task_lead, f"{FGIT_BIN} rebase --repo {self.repo} --task T-SH", True),
+            (task_lead, f"{FGIT_BIN} pr create --repo {self.repo} --task T-SH --body-file /tmp/d.md", True),
+            (task_lead, f"{FGIT_BIN} pr edit --repo {self.repo} --task T-SH --title x", True),
+            (task_lead, f"{FGIT_BIN} close --repo {self.repo} --task T-SH --outcome merged-pr", False),
+            (task_lead, f"{FGIT_BIN} close --repo {self.repo} --task T-SH --outcome discarded", False),
+            (task_lead, f"{FGIT_BIN} init {self.repo}", False),
         ]
 
         for ctx, cmd, expected_allow in matrix:

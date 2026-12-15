@@ -14,7 +14,8 @@
 ### 意図と範囲の 4 要素で委譲する
 - 専門ロールへ渡す spec には、目的と終着状態、対象範囲と対象外、出力形式と保存先、参照する一次資料パスと外せない制約の 4 要素を揃える。
 - 開発タスク（新規着手も既存タスク・PR への追加修正もすべて）は、1 タスクにつき 1 本の `task-lead` へ預け、内部の工程バトン・技術小質問・リトライ通知を窓口へ流さない（窓口からの `worker` / `designer` / タスク内 `reviewer`・`architect` 直接起動と直接 `followup` はフックで禁止）。既存タスクへの追加修正や方針変更は `factory-git followup --role task-lead --task <id>`（未記録なら `launch --role task-lead --task <id>`）で渡す。
-- 1 往復で終わる単発作業（単発の調査・`discuss` 起動・外部 PR レビュー・連絡文下書き・単独の Git/GitHub 操作）だけを直接 `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）/ 短命 `git-operator`（`--spec-file` 付き）へ委譲する。
+- 1 往復で終わる単発作業（単発の調査・`discuss` 起動・外部 PR レビュー・連絡文下書き・Issue 下書き）だけを直接 `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）へ委譲する。
+- 人間承認後の統合・後片付け（`gh pr merge`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で窓口の応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
 - コード・DB・環境の単発調査は `architect`（`--task` なし）、要件・一次資料の調査は `planner` に任せ、完了報告と必要な節だけを受け取る。
 - 外部ガイドや一般基準を Web 調査する前に、`/Users/skbox/orca/software-factory/references/` を確認する。
@@ -37,12 +38,16 @@
 - `designer`：UI デザイン（既定：`design/ui-design`、成果物は worktree 内 `.factory/design/`）
 - `worker`：実装（性質に応じて `dev/frontend`・`dev/backend`・`dev/bugfix`）
 - `reviewer`：独立レビュー（既定：`dev/review`、内部実装および外部 PR）
-- `git-operator`：Git・GitHub 操作（既定：`ops/git-ops`、窓口配下は常駐 1 本、`task-lead` 配下は `--spec-file` 付きの短命実行）
 
 ## 主なコマンド
 
 - 開発タスクの監督起動（新規着手・既存タスクの追加修正）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`
 - 既存 `task-lead` への追指示（方針変更・追加修正）：`/Users/skbox/orca/software-factory/bin/factory-git followup --repo <repo> --role task-lead --task <id> --spec-file <path>`（または `orca orchestration send --to dispatch:<task-lead>`）
 - 単発の専門セッション起動（`planner`・`--task` なしの `architect`/`reviewer`）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
-- 単独の Git / GitHub 操作（Issue 起票/Close、マージ承認後のマージ・`factory-git close` 等、待機中通知なしの 1 回実行）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role git-operator --title "<操作名>" --spec-file <path>`
+- 承認後の統合・後片付け（窓口が直接実行）：
+  - PR マージ＋掃除：`gh pr merge <url> ...` のあと `/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome merged-pr --pr <url>`
+  - ローカルマージ＋掃除：`/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome merged-local [--into <branch>]`
+  - タスク破棄：`/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome discarded`
+- 外部 PR 確認用の使い捨てサンドボックス：`/Users/skbox/orca/software-factory/bin/factory-git sandbox create --repo <repo> --ref <ref>` / `sandbox rm --repo <repo> --name <name>`
+- Issue 操作（窓口が直接実行）：`gh issue create --body-file <path> ...` / `gh issue edit ...` / `gh issue close ...`
 - 完了した対話セッションの終了：`/Users/skbox/orca/software-factory/bin/factory-git close-session --dispatch <dispatchId>`

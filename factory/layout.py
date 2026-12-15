@@ -84,7 +84,7 @@ def save_json(path: Path, data: Any) -> None:
 
 @contextmanager
 def repo_lock(main_repo: Path) -> Iterator[None]:
-    """Serialize repo-level state/git mutations across concurrent task-lead / git-operator sessions."""
+    """Serialize repo-level state/git mutations across concurrent concierge / task-lead sessions."""
     lock_path = state_file(main_repo, "git.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lock_file:

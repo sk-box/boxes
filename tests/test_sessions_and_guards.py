@@ -181,12 +181,11 @@ class SessionDeclarationTests(_IsolatedFactoryRepoTestCase):
 
 
 class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
-    """Declaring `urc` retires prior concierge/git sessions and injects live factual state and blueprint."""
+    """Declaring `urc` retires prior concierge sessions and injects live factual state and blueprint."""
 
-    def test_urc_declaration_retires_prior_concierge_and_git_operator_and_injects_live_snapshot(self) -> None:
+    def test_urc_declaration_retires_prior_concierge_and_injects_live_snapshot(self) -> None:
         declare_role(self.repo, "urc", "old-concierge")
         with clean_factory_env():
-            sessions.register_session(self.repo, role="git-operator", session_id="old-git", dispatch_id="ctx_1")
             t = tasks.start_task(self.repo, task_id="T-OPEN", title="pending")
 
         res = declare_role(self.repo, "urc", "new-tab")
@@ -197,77 +196,32 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
         self.assertIn(t["branch"], ctx_text)
         self.assertIn(t["worktreePath"], ctx_text)
         self.assertIn("old-concierge", ctx_text)
-        self.assertIn("old-git", ctx_text)
         self.assertNotIn("handoff.md", ctx_text)
         self.assertIn("# 窓口運用・セッション起動（`ops/concierge.md`）", ctx_text)
         self.assertIn("## 工程ブループリント（`blueprint.yaml`）", ctx_text)
 
         stored = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
         self.assertEqual({k: v["role"] for k, v in stored.items()}, {"new-tab": "concierge"})
-        with clean_factory_env():
-            self.assertIsNone(sessions.git_agent_info(self.repo)["gitAgent"])
 
-    def test_urt_declaration_injects_task_lead_guide_and_urc_preserves_task_lead_and_ephemeral_git(self) -> None:
+    def test_urt_declaration_injects_task_lead_guide_and_urc_preserves_task_lead(self) -> None:
         declare_role(self.repo, "urc", "old-concierge")
         lead_ctx = declare_role(self.repo, "urt", "lead-1")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("# タスクリード（task-lead）", lead_ctx)
         self.assertIn("## 工程ブループリント（`blueprint.yaml`）", lead_ctx)
         self.assertIn("# 伝え方（全役割共通）", lead_ctx)
 
-        with clean_factory_env():
-            sessions.register_session(self.repo, role="git-operator", session_id="res-git-1", dispatch_id="ctx_res_1")
-            sessions.register_session(self.repo, role="git-operator", session_id="res-git-2", dispatch_id="ctx_res_2")
-            sessions.register_session(
-                self.repo, role="git-operator", session_id="eph-git-1", dispatch_id="ctx_eph_1", ephemeral=True
-            )
+        # Retired `urg` token is no longer recognized as a factory role
+        self.assertIsNone(sessions.parse_role_token("urg"))
+        self.assertIsNone(sessions.parse_role_token("uro"))
+        self.assertNotIn("git-operator", sessions.VALID_ROLES)
 
-        # Registering a new resident git-operator prunes the superseded resident row
-        before_urc = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
-        self.assertNotIn("res-git-1", before_urc)
-        self.assertIn("res-git-2", before_urc)
-        self.assertIn("eph-git-1", before_urc)
-
-        # Taking over with `urc` retires old concierge and resident git-operator, but preserves task-lead and ephemeral git-operator
+        # Taking over with `urc` retires old concierge while preserving running task-lead sessions
         declare_role(self.repo, "urc", "new-concierge")
         after_urc = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
         self.assertEqual(
             {k: v["role"] for k, v in after_urc.items()},
-            {"new-concierge": "concierge", "lead-1": "task-lead", "eph-git-1": "git-operator"},
+            {"new-concierge": "concierge", "lead-1": "task-lead"},
         )
-
-    def test_dispatched_oneshot_git_operator_marks_ephemeral_on_first_turn_before_registration(self) -> None:
-        oneshot_prompt = (
-            "You are a dispatched worker.\n=== TASK ===\n"
-            'urg\n<playbook name="ops/git-ops">\n# Git / GitHub\n</playbook>\n\n'
-            "worktree を作成して結果を返す"
-        )
-        resident_prompt = (
-            "You are a dispatched worker.\n=== TASK ===\n"
-            'urg\n<playbook name="ops/git-ops">\n# Git / GitHub\n</playbook>\n'
-        )
-        self.assertTrue(sessions.is_ephemeral_git_prompt(oneshot_prompt))
-        self.assertFalse(sessions.is_ephemeral_git_prompt(resident_prompt))
-
-        declare_role(
-            self.repo,
-            oneshot_prompt,
-            "oneshot-own",
-            env_extra={"ORCA_AGENT_SESSION_ID": "orca-oneshot-tab"},
-        )
-        stored = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
-        self.assertTrue(stored["oneshot-own"]["ephemeral"])
-        self.assertTrue(stored["orca-oneshot-tab"]["ephemeral"])
-        self.assertFalse((self.repo / ".factory" / "git-agent.json").exists())
-
-    def test_urc_declaration_removes_stale_git_agent_file_even_when_sessions_json_is_empty(self) -> None:
-        ga_path = self.repo / ".factory" / "git-agent.json"
-        ga_path.parent.mkdir(parents=True, exist_ok=True)
-        ga_path.write_text(json.dumps({"role": "git-operator", "dispatchId": "stale-1"}) + "\n", encoding="utf-8")
-        (self.repo / ".factory" / "sessions.json").write_text("{}\n", encoding="utf-8")
-
-        declare_role(self.repo, "urc", "fresh-concierge")
-
-        self.assertFalse(ga_path.exists())
 
     def test_session_start_composes_role_reply_and_project_rule_with_custom_work_dir(self) -> None:
         cfg_path = self.repo / "factory.json"
@@ -308,83 +262,6 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
         for target_stage in re.findall(r"(?:^      to:\s*|^        - stage:\s*)([a-z_]+)\s*$", bp_text, re.M):
             with self.subTest(transition=target_stage):
                 self.assertIn(target_stage, stage_names | {"end"})
-
-
-class ResidentGitSessionResolutionTests(_IsolatedFactoryRepoTestCase):
-    """Resident `git-operator` resolves its true `orcaSessionId` regardless of declaration vs registration order."""
-
-    def test_preregistered_git_operator_is_recognized_via_orca_session_id_before_urg_declaration(self) -> None:
-        declare_role(self.repo, "urc", "concierge-tab")
-        with clean_factory_env():
-            sessions.register_session(self.repo, role="git-operator", session_id="orca-git-sess-1", dispatch_id="ctx_git_1")
-
-        concierge_res = dispatch_hook(
-            "PreToolUse",
-            {
-                "cwd": str(self.repo),
-                "session_id": "concierge-tab",
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}},
-            },
-        )
-        git_res = dispatch_hook(
-            "PreToolUse",
-            {
-                "cwd": str(self.repo),
-                "session_id": "git-own-id",
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh issue create --title test"}},
-            },
-            env_extra={"ORCA_AGENT_SESSION_ID": "orca-git-sess-1"},
-        )
-
-        self.assertEqual(concierge_res["decision"], "deny")
-        self.assertEqual(git_res["decision"], "allow")
-
-    def test_urg_declared_before_registration_resolves_unclaimed_orca_session_id(self) -> None:
-        declare_role(self.repo, "urg", "claude-git-1", env_extra={"ORCA_AGENT_SESSION_ID": "orca-git-real-1"})
-        sess = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
-
-        resolved = sessions.resolve_git_orca_session_id(sess, "structworker-uuid-1", "ctx_1", {"orca-git-real-1"})
-        self.assertEqual(resolved, "orca-git-real-1")
-
-        sess["orca-git-real-1"]["dispatchId"] = "ctx_1"
-        claimed_by_other = sessions.resolve_git_orca_session_id(sess, "structworker-uuid-2", "ctx_2", {"orca-git-real-1"})
-        self.assertIsNone(claimed_by_other)
-
-    def test_urg_declared_after_registration_backfills_orca_session_id_and_preserves_terminal_id(self) -> None:
-        ga_path = self.repo / ".factory" / "git-agent.json"
-        ga_path.parent.mkdir(parents=True, exist_ok=True)
-        ga_path.write_text(
-            json.dumps({"role": "git", "dispatchId": "ctx_2", "sessionId": "structworker-uuid-2"}),
-            encoding="utf-8",
-        )
-
-        declare_role(self.repo, "urg", "claude-git-2", env_extra={"ORCA_AGENT_SESSION_ID": "orca-git-real-2"})
-
-        ga = json.loads(ga_path.read_text(encoding="utf-8"))
-        self.assertEqual(ga["dispatchId"], "ctx_2")
-        self.assertEqual(ga["sessionId"], "orca-git-real-2")
-        self.assertEqual(ga["orcaSessionId"], "orca-git-real-2")
-        self.assertEqual(ga["terminalId"], "structworker-uuid-2")
-
-    def test_antigravity_preregistered_git_session_declares_on_first_pre_invocation_and_backfills(self) -> None:
-        ga_path = self.repo / ".factory" / "git-agent.json"
-        ga_path.parent.mkdir(parents=True, exist_ok=True)
-        ga_path.write_text(
-            json.dumps({"role": "git-operator", "dispatchId": "disp-ag-1", "sessionId": "structworker_1"}),
-            encoding="utf-8",
-        )
-        transcript = self.base / "git_t.jsonl"
-        transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "urg\n待機"}) + "\n", encoding="utf-8")
-
-        res = dispatch_hook(
-            "PreInvocation",
-            {"cwd": str(self.repo), "conversationId": "agy-git-1", "transcriptPath": str(transcript)},
-            env_extra={"ORCA_AGENT_SESSION_ID": "orca-git-live"},
-        )
-
-        self.assertTrue(res.get("injectSteps"))
-        ga = json.loads(ga_path.read_text(encoding="utf-8"))
-        self.assertEqual(ga["orcaSessionId"], "orca-git-live")
 
 
 class StopGateTests(_IsolatedFactoryRepoTestCase):
@@ -536,14 +413,14 @@ class ContextGuardTests(_IsolatedFactoryRepoTestCase):
         with clean_factory_env():
             t = tasks.start_task(self.repo, task_id="T-CG", title="No Guard")
         wt = Path(t["worktreePath"])
-        declare_role(self.repo, "urg", "git-tab")
+        declare_role(self.repo, "urt", "lead-tab")
         declare_role(self.repo, "urs", "planner-tab")
         declare_role(wt, "urw", "worker-tab")
 
         large_tp = self.base / "large.jsonl"
         large_tp.write_text(("x" * 2000 + "\n") * 320, encoding="utf-8")
 
-        for sid, cwd in (("git-tab", self.repo), ("planner-tab", self.repo), ("worker-tab", wt)):
+        for sid, cwd in (("lead-tab", self.repo), ("planner-tab", self.repo), ("worker-tab", wt)):
             with self.subTest(session=sid):
                 res_cc = dispatch_hook(
                     "UserPromptSubmit",

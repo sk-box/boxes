@@ -96,9 +96,13 @@ ORCA_TASK_UPDATE_NOTE_VAL_FLAGS = frozenset(
 )
 ORCA_TASK_UPDATE_NOTE_BOOL_FLAGS = frozenset({"--json", "--full", "--help"})
 
-FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "git-agent", "sandbox list"})
-FGIT_ORCH_SUBCMDS = frozenset({"launch", "followup", "close-session", "register-session"})
-FGIT_GIT_WRITE_SUBCMDS = frozenset({"init", "start", "finish", "close", "sandbox create", "sandbox rm", "sandbox prune"})
+FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "sandbox list"})
+FGIT_ORCH_SUBCMDS = frozenset({"launch", "followup", "close-session"})
+FGIT_TASK_LEAD_WRITE_SUBCMDS = frozenset(
+    {"start", "finish", "push", "rebase", "pr create", "pr edit", "sandbox create", "sandbox rm", "sandbox prune"}
+)
+FGIT_CONCIERGE_WRITE_SUBCMDS = frozenset({"init", "close", "sandbox create", "sandbox rm", "sandbox prune"})
+FGIT_GIT_WRITE_SUBCMDS = FGIT_TASK_LEAD_WRITE_SUBCMDS | FGIT_CONCIERGE_WRITE_SUBCMDS
 
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
 SEGMENT_SEPS = frozenset({"&&", "||", ";", "|", "|&", "&", "(", ")", "\n"})
@@ -458,8 +462,8 @@ def _factory_git_subcmd(toks: list[str]) -> Optional[str]:
     if idx is None:
         return None
     sub = toks[idx] if len(toks) > idx else ""
-    if sub == "sandbox" and len(toks) > idx + 1:
-        return f"sandbox {toks[idx + 1]}"
+    if sub in ("sandbox", "pr") and len(toks) > idx + 1:
+        return f"{sub} {toks[idx + 1]}"
     return sub
 
 
@@ -508,8 +512,9 @@ def _launch_flags(toks: list[str]) -> tuple[Optional[str], bool, bool]:
 def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
     role = ctx.role
     label = ctx.role_label
-    can_git_write = role in ("git-operator", None)
-    can_orca_spawn = role in ("concierge", "task-lead", "git-operator", None)
+    can_raw_git_write = role is None
+    can_gh_write = role in ("concierge", None)
+    can_orca_spawn = role in ("concierge", "task-lead", None)
 
     for raw_cmd_toks, redirects in _parse_command_segments(cmd):
         toks = _strip_cmd_prefixes(raw_cmd_toks)
@@ -545,23 +550,39 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                             f"[SAFETY:{label}] Direct push to protected branch `{pb}` is blocked. "
                             "Alternative: push to a feature branch and open a PR after explicit approval.",
                         )
-                if not _is_git_readonly(sub, rest) and not can_git_write:
+                if not _is_git_readonly(sub, rest) and not can_raw_git_write:
+                    if role == "task-lead":
+                        alt = (
+                            "use task-scoped `factory-git` wrappers (`start`, `finish`, `push`, `rebase`, `pr create|edit`, `sandbox ...`) "
+                            "or read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch --show-current`)."
+                        )
+                    elif role == "concierge":
+                        alt = (
+                            "use `factory-git close` / `factory-git sandbox ...` / `gh` for integration & issue ops, "
+                            "or delegate task-scoped git operations to `task-lead`."
+                        )
+                    else:
+                        alt = "use read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch --show-current`) and let `task-lead` or `concierge` run `factory-git`."
                     return (
                         "GIT-GATE",
-                        f"[GIT-GATE:{label}] `git {sub}` is restricted to the resident git-operator session (ROLE=git-operator). "
-                        "Alternative: use read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch --show-current`) "
-                        "or delegate write operations to the resident git-operator session via `orca orchestration send`.",
+                        f"[GIT-GATE:{label}] Raw write `git {sub}` is blocked for declared factory sessions to protect the main checkout. Alternative: {alt}",
                     )
 
             if exe == "gh":
                 s1 = toks[1] if len(toks) > 1 else ""
                 pair = f"{s1} {toks[2]}".strip() if len(toks) > 2 else s1
                 is_gh_ro = s1 in GH_READONLY or pair in GH_READONLY or (s1 == "api" and _is_gh_api_readonly(toks[2:]))
-                if not is_gh_ro and not can_git_write:
+                if not is_gh_ro and not can_gh_write:
+                    if role == "task-lead":
+                        alt = (
+                            "use `factory-git pr create|edit --task <id> ...` for task PRs; "
+                            "approval-gated `gh pr merge` and Issue mutations belong to `concierge`."
+                        )
+                    else:
+                        alt = "write drafts to a file and let `concierge` (or `task-lead` via `factory-git pr create|edit`) perform GitHub writes."
                     return (
                         "GIT-GATE",
-                        f"[GIT-GATE:{label}] `gh {pair}` is restricted to the resident git-operator session (ROLE=git-operator). "
-                        "Alternative: write drafts to a file and let the concierge delegate `gh` write operations to `git-operator`.",
+                        f"[GIT-GATE:{label}] `gh {pair}` is restricted to `concierge`. Alternative: {alt}",
                     )
                 err = check_gh_markdown_bold(toks, cmd, ctx)
                 if err:
@@ -597,25 +618,13 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                             f"[RBAC:concierge] Direct `followup` to `{target_role or 'worker'}` is restricted to `task-lead`. "
                             f'Alternative: steer the task via `{layout.GIT_BIN} followup --repo "{ctx.main_repo}" --role task-lead --task <id> --spec-file <path>` (or `launch --role task-lead --task <id>`).',
                         )
-                if role == "task-lead" and fgit_sub == "register-session":
-                    return (
-                        "RBAC",
-                        "[RBAC:task-lead] `factory-git register-session` is restricted to `concierge` / `git-operator`. "
-                        "Alternative: launch task-scoped helpers with `factory-git launch`.",
-                    )
                 if role == "task-lead" and fgit_sub == "launch":
-                    target_role, has_spec, _ = _launch_flags(toks)
+                    target_role, _, _ = _launch_flags(toks)
                     if target_role == "task-lead":
                         return (
                             "RBAC",
                             "[RBAC:task-lead] Nested `task-lead` launch is prohibited to keep orchestration strictly two-tiered. "
-                            "Alternative: launch leaf roles (`planner`, `architect`, `designer`, `worker`, `reviewer`, or one-shot `git-operator` with `--spec-file`).",
-                        )
-                    if target_role == "git-operator" and not has_spec:
-                        return (
-                            "RBAC",
-                            "[RBAC:task-lead] Resident `git-operator` launch (without `--spec-file`/`--spec`) belongs exclusively to `concierge`. "
-                            "Alternative: pass `--spec-file <path>` to launch a one-shot task-scoped `git-operator` helper.",
+                            "Alternative: launch leaf roles (`planner`, `architect`, `designer`, `worker`, `reviewer`).",
                         )
                 if role == "task-lead" and fgit_sub == "followup":
                     target_role, _, _ = _launch_flags(toks)
@@ -625,17 +634,23 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                             "[RBAC:task-lead] `task-lead` cannot send `followup` to another `task-lead`. "
                             "Alternative: send `followup` only to `worker` or `reviewer` helpers.",
                         )
-                if fgit_sub in FGIT_GIT_WRITE_SUBCMDS and not can_git_write:
-                    alt = (
-                        "launch a one-shot task-scoped `git-operator` helper via `factory-git launch --role git-operator --spec-file <path>`."
+                if fgit_sub in FGIT_GIT_WRITE_SUBCMDS:
+                    allowed_fgit = (
+                        FGIT_TASK_LEAD_WRITE_SUBCMDS
                         if role == "task-lead"
-                        else "delegate worktree/commit/close operations to `git-operator`."
+                        else (FGIT_CONCIERGE_WRITE_SUBCMDS if role == "concierge" else frozenset())
                     )
-                    return (
-                        "GIT-GATE",
-                        f"[GIT-GATE:{label}] `factory-git {fgit_sub}` is restricted to `git-operator` (ROLE=git-operator). "
-                        f"Alternative: {alt}",
-                    )
+                    if fgit_sub not in allowed_fgit:
+                        if role == "task-lead":
+                            alt = "report back to `concierge` via `worker_done` so `concierge` can run approval-gated `factory-git close`."
+                        elif role == "concierge":
+                            alt = f'delegate task-scoped git operations via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role task-lead ...`.'
+                        else:
+                            alt = "let `task-lead` (for task worktrees/commits/PRs) or `concierge` (for close/cleanup) run `factory-git`."
+                        return (
+                            "GIT-GATE",
+                            f"[GIT-GATE:{label}] `factory-git {fgit_sub}` is not permitted for `{label}`. Alternative: {alt}",
+                        )
 
             if exe in ("orca", "orca-dev"):
                 sub = toks[1] if len(toks) > 1 else ""
@@ -655,7 +670,7 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                     return (
                         "LAUNCH-GATE",
                         f"[LAUNCH-GATE:{label}] Do not invoke raw `orca orchestration worker-start` directly. "
-                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role planner|architect|designer|worker|reviewer|git-operator [--playbook <name>] ...` "
+                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role task-lead|planner|architect|designer|worker|reviewer [--playbook <name>] ...` "
                         "so the role token, playbook, opposite-vendor reviewer, and discussion context are wired deterministically.",
                     )
 

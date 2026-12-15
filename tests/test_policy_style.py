@@ -124,8 +124,8 @@ class MarkdownBoldPolicyTests(_SharedStyleRepoMixin):
         self.assertTrue(policy.decide_pre_tool_use(patch_tool_event(patch_plain), planner).allow)
         self.assertFalse(policy.decide_pre_tool_use(shell_tool_event(heredoc_with_bold, cwd=self.repo), planner).allow)
 
-    def test_gh_pr_and_issue_bodies_block_markdown_bold_even_for_git_operator(self) -> None:
-        git_op = make_policy_context("git-operator", self.repo)
+    def test_gh_pr_and_issue_bodies_block_markdown_bold_for_concierge(self) -> None:
+        concierge = make_policy_context("concierge", self.repo)
         bad_body_file = self.base / "pr-bad.md"
         ok_body_file = self.base / "pr-ok.md"
         bad_body_file.write_text("## 背景\n**太字あり**\n", encoding="utf-8")
@@ -140,7 +140,7 @@ class MarkdownBoldPolicyTests(_SharedStyleRepoMixin):
 
         for label, cmd, expected_allow in cases:
             with self.subTest(case=label):
-                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), git_op)
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), concierge)
                 self.assertEqual(verdict.allow, expected_allow, verdict.reason)
                 if not expected_allow:
                     self.assertEqual(verdict.code, "STYLE")

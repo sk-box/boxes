@@ -392,10 +392,10 @@ class SandboxRbacAndShellGateTests(unittest.TestCase):
         # Other roles remain prohibited from editing inside a sandbox.
         for role, wt in (
             ("concierge", self.repo),
+            ("task-lead", self.repo),
             ("planner", self.sb_wt),
             ("designer", self.task_wt),
             ("worker", self.task_wt),
-            ("git-operator", self.sb_wt),
         ):
             with self.subTest(other_role=role):
                 ctx = make_policy_context(role, self.repo, worktree_root=wt, allowed_root=wt, cwd=self.sb_wt)
@@ -443,16 +443,16 @@ class SandboxRbacAndShellGateTests(unittest.TestCase):
         )
         self.assertEqual(deny_factory["hookSpecificOutput"]["permissionDecision"], "deny")
 
-    def test_factory_git_sandbox_subcommands_gate_writes_to_git_operator_and_allow_list_for_all_roles(self) -> None:
+    def test_factory_git_sandbox_subcommands_gate_writes_to_coordinators_and_allow_list_for_all_roles(self) -> None:
         fgit_py = ROOT / "git_ops" / "factory_git.py"
         roles = (
             ("concierge", self.repo),
+            ("task-lead", self.repo),
             ("planner", self.repo),
             ("architect", self.sb_wt),
             ("reviewer", self.sb_wt),
             ("designer", self.task_wt),
             ("worker", self.task_wt),
-            ("git-operator", self.repo),
         )
         write_cmds = (
             f"{FGIT_BIN} sandbox create --repo {self.repo} --ref main",
@@ -472,7 +472,7 @@ class SandboxRbacAndShellGateTests(unittest.TestCase):
             for cmd in write_cmds:
                 with self.subTest(role=role, cmd=cmd):
                     verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=wt), ctx)
-                    if role == "git-operator":
+                    if role in ("concierge", "task-lead"):
                         self.assertTrue(verdict.allow, verdict.reason)
                     else:
                         self.assertFalse(verdict.allow)

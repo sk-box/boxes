@@ -1,10 +1,10 @@
-"""Task lifecycle, disposable sandboxes, and `.factory/{tasks,sandboxes}.json` persistence.
+"""Task lifecycle, task-scoped Git/PR wrappers, disposable sandboxes, and `.factory/{tasks,sandboxes}.json` persistence.
 
 Hides:
 - `tasks.json` and `sandboxes.json` file locations, schemas, and status strings
 - Worktree creation and teardown (local git vs Orca)
-- Deterministic check execution and branch commits
-- Unified task closing (`merged-local` | `merged-pr` | `discarded`) with lossless branch safety check
+- Deterministic check execution, branch commits, and task-scoped `push` / `rebase` / `pr create` / `pr edit`
+- Unified task closing (`merged-local` | `merged-pr` | `discarded`) with lossless branch safety check and safe target sync
 - Disposable sandbox worktree creation (with optional uncommitted-change transfer) and immediate teardown
 """
 
@@ -21,10 +21,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from factory import agents, layout
+from factory.policy.style import find_markdown_bold
 
 CLOSED_STATUSES = frozenset({"merged", "discarded"})
 SANDBOX_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SANDBOX_TRANSFER_EXCLUDED_DIRS = frozenset({".git", ".factory", "node_modules"})
+PR_URL_RE = re.compile(r"https?://\S+/pull/\d+")
 
 
 def _now() -> str:
@@ -292,6 +294,214 @@ def finish_task(
         return fresh_task
 
 
+def _require_active_task_worktree(
+    repo: Path,
+    task_id: str,
+    cfg: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any], Path, str]:
+    tasks = load_tasks(repo)
+    task = tasks.get(task_id)
+    if not task:
+        raise SystemExit(f"Unknown task: {task_id}")
+    if task.get("status") in CLOSED_STATUSES:
+        raise SystemExit(f"Task `{task_id}` is already `{task.get('status')}`.")
+    wt_raw = str(task.get("worktreePath") or "").strip()
+    if not wt_raw or not Path(wt_raw).is_dir():
+        raise SystemExit(f"Worktree directory not found for task `{task_id}`: {wt_raw or '(missing)'}")
+    wt_path = Path(wt_raw)
+    branch = str(task.get("branch") or "").strip()
+    if not branch:
+        raise SystemExit(f"Task `{task_id}` has no recorded branch.")
+    cur_branch = _run(["git", "branch", "--show-current"], cwd=wt_path, check=False).stdout.strip()
+    if cur_branch != branch:
+        raise SystemExit(
+            f"Worktree `{wt_path}` is on `{cur_branch or '(detached HEAD)'}`, expected branch `{branch}`."
+        )
+    protected = set(cfg.get("protectedBranches") or [])
+    default_branch = str(cfg.get("defaultBranch") or "main")
+    if branch in protected or branch == default_branch:
+        raise SystemExit(f"Refusing to mutate protected/default branch `{branch}` via task wrapper.")
+    return tasks, task, wt_path, branch
+
+
+def _assert_no_markdown_bold_file(body_file: Path) -> None:
+    if not body_file.is_file():
+        raise SystemExit(f"PR body file not found: {body_file}")
+    hits = find_markdown_bold(body_file.read_text(encoding="utf-8", errors="ignore"))
+    if hits:
+        sample = ", ".join(repr(h) for h in hits[:3])
+        raise SystemExit(
+            f"Markdown bold (`**...**` / `__...__`) is disallowed in PR bodies ({body_file}; found: {sample}). "
+            "Use headings, bullet lists, or inline code instead."
+        )
+
+
+def _push_branch_locked(wt_path: Path, remote: str, branch: str) -> str:
+    res = _run(["git", "push", "-u", remote, branch], cwd=wt_path, check=False)
+    if res.returncode != 0:
+        detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:800]
+        raise SystemExit(f"git push `{remote} {branch}` failed:\n{detail}")
+    return _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+
+
+def push_task(repo: Path, task_id: str, remote: str = "origin") -> dict[str, Any]:
+    """Push a task's registered feature branch from its isolated worktree under `repo_lock`."""
+    repo = repo.resolve()
+    cfg = layout.load_config(repo)
+    with layout.repo_lock(repo):
+        tasks, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
+        sha = _push_branch_locked(wt_path, remote, branch)
+        task["commitSha"] = sha
+        task["remote"] = remote
+        task["pushedAt"] = _now()
+        tasks[task_id] = task
+        save_tasks(repo, tasks)
+        return {**task, "pushed": True, "remote": remote, "branch": branch, "commitSha": sha}
+
+
+def rebase_task(
+    repo: Path,
+    task_id: str,
+    onto: Optional[str] = None,
+    remote: str = "origin",
+    fetch: bool = True,
+) -> dict[str, Any]:
+    """Rebase a task's branch inside its isolated worktree under `repo_lock`, auto-aborting on conflict."""
+    repo = repo.resolve()
+    cfg = layout.load_config(repo)
+    default_branch = str(cfg.get("defaultBranch") or "main")
+
+    with layout.repo_lock(repo):
+        tasks, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
+        uncommitted = _uncommitted_files(wt_path)
+        if uncommitted:
+            raise SystemExit(
+                f"Worktree `{wt_path}` has uncommitted changes; commit or clean them before rebasing:\n"
+                + "\n".join(uncommitted[:10])
+            )
+
+        has_remote = bool(remote) and _run(["git", "remote", "get-url", remote], cwd=wt_path, check=False).returncode == 0
+        if fetch and has_remote:
+            fetch_target = default_branch
+            if onto and onto.startswith(f"{remote}/"):
+                fetch_target = onto.split("/", 1)[1]
+            fres = _run(["git", "fetch", remote, fetch_target], cwd=wt_path, check=False)
+            if fres.returncode != 0:
+                detail = ((fres.stderr or "") + "\n" + (fres.stdout or "")).strip()[:600]
+                raise SystemExit(f"git fetch `{remote} {fetch_target}` failed:\n{detail}")
+
+        target_ref = (onto or "").strip()
+        if not target_ref:
+            remote_ref = f"{remote}/{default_branch}"
+            if has_remote and _run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote_ref}"], cwd=wt_path, check=False).returncode == 0:
+                target_ref = remote_ref
+            else:
+                target_ref = default_branch
+
+        rres = _run(["git", "rebase", target_ref], cwd=wt_path, check=False)
+        if rres.returncode != 0:
+            _run(["git", "rebase", "--abort"], cwd=wt_path, check=False)
+            detail = ((rres.stderr or "") + "\n" + (rres.stdout or "")).strip()[:800]
+            raise SystemExit(f"git rebase `{branch}` onto `{target_ref}` failed (aborted cleanly):\n{detail}")
+
+        sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+        task["commitSha"] = sha
+        task["rebasedAt"] = _now()
+        task["rebasedOnto"] = target_ref
+        tasks[task_id] = task
+        save_tasks(repo, tasks)
+        return {**task, "rebased": True, "onto": target_ref, "commitSha": sha}
+
+
+def create_pr_task(
+    repo: Path,
+    task_id: str,
+    title: Optional[str] = None,
+    body_file: Optional[str] = None,
+    base: Optional[str] = None,
+    draft: bool = False,
+    remote: str = "origin",
+    push: bool = True,
+) -> dict[str, Any]:
+    """Optionally push the task branch and open a PR pinned to the task's branch under `repo_lock`."""
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        raise SystemExit("`gh` CLI not found on PATH.")
+    body_path: Optional[Path] = None
+    if body_file:
+        body_path = Path(body_file).resolve()
+        _assert_no_markdown_bold_file(body_path)
+
+    repo = repo.resolve()
+    cfg = layout.load_config(repo)
+    base_branch = (base or "").strip() or str(cfg.get("defaultBranch") or "main")
+
+    with layout.repo_lock(repo):
+        tasks, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
+        if push:
+            sha = _push_branch_locked(wt_path, remote, branch)
+            task["commitSha"] = sha
+            task["remote"] = remote
+            task["pushedAt"] = _now()
+
+        pr_title = (title or "").strip() or str(task.get("title") or task_id)
+        cmd = [gh_bin, "pr", "create", "--head", branch, "--base", base_branch, "--title", pr_title]
+        if body_path:
+            cmd.extend(["--body-file", str(body_path)])
+        else:
+            cmd.extend(["--body", ""])
+        if draft:
+            cmd.append("--draft")
+
+        res = _run(cmd, cwd=wt_path, check=False)
+        if res.returncode != 0:
+            detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:800]
+            raise SystemExit(f"gh pr create failed:\n{detail}")
+
+        combined = (res.stdout or "").strip()
+        m = PR_URL_RE.search(combined)
+        pr_url = m.group(0) if m else (combined.splitlines()[-1].strip() if combined else "")
+        if pr_url:
+            task["pr"] = pr_url
+        tasks[task_id] = task
+        save_tasks(repo, tasks)
+        return {**task, "pr": pr_url, "base": base_branch, "head": branch, "draft": draft}
+
+
+def edit_pr_task(
+    repo: Path,
+    task_id: str,
+    title: Optional[str] = None,
+    body_file: Optional[str] = None,
+) -> dict[str, Any]:
+    """Update title/body of the PR associated with `task_id` under `repo_lock`."""
+    if not title and not body_file:
+        raise SystemExit("Provide `--title` and/or `--body-file` for `factory-git pr edit`.")
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        raise SystemExit("`gh` CLI not found on PATH.")
+    body_path: Optional[Path] = None
+    if body_file:
+        body_path = Path(body_file).resolve()
+        _assert_no_markdown_bold_file(body_path)
+
+    repo = repo.resolve()
+    cfg = layout.load_config(repo)
+    with layout.repo_lock(repo):
+        _, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
+        pr_ref = str(task.get("pr") or branch)
+        cmd = [gh_bin, "pr", "edit", pr_ref]
+        if title:
+            cmd.extend(["--title", title])
+        if body_path:
+            cmd.extend(["--body-file", str(body_path)])
+        res = _run(cmd, cwd=wt_path, check=False)
+        if res.returncode != 0:
+            detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:800]
+            raise SystemExit(f"gh pr edit failed:\n{detail}")
+        return {**task, "pr": pr_ref, "edited": True, "output": (res.stdout or "").strip()}
+
+
 def _remove_worktree(repo: Path, task: dict[str, Any]) -> bool:
     wt_path = Path(task["worktreePath"]) if task.get("worktreePath") else None
     orca_bin = shutil.which("orca") if os.environ.get("FACTORY_ORCA_LIVE") != "0" else None
@@ -401,6 +611,31 @@ def close_task(
         )
 
 
+def _sync_merged_pr_base(repo: Path, target: str, remote: str = "origin") -> tuple[str, bool]:
+    """Best-effort fetch + fast-forward sync of `target` before `merged-pr` loss checks.
+
+    Returns `(effective_base_ref, synced_local)` without ever mutating a dirty main checkout.
+    """
+    if _run(["git", "remote", "get-url", remote], cwd=repo, check=False).returncode != 0:
+        return target, False
+    if _run(["git", "fetch", remote, target], cwd=repo, check=False).returncode != 0:
+        return target, False
+
+    remote_ref = f"{remote}/{target}"
+    if _run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote_ref}"], cwd=repo, check=False).returncode != 0:
+        return target, False
+
+    synced_local = False
+    cur = _run(["git", "branch", "--show-current"], cwd=repo, check=False).stdout.strip()
+    if cur == target:
+        if not _uncommitted_files(repo):
+            synced_local = _run(["git", "merge", "--ff-only", remote_ref], cwd=repo, check=False).returncode == 0
+    else:
+        synced_local = _run(["git", "fetch", remote, f"{target}:{target}"], cwd=repo, check=False).returncode == 0
+
+    return (target if synced_local else remote_ref), synced_local
+
+
 def _close_task_locked(
     repo: Path,
     task_id: str,
@@ -465,7 +700,14 @@ def _close_task_locked(
         return 0, {**task, "outcome": outcome, "worktreeRemoved": worktree_removed, "branchDeleted": branch_deleted, "docsCleaned": docs_cleaned}
 
     # `merged-pr` or `discarded`: verify nothing is unexpectedly lost BEFORE touching worktree/branch
-    safe_reason, would_lose = _check_branch_loss(repo, branch, target, wt_path, outcome)
+    check_base = target
+    target_synced = False
+    if outcome == "merged-pr":
+        check_base, target_synced = _sync_merged_pr_base(repo, target)
+
+    safe_reason, would_lose = _check_branch_loss(repo, branch, check_base, wt_path, outcome)
+    if not safe_reason and check_base != target:
+        safe_reason, would_lose = _check_branch_loss(repo, branch, target, wt_path, outcome)
     if not safe_reason and not force:
         return 1, {
             "closed": False,
@@ -507,6 +749,7 @@ def _close_task_locked(
         "branchDeleted": branch_deleted,
         "branchDeleteReason": safe_reason or "forced on request",
         "docsCleaned": docs_cleaned,
+        **({"targetSynced": target_synced} if outcome == "merged-pr" else {}),
         **({"discarded": would_lose} if would_lose else {}),
     }
 

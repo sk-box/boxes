@@ -147,7 +147,7 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
             ("architect", make_policy_context("architect", self.repo, docs_dir=custom_work)),
             ("reviewer", make_policy_context("reviewer", self.repo, docs_dir=custom_work)),
             ("worker", make_policy_context("worker", self.repo, worktree_root=self.wt1, docs_dir=custom_work)),
-            ("git-operator", make_policy_context("git-operator", self.repo, docs_dir=custom_work)),
+            ("task-lead", make_policy_context("task-lead", self.repo, docs_dir=custom_work)),
         ]
 
         for role, ctx in role_contexts:
@@ -172,7 +172,7 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
             ("reviewer", self.repo),
             ("designer", self.wt1),
             ("worker", self.wt1),
-            ("git-operator", self.repo),
+            ("task-lead", self.repo),
         ):
             with self.subTest(role=role):
                 ctx = make_policy_context(role, self.repo, worktree_root=wt)
@@ -223,7 +223,6 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
             ("worker", self.wt1, work / "active" / "T-1" / "review.md", False),
             ("worker", self.wt1, work / "active" / "T-1" / "spec.html", False),
             ("worker", self.wt1, work / "active" / "T-1" / "probe.json", False),
-            ("git-operator", self.repo, work / "active" / "T-1" / "report.md", False),
             ("task-lead", self.repo, work / "active" / "T-1" / "draft.md", True),
             ("task-lead", self.repo, work / "active" / "T-1" / "report.md", True),
             ("task-lead", self.repo, work / "decisions" / "arch.md", False),

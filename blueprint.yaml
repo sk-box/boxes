@@ -61,11 +61,11 @@ blueprint:
       to: issue_apply
 
     issue_apply:
-      role: git-operator
-      playbook: ops/git-ops
+      role: concierge
+      playbook: ops/concierge
       invoke: >-
-        factory-git launch --repo <repo> --role git-operator --title "Issue起票：<題名>" --spec-file <依頼文パス>
-        で短命 git-operator を 1 回だけ起動して gh issue create / edit を実行させる（待機中通知を出さない）
+        concierge 自身が下書きファイルを `--body-file` で渡して `gh issue create / edit` を直接実行する
+        （時間のかかる処理はバックグラウンド実行等で応答を止めない）
       outputs: Issue URL
       to: end
 
@@ -75,9 +75,10 @@ blueprint:
       invoke: >-
         factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>
         （元 Issue の完了条件・Non-Goals・対象範囲・参照する一次資料・期待する開始工程を渡す。
-        task-lead は配下ヘルパーで worktree 作成（短命 git-operator）・design / architecture / implement / review / bugfix / finish（PR作成・実画面準備）までを進める。
+        task-lead は担当タスク限定の factory-git（start / finish / push / rebase / pr create|edit / sandbox）を直接実行しつつ、
+        配下ヘルパーで design / architecture / implement / review / bugfix を進めて PR 作成・実画面準備までを完結させる。
         途中の人間ゲート（lofi_confirm / hifi_confirm / 本物の設計分岐）だけ orca orchestration ask（--wait なし・先行進行なし）で窓口へ上げ、
-        delivery_confirm 到達時は ask 待機せず worker_done の 1 通で完了して窓口へ渡す。承認後のマージ・close は窓口が短命 git-operator で実行する）
+        delivery_confirm 到達時は ask 待機せず worker_done の 1 通で完了して窓口へ渡す。承認後のマージ・close は窓口が直接実行する）
       outputs: PR URL・実画面確認可能状態・成果物サマリ
       to:
         - stage: design
@@ -87,9 +88,9 @@ blueprint:
         - stage: implement
           when: 配下で実装から着手する
         - stage: close
-          when: 窓口でマージ承認を得たあと、窓口から短命 git-operator でマージと close を実行する
+          when: 窓口でマージ承認を得たあと、窓口が直接マージ（PR 経路は `gh pr merge`）と `factory-git close` を実行する
         - stage: end
-          when: 独立した Design Issue 等で close まで完了した
+          when: 独立した Design Issue 等で窓口による close まで完了した
 
     architecture:
       role: architect
@@ -111,7 +112,7 @@ blueprint:
       role: designer
       playbook: design/ui-design
       invoke: >-
-        事前に git-operator で worktree を作成し、
+        task-lead が `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で worktree を作成し、
         factory-git launch --repo <repo> --role designer --task <id> --spec-file <path>
         （ゴール・対象スコープ・後続 Issue へ残す領域・制約・一次資料パスを渡す。既存画面への追加はページ配置・整合・空/読込の流儀を先に決める）
       outputs: <worktree>/.factory/design/{design.html, design.md}
@@ -125,9 +126,9 @@ blueprint:
         - stage: implement
           when: 実装へ進む通常タスク（同じ worktree を引き継ぐ）
         - stage: breakdown
-          when: デザイン合意の結果、共通基盤と個別画面など複数論点に分かれることが判明し、複数の実装 Issue へ分け直すべきとき（確定デザイン要点を分割先 Issue 本文または decisions/ へ引き継いでからデザイン用 worktree を factory-git close --outcome discarded で閉じる）
+          when: デザイン合意の結果、共通基盤と個別画面など複数論点に分かれることが判明し、複数の実装 Issue へ分け直すべきとき（確定デザイン要点を分割先 Issue 本文または decisions/ へ引き継いでから窓口がデザイン用 worktree を factory-git close --outcome discarded で閉じる）
         - stage: end
-          when: 独立した Design Issue（出口＝デザイン合意。確定デザイン要点を対象 Issue または decisions/ へ引き継いでからデザイン用 worktree を factory-git close --outcome discarded で閉じる）
+          when: 独立した Design Issue（出口＝デザイン合意。確定デザイン要点を対象 Issue または decisions/ へ引き継いでから窓口がデザイン用 worktree を factory-git close --outcome discarded で閉じる）
 
     implement:
       role: worker
@@ -136,7 +137,7 @@ blueprint:
         - dev/backend
         - dev/bugfix
       invoke: >-
-        worktree が未作成なら git-operator で作成し、
+        worktree が未作成なら task-lead が `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で作成し、
         factory-git launch --repo <repo> --role worker --playbook dev/frontend|dev/backend|dev/bugfix
         --task <id> --spec-file <path>
         （元 Issue の完了条件・Non-Goals・確定デザイン／技術設計（あれば）・対象テスト／checks コマンドを渡し、未確定の仮説や議論ログ・細かい実装手順の押し付けは入れない）
@@ -154,7 +155,7 @@ blueprint:
         初回独立レビュー・設計変更や広範囲の書き直し後・前回レビューの思い込みを切って初見で見直したいときは、
         factory-git launch --repo <repo> --role reviewer --task <id> --spec-file <path> でコンテキストなし新規起動する
         （元 Issue の完了条件・確定デザイン（あれば）・技術設計 active/<task>/report.md（あれば）・実装 spec・出力先 active/<task>/review.md だけを渡し、worker の完了報告や前回周回の review.md 全文は渡さない。
-        本命 worktree を汚さずに再現テスト等を書いて動かしたいときだけ、任意で事前に git-operator へ factory-git sandbox create --task <id> を作らせ --sandbox <name> を付けて起動し、完了後に sandbox rm で破棄する）。
+        本命 worktree を汚さずに再現テスト等を書いて動かしたいときだけ、任意で事前に task-lead が `factory-git sandbox create --repo <repo> --task <id>` を作って `--sandbox <name>` を付けて起動し、完了後に `factory-git sandbox rm` で破棄する）。
         前回自分が挙げた P0/P1 指摘や軽微修正が想定どおり直ったかのピンポイント再確認は、
         factory-git followup --repo <repo> --role reviewer --task <id> --spec-file <path> で同一セッションへコンテキスト継続で送る
       outputs: active/<task>/review.md
@@ -177,12 +178,13 @@ blueprint:
       to: review
 
     finish:
-      role: git-operator
-      playbook: ops/git-ops
+      role: task-lead
+      playbook: ops/task-lead
       invoke: >-
-        git-operator（task-lead 配下は --spec-file 付きの短命ヘルパー）へ factory-git finish（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を依頼する。
-        通常開発の PR 経路は、呼び出し元（task-lead または concierge）が手元の元 Issue・完了報告・review.md から active/<task>/draft.md を直接用意し（専用 planner は起動しない）、
-        事前確認で止めずにそのまま push・PR 作成まで完了させる（本番反映や外部公開リポへの PR 公開だけは作成前に承認を得る）
+        task-lead 自身が `factory-git finish --repo <repo> --task <id>`（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を実行する。
+        通常開発の PR 経路は、task-lead が手元の元 Issue・完了報告・review.md から active/<task>/draft.md を直接用意し（専用 planner は起動しない）、
+        事前確認で止めずにそのまま `factory-git pr create --repo <repo> --task <id> --body-file <draft.md>`（既存 PR 追修正は `factory-git push` ＋必要に応じ `factory-git pr edit`）まで完了させる
+        （本番反映や外部公開リポへの PR 公開だけは作成前に承認を得る）
       outputs: コミット済みブランチ（通常開発の PR 経路は作成済み PR URL を含む）
       gates:
         delivery_confirm:
@@ -193,11 +195,13 @@ blueprint:
       to: close
 
     close:
-      role: git-operator
-      playbook: ops/git-ops
+      role: concierge
+      playbook: ops/concierge
       invoke: >-
-        承認後にローカルマージは factory-git close --outcome merged-local、
-        PR 経路はマージ後に --outcome merged-pr を実行する
+        人間承認後に concierge 自身が直接実行する。
+        ローカルマージは `factory-git close --repo <repo> --task <id> --outcome merged-local`、
+        PR 経路は `gh pr merge` のあと `factory-git close --repo <repo> --task <id> --outcome merged-pr --pr <url>`（自動で対象ブランチを fetch / fast-forward 同期して掃除）を実行する。
+        破棄は `factory-git close --repo <repo> --task <id> --outcome discarded`
       outputs: 統合完了と worktree 掃除
       to: end
 
@@ -206,7 +210,7 @@ blueprint:
       playbook: dev/review
       invoke: >-
         factory-git launch --repo <repo> --role reviewer --title "<PR>" --spec-file <path>
-        （対象 ref を手元で動かして確認したいときだけ、任意で事前に git-operator へ factory-git sandbox create --ref <ref> を作らせ --sandbox <name> を付けて起動し、完了後に sandbox rm で破棄する）
+        （対象 ref を手元で動かして確認したいときだけ、任意で事前に concierge が `factory-git sandbox create --repo <repo> --ref <ref>` を作って `--sandbox <name>` を付けて起動し、完了後に `factory-git sandbox rm` で破棄する）
       outputs: active/<対象>/review.md
       to: end
 
