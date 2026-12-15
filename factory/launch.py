@@ -1,11 +1,12 @@
-"""Model/quota selection and unified Orca session launching (`factory-git launch`).
+"""Model/quota selection and unified Orca session launching (`factory-git launch` / `followup`).
 
 Hides:
 - Orthogonal Role (`planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
 - Default agent/model profiles, quota fallback thresholds, and opposite-vendor reviewer selection
 - Prepending role tokens (`urp` / `ura` / `urd` / `urw` / `urr` / `urg`) and playbooks to launch specs
 - Enforcing non-empty discussion context for `discussion` playbook seats
-- Assembling `orca orchestration worker-start` arguments
+- Tracking per-task `worker` / `reviewer` dispatch IDs for same-context follow-ups (`factory-git followup`) vs fresh launches
+- Assembling `orca orchestration worker-start` / `send` / `worker-release` arguments
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ ROLE_DEFAULT_EFFORT: dict[str, str] = {
 QUOTA_SWITCH_THRESHOLD = 85
 
 LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
+    "task-lead": "urt",
     "planner": "urp",
     "architect": "ura",
     "designer": "urd",
@@ -38,7 +40,9 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "reviewer": "urr",
     "git-operator": "urg",
 }
+FOLLOWUP_ROLES = frozenset({"worker", "reviewer"})
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
+    "task-lead": ("ops/task-lead",),
     "designer": ("design/ui-design",),
     "reviewer": ("dev/review",),
     "git-operator": ("ops/git-ops",),
@@ -95,6 +99,26 @@ def _provider_used_percent(rl: dict[str, Any]) -> Optional[int]:
     return max(vals) if vals else 0
 
 
+def _provider_has_extra_usage(rl: dict[str, Any]) -> bool:
+    if not isinstance(rl, dict) or rl.get("status") != "ok":
+        return False
+    extra = rl.get("extraUsage")
+    if not isinstance(extra, dict) or extra.get("enabled") is not True:
+        return False
+    if extra.get("unlimited") is True:
+        return True
+    bal = extra.get("balance")
+    return isinstance(bal, (int, float)) and bal > 0
+
+
+def _provider_exhausted(pct: Optional[int], has_extra: bool) -> bool:
+    return pct is not None and pct >= 100 and not has_extra
+
+
+def _provider_healthy(pct: Optional[int], has_extra: bool) -> bool:
+    return pct is not None and (pct < QUOTA_SWITCH_THRESHOLD or has_extra)
+
+
 def _profile_flags(prof: dict[str, str]) -> str:
     return f"--agent {prof['agent']} --model {prof['model']} --effort {prof['effort']}"
 
@@ -128,17 +152,30 @@ def pick_worker_profile(
                 rate_limits = {}
     rate_limits = rate_limits or {}
 
-    claude_pct = _provider_used_percent(rate_limits.get("claude", {}))
-    codex_pct = _provider_used_percent(rate_limits.get("codex", {}))
+    claude_rl = rate_limits.get("claude", {})
+    codex_rl = rate_limits.get("codex", {})
+    claude_pct = _provider_used_percent(claude_rl)
+    codex_pct = _provider_used_percent(codex_rl)
+    claude_extra = _provider_has_extra_usage(claude_rl)
+    codex_extra = _provider_has_extra_usage(codex_rl)
+    claude_exhausted = _provider_exhausted(claude_pct, claude_extra)
+    codex_exhausted = _provider_exhausted(codex_pct, codex_extra)
+    claude_healthy = _provider_healthy(claude_pct, claude_extra)
+    codex_healthy = _provider_healthy(codex_pct, codex_extra)
 
     chosen = "claude"
     ask_user = False
     reason = "default (claude)"
 
-    if claude_pct is not None and claude_pct >= QUOTA_SWITCH_THRESHOLD:
-        if codex_pct is not None and codex_pct < QUOTA_SWITCH_THRESHOLD:
+    if claude_pct is not None and not claude_healthy:
+        if codex_healthy:
             chosen = "codex"
-            reason = f"claude at {claude_pct}% (>= {QUOTA_SWITCH_THRESHOLD}%), falling back to codex ({codex_pct}%)"
+            extra_note = " with extraUsage" if codex_extra and codex_pct is not None and codex_pct >= QUOTA_SWITCH_THRESHOLD else ""
+            reason = f"claude at {claude_pct}% (>= {QUOTA_SWITCH_THRESHOLD}%), falling back to codex ({codex_pct}%{extra_note})"
+        elif claude_exhausted and codex_pct is not None and not codex_exhausted:
+            chosen = "codex"
+            ask_user = True
+            reason = f"claude is exhausted ({claude_pct}%), falling back to codex ({codex_pct}%) while near limit"
         else:
             ask_user = True
             reason = f"both claude ({claude_pct}%) and codex ({codex_pct}%) are near limit (>= {QUOTA_SWITCH_THRESHOLD}%)"
@@ -150,10 +187,15 @@ def pick_worker_profile(
 
     base_for_review = prefer_opposite_of if prefer_opposite_of in DEFAULT_AGENT_PROFILES else chosen
     other = "codex" if base_for_review == "claude" else "claude"
+    other_healthy = codex_healthy if other == "codex" else claude_healthy
+    base_exhausted = claude_exhausted if base_for_review == "claude" else codex_exhausted
+    other_exhausted = codex_exhausted if other == "codex" else claude_exhausted
     other_pct = codex_pct if other == "codex" else claude_pct
     no_quota_data = claude_pct is None and codex_pct is None
-    if no_quota_data or (other_pct is not None and other_pct < QUOTA_SWITCH_THRESHOLD):
+    if no_quota_data or other_healthy or (base_exhausted and other_pct is not None and not other_exhausted):
         rev_key = other
+    elif base_exhausted:
+        rev_key = chosen
     else:
         rev_key = base_for_review
     rev = dict(DEFAULT_AGENT_PROFILES[rev_key])
@@ -165,7 +207,12 @@ def pick_worker_profile(
         "reviewerFlags": _profile_flags(rev),
         "askUser": ask_user,
         "reason": reason,
-        "usage": {"claudeUsedPercent": claude_pct, "codexUsedPercent": codex_pct},
+        "usage": {
+            "claudeUsedPercent": claude_pct,
+            "codexUsedPercent": codex_pct,
+            "claudeExtraUsage": claude_extra,
+            "codexExtraUsage": codex_extra,
+        },
     }
 
 
@@ -315,9 +362,19 @@ def launch_session(
     final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context)
     prof = _resolve_profile(role, is_review, agent, model, effort, task_rec)
 
+    is_ephemeral_git = role == "git-operator" and bool(raw_spec.strip())
     if role == "git-operator":
-        effective_title = title or f"Git 常駐 {repo.name}"
-        effective_keep_open = True
+        if is_ephemeral_git:
+            base_title = title or (task_rec["title"] if task_rec else (task_id or repo.name))
+            effective_title = base_title if base_title.startswith(("Git：", "Git:", "Git ")) else f"Git：{base_title}"
+            effective_keep_open = keep_open
+        else:
+            effective_title = title or f"Git 常駐 {repo.name}"
+            effective_keep_open = True
+    elif role == "task-lead":
+        base_title = title or (task_rec["title"] if task_rec else (task_id or "タスク"))
+        effective_title = base_title if base_title.startswith(("タスク：", "タスク:")) else f"タスク：{base_title}"
+        effective_keep_open = keep_open
     elif role == "designer":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "デザイン"))
         effective_title = base_title if base_title.startswith(("デザイン：", "デザイン:")) else f"デザイン：{base_title}"
@@ -389,6 +446,7 @@ def launch_session(
         "profile": prof,
         "worktree": wt_arg,
         **({"sandbox": sandbox} if sandbox else {}),
+        **({"ephemeral": True} if is_ephemeral_git else {}),
         "title": effective_title,
         "keepOpen": effective_keep_open,
         "specFile": str(out_spec),
@@ -400,6 +458,12 @@ def launch_session(
 
     if not shutil.which("orca"):
         raise SystemExit("`orca` CLI not found on PATH.")
+
+    if role in FOLLOWUP_ROLES and task_id:
+        prev_dispatch = tasks.get_task_dispatch(repo, task_id, role)
+        if prev_dispatch:
+            info["releasedPreviousDispatch"] = _release_worker(orca_bin, prev_dispatch, repo)
+
     res = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise SystemExit(f"orca orchestration worker-start failed: {(res.stderr or res.stdout).strip()[:400]}")
@@ -414,9 +478,13 @@ def launch_session(
         orca_out = None
         info["stdout"] = res.stdout.strip()
 
+    dispatch_id = _extract_dispatch_id(orca_out)
+    if role in FOLLOWUP_ROLES and task_id and dispatch_id:
+        tasks.record_task_dispatch(repo, task_id, role, dispatch_id)
+        info["dispatchId"] = dispatch_id
+
     if role == "git-operator" and isinstance(orca_out, dict):
         result_obj = orca_out.get("result") if isinstance(orca_out.get("result"), dict) else orca_out
-        dispatch_id = result_obj.get("dispatchId")
         session_id = result_obj.get("orcaSessionId") or result_obj.get("sessionId")
         pane_key = result_obj.get("paneKey")
         if dispatch_id or session_id:
@@ -426,5 +494,152 @@ def launch_session(
                 session_id=str(session_id) if session_id else None,
                 pane_key=str(pane_key) if pane_key else None,
                 dispatch_id=str(dispatch_id) if dispatch_id else None,
+                ephemeral=is_ephemeral_git,
             )
+    return info
+
+
+def _extract_dispatch_id(orca_out: Any) -> Optional[str]:
+    if not isinstance(orca_out, dict):
+        return None
+    result_obj = orca_out.get("result") if isinstance(orca_out.get("result"), dict) else orca_out
+    raw = result_obj.get("dispatchId")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _release_worker(orca_bin: str, dispatch_id: str, cwd: Path) -> dict[str, Any]:
+    """Best-effort release of a previous settled worker before a fresh same-role launch."""
+    try:
+        res = subprocess.run(
+            [orca_bin, "orchestration", "worker-release", "--dispatch", dispatch_id, "--json"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"dispatchId": dispatch_id, "released": False, "error": str(exc)}
+    detail: Any = None
+    try:
+        detail = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        detail = (res.stderr or res.stdout).strip()[:300]
+    return {"dispatchId": dispatch_id, "released": res.returncode == 0, "detail": detail}
+
+
+def _prepare_followup_spec(token: str, raw_spec: str) -> str:
+    lines = raw_spec.strip().splitlines()
+    first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+    if first_idx is None:
+        raise SystemExit("Follow-up spec must not be empty.")
+    existing_role = sessions.parse_role_token(lines[first_idx])
+    if existing_role is not None:
+        expected_role = sessions.ROLE_TOKENS[token]
+        if existing_role != expected_role:
+            raise SystemExit(f"Spec starts with role token for `{existing_role}`, expected `{expected_role}` ({token}).")
+        lines = lines[first_idx + 1 :]
+    body = "\n".join(lines).strip()
+    if not body:
+        raise SystemExit("Follow-up spec body must not be empty.")
+    # Leading role token is a no-op on already-declared sessions and preserves RBAC if Orca falls back to a fresh session.
+    return f"{token}\n{body}\n"
+
+
+def followup_session(
+    repo: Path,
+    role: str,
+    task_id: str,
+    spec_text: Optional[str] = None,
+    spec_file: Optional[str] = None,
+    subject: Optional[str] = None,
+    dispatch_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Send a same-context follow-up instruction to an existing task `worker` or `reviewer` dispatch."""
+    if role not in FOLLOWUP_ROLES:
+        raise SystemExit(f"Unsupported followup role: {role} (expected one of: {', '.join(sorted(FOLLOWUP_ROLES))})")
+
+    repo = repo.resolve()
+    task_rec = tasks.load_tasks(repo).get(task_id)
+    if not task_rec:
+        raise SystemExit(f"Unknown task: {task_id}")
+    if task_rec.get("status") in tasks.CLOSED_STATUSES:
+        raise SystemExit(f"Task `{task_id}` is already `{task_rec.get('status')}`.")
+
+    target_dispatch = (dispatch_id or "").strip() or tasks.get_task_dispatch(repo, task_id, role)
+    if not target_dispatch:
+        raise SystemExit(
+            f"No previous `{role}` dispatch recorded for task `{task_id}`. "
+            f'Start a fresh session with `{layout.GIT_BIN} launch --repo "{repo}" --role {role} --task {task_id} --spec-file <path>`.'
+        )
+
+    if spec_file:
+        sp = Path(spec_file)
+        if not sp.is_file():
+            raise SystemExit(f"Spec file not found: {sp}")
+        raw_spec = sp.read_text(encoding="utf-8")
+    elif spec_text:
+        raw_spec = spec_text
+    else:
+        raise SystemExit(f"Provide `--spec-file` or `--spec` for `followup --role {role}`.")
+
+    token = LAUNCH_ROLE_TO_TOKEN[role]
+    final_spec = _prepare_followup_spec(token, raw_spec)
+    role_label = "ワーカー" if role == "worker" else "レビュアー"
+    effective_subject = (subject or "").strip() or f"追指示（{role_label}）：{task_rec.get('title') or task_id}"
+
+    tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")
+    tdir.mkdir(parents=True, exist_ok=True)
+    out_spec = tdir / f"followup-{role}-{task_id}.md"
+    out_spec.write_text(final_spec, encoding="utf-8")
+
+    orca_bin = shutil.which("orca") or "orca"
+    cmd: list[str] = [
+        orca_bin,
+        "orchestration",
+        "send",
+        "--to",
+        f"dispatch:{target_dispatch}",
+        "--subject",
+        effective_subject,
+        "--body-file",
+        str(out_spec),
+        "--json",
+    ]
+    info: dict[str, Any] = {
+        "role": role,
+        "taskId": task_id,
+        "token": token,
+        "targetDispatchId": target_dispatch,
+        "subject": effective_subject,
+        "specFile": str(out_spec),
+        "command": cmd,
+    }
+    if dry_run:
+        info["spec"] = final_spec
+        return info
+
+    if not shutil.which("orca"):
+        raise SystemExit("`orca` CLI not found on PATH.")
+    res = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()[:400]
+        raise SystemExit(
+            f"orca orchestration send failed for `{target_dispatch}`: {detail}\n"
+            f'If the session can no longer be resumed, start fresh with `{layout.GIT_BIN} launch --repo "{repo}" --role {role} --task {task_id} --spec-file <path>`.'
+        )
+
+    try:
+        orca_out = json.loads(res.stdout)
+        info["orca"] = orca_out
+    except json.JSONDecodeError:
+        orca_out = None
+        info["stdout"] = res.stdout.strip()
+
+    new_dispatch = _extract_dispatch_id(orca_out) or target_dispatch
+    tasks.record_task_dispatch(repo, task_id, role, new_dispatch)
+    info["dispatchId"] = new_dispatch
     return info

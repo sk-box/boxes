@@ -3,28 +3,31 @@
 Role（人＝独立セッション・責任・権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約） × Reference（原典の参考ドキュメント）の 4 層で構成するエージェント開発工場。
 
 ```text
-ユーザー ⇄ [窓口: concierge (urc)] ──(計画・分解・Issue・議論: urp)──▶ [planner]      ※Read-Only＋decisions/report/draft
-                      │            ──(技術設計・コード調査: ura)────▶ [architect]    ※Read-Only＋report/draft
-                      │            ──(独立レビュー: urr)────────────▶ [reviewer]     ※Read-Only＋review/report（別ベンダー）
+ユーザー ⇄ [窓口: concierge (urc)] ──(単発: 計画・分解・Issue・議論: urp)──▶ [planner]      ※Read-Only＋decisions/report/draft
+                      │            ──(単発: 技術調査: ura)────────────────▶ [architect]    ※Read-Only＋report/draft
+                      │            ──(単発: 外部レビュー: urr)────────────▶ [reviewer]     ※Read-Only＋review/report（別ベンダー）
+                      │            ──(単独 Git/GH: urg 常駐)─────────────▶ [git-operator] ※Issue操作・単独close
                       │
-                      └──(開発)──▶ [git-operator (urg)] ──▶ [designer (urd)] ※worktree内 .factory/design/ のみ編集
-                                    worktree作成        ──▶ [worker (urw)]   ※worktree内ソースのみ編集・Git禁止
-                                    & finish / PR / close
+                      └──(複数ホップ開発: urt)──▶ [task-lead (1タスク専属)] ※中間ホップ吸収・人間ゲートだけ窓口へ
+                                                    ├──▶ [git-operator (短命)] worktree作成 & finish / PR / close（ファイルロック直列）
+                                                    ├──▶ [architect (ura)] / [designer (urd)]
+                                                    ├──▶ [worker (urw)]    ※worktree内ソースのみ編集・Git禁止
+                                                    └──▶ [reviewer (urr)]  ※別ベンダー独立レビュー
 
 裏側で縛る仕組み（bin/factory-hook）:
-  1. 役割外のファイル編集・Git/GitHub操作・生の worker-start を弾く（代替ガイド付き）
+  1. 役割外のファイル編集・Git/GitHub操作・生の worker-start・task-lead 再帰起動を弾く（代替ガイド付き）
   2. ワーカーが終わる前に factory.json の checks を通させる
   3. 窓口が `urc` を宣言すると旧窓口・旧 Git 常駐を自動で引退させ、引き継ぎ状況を注入する
 ```
 
 ## 構成
 
-- `roles/` — 独立セッション・責任・権限境界をもつ 7 人の作業者（`concierge` / `planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`）
+- `roles/` — 独立セッション・責任・権限境界をもつ 8 人の作業者（`concierge` / `task-lead` / `planner` / `architect` / `designer` / `worker` / `reviewer` / `git-operator`）
 - `playbooks/` — 領域別に分類した疎結合な手順書・スキル（`--playbook dev/frontend` でも短縮名 `frontend` でも指定可、`launch` 時に `<playbook>` タグで注入）
   - `planning/`：`task-breakdown.md` / `issue.md` / `discussion.md`
   - `design/`：`ui-design.md`
   - `dev/`：`architecture.md` / `frontend.md` / `backend.md` / `bugfix.md` / `review.md`
-  - `ops/`：`concierge.md` / `git-ops.md`
+  - `ops/`：`concierge.md` / `task-lead.md` / `git-ops.md`
 - `blueprint.yaml` — 工場の工程図（`stages`・呼び出し方・`gates`・`to`/`when` の遷移条件）
 - `conventions/` — 全 Role 共通の規約（`reply.md`）
 - `references/` — 繰り返し参照する外部ガイド・一次仕様の原典（`README.md` に一覧と昇格基準）
@@ -52,6 +55,9 @@ Role（人＝独立セッション・責任・権限境界） × Playbook（手�
   --repo /path/to/repo --role worker --playbook dev/frontend --task T-001 --spec-file /tmp/factory/repo/spec.md
 /Users/skbox/orca/software-factory/bin/factory-git launch \
   --repo /path/to/repo --role reviewer --task T-001 --spec-file /tmp/factory/repo/review-spec.md
+# 3b) 軽微修正や前回指摘の再確認だけコンテキスト継続で追指示（新規でやり直すときは再度 launch）
+/Users/skbox/orca/software-factory/bin/factory-git followup \
+  --repo /path/to/repo --role worker --task T-001 --spec-file /tmp/factory/repo/fix-spec.md
 
 # 4) 独立レビュー後、チェック通過でブランチへコミット（worktree は確認用に残す）
 /Users/skbox/orca/software-factory/bin/factory-git finish \

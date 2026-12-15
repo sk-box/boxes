@@ -97,7 +97,7 @@ ORCA_TASK_UPDATE_NOTE_VAL_FLAGS = frozenset(
 ORCA_TASK_UPDATE_NOTE_BOOL_FLAGS = frozenset({"--json", "--full", "--help"})
 
 FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "git-agent", "sandbox list"})
-FGIT_ORCH_SUBCMDS = frozenset({"launch", "close-session", "register-session"})
+FGIT_ORCH_SUBCMDS = frozenset({"launch", "followup", "close-session", "register-session"})
 FGIT_GIT_WRITE_SUBCMDS = frozenset({"init", "start", "finish", "close", "sandbox create", "sandbox rm", "sandbox prune"})
 
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
@@ -463,11 +463,40 @@ def _factory_git_subcmd(toks: list[str]) -> Optional[str]:
     return sub
 
 
+def _launch_role_and_has_spec(toks: list[str]) -> tuple[Optional[str], bool]:
+    target_role: Optional[str] = None
+    has_spec = False
+    i = 0
+    n = len(toks)
+    while i < n:
+        t = toks[i]
+        if t == "--role" and i + 1 < n:
+            target_role = toks[i + 1].strip().lower()
+            i += 2
+            continue
+        if t.startswith("--role="):
+            target_role = t.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        if t in ("--spec", "--spec-file"):
+            if i + 1 < n and toks[i + 1].strip():
+                has_spec = True
+            i += 2
+            continue
+        if t.startswith("--spec=") or t.startswith("--spec-file="):
+            if t.split("=", 1)[1].strip():
+                has_spec = True
+            i += 1
+            continue
+        i += 1
+    return target_role, has_spec
+
+
 def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
     role = ctx.role
     label = ctx.role_label
     can_git_write = role in ("git-operator", None)
-    can_orca_spawn = role in ("concierge", "git-operator", None)
+    can_orca_spawn = role in ("concierge", "task-lead", "git-operator", None)
 
     for raw_cmd_toks, redirects in _parse_command_segments(cmd):
         toks = _strip_cmd_prefixes(raw_cmd_toks)
@@ -531,13 +560,38 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                     return (
                         "RBAC",
                         f"[RBAC:{label}] `factory-git {fgit_sub}` is prohibited for `{label}`. "
-                        "Alternative: report back to the concierge via `orca orchestration send`.",
+                        "Alternative: report back to your coordinator via `orca orchestration send`.",
                     )
+                if role == "task-lead" and fgit_sub == "register-session":
+                    return (
+                        "RBAC",
+                        "[RBAC:task-lead] `factory-git register-session` is restricted to `concierge` / `git-operator`. "
+                        "Alternative: launch task-scoped helpers with `factory-git launch`.",
+                    )
+                if role == "task-lead" and fgit_sub == "launch":
+                    target_role, has_spec = _launch_role_and_has_spec(toks)
+                    if target_role == "task-lead":
+                        return (
+                            "RBAC",
+                            "[RBAC:task-lead] Nested `task-lead` launch is prohibited to keep orchestration strictly two-tiered. "
+                            "Alternative: launch leaf roles (`planner`, `architect`, `designer`, `worker`, `reviewer`, or one-shot `git-operator` with `--spec-file`).",
+                        )
+                    if target_role == "git-operator" and not has_spec:
+                        return (
+                            "RBAC",
+                            "[RBAC:task-lead] Resident `git-operator` launch (without `--spec-file`/`--spec`) belongs exclusively to `concierge`. "
+                            "Alternative: pass `--spec-file <path>` to launch a one-shot task-scoped `git-operator` helper.",
+                        )
                 if fgit_sub in FGIT_GIT_WRITE_SUBCMDS and not can_git_write:
+                    alt = (
+                        "launch a one-shot task-scoped `git-operator` helper via `factory-git launch --role git-operator --spec-file <path>`."
+                        if role == "task-lead"
+                        else "delegate worktree/commit/close operations to `git-operator`."
+                    )
                     return (
                         "GIT-GATE",
-                        f"[GIT-GATE:{label}] `factory-git {fgit_sub}` is restricted to the resident git-operator session (ROLE=git-operator). "
-                        "Alternative: delegate worktree/commit/close operations to the resident git-operator session via `orca orchestration send`.",
+                        f"[GIT-GATE:{label}] `factory-git {fgit_sub}` is restricted to `git-operator` (ROLE=git-operator). "
+                        f"Alternative: {alt}",
                     )
 
             if exe in ("orca", "orca-dev"):

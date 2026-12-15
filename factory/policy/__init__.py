@@ -58,11 +58,12 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
     err: Optional[tuple[str, str]] = None
 
     if name in HIDDEN_SUBAGENT_TOOLS and ctx.role is not None:
-        alt = (
-            f"Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role planner|architect|designer|worker|reviewer|git-operator [--playbook <name>] ...`."
-            if ctx.role == "concierge"
-            else "Do not spawn hidden subagents; finish your scoped task and report back to the concierge."
-        )
+        if ctx.role == "concierge":
+            alt = f'Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role task-lead|planner|architect|designer|worker|reviewer|git-operator [--playbook <name>] ...`.'
+        elif ctx.role == "task-lead":
+            alt = f'Spawn a visible Orca helper via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role planner|architect|designer|worker|reviewer|git-operator [--playbook <name>] ...`.'
+        else:
+            alt = "Do not spawn hidden subagents; finish your scoped task and report back to your coordinator."
         err = ("VISIBILITY", f"[VISIBILITY:{ctx.role_label}] Hidden subagent tool `{name}` is disabled so all delegated sessions stay visible in Orca. Alternative: {alt}")
     elif name in WRITE_TOOLS:
         for p in event.target_paths:
@@ -76,7 +77,7 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
             if is_orca_inline_visual_skill(p):
                 err = inline_visual_error(p, ctx)
                 break
-        if not err and ctx.role == "concierge":
+        if not err and ctx.role in ("concierge", "task-lead"):
             for p in event.target_paths:
                 err = check_concierge_read_path(p, ctx)
                 if err:

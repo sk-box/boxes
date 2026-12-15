@@ -23,6 +23,7 @@ from factory import layout
 
 ROLE_TO_TOKEN: dict[str, str] = {
     "concierge": "urc",
+    "task-lead": "urt",
     "planner": "urp",
     "architect": "ura",
     "designer": "urd",
@@ -42,6 +43,8 @@ LEGACY_ROLE_ALIASES: dict[str, str] = {
     "assistant": "planner",
     "git": "git-operator",
     "operator": "git-operator",
+    "lead": "task-lead",
+    "foreman": "task-lead",
 }
 VALID_ROLES = frozenset(ROLE_TO_TOKEN.keys())
 ROLE_TOKEN_RE = re.compile(r"^[ \t`*]*[/$]?(" + "|".join(ROLE_TOKENS) + r")[ \t`*]*$", re.I)
@@ -222,54 +225,79 @@ def declare(
     """Record a session's declared role.
 
     When `role == "concierge"`, automatically retires the previous concierge and its resident git
-    session (replacing the manual `takeover` command).
+    session (leaving ephemeral task-scoped git-operator helpers untouched).
     """
     keys = session_keys(own_ids)
     if not keys or role not in VALID_ROLES:
         return {"changed": False}
 
     spath = sessions_path(main_repo)
-    sessions = layout.load_dict(spath)
-    current = sessions.get(keys[0])
-    already_declared = isinstance(current, dict) and bool(current.get("declaredAt"))
-    if _role_of(current) == role and already_declared:
-        return {"changed": False}
-
     orca = (orca_ids() or [""])[0]
     retired: dict[str, str] = {}
     retired_orca_tabs: dict[str, str] = {}
+    rename_git_resident = False
 
-    if role == "concierge":
-        my_ids = set(keys) | ({orca} if orca else set())
-        for k, v in list(sessions.items()):
-            r = _role_of(v)
-            if r not in ("concierge", "git-operator"):
-                continue
-            v_orca = v.get("orca") if isinstance(v, dict) else None
-            if k in my_ids or (v_orca and v_orca in my_ids):
-                continue
-            retired[k] = r
-            tab_id = str(v_orca or (v.get("orcaSessionId") if isinstance(v, dict) else "") or k).strip()
-            if tab_id:
-                retired_orca_tabs[tab_id] = r
-            sessions.pop(k, None)
-        # Always drop any stale git-agent.json: a resident git-operator belongs strictly to the concierge that started it.
-        git_agent_path(main_repo).unlink(missing_ok=True)
+    with layout.repo_lock(main_repo):
+        sessions = layout.load_dict(spath)
+        current = sessions.get(keys[0])
+        already_declared = isinstance(current, dict) and bool(current.get("declaredAt"))
+        if _role_of(current) == role and already_declared:
+            return {"changed": False}
 
-    record_keys = list(dict.fromkeys(keys + ([orca] if (role == "git-operator" and orca) else [])))
-    for k in record_keys:
-        prev = sessions.get(k) if isinstance(sessions.get(k), dict) else {}
-        entry: dict[str, Any] = {**prev, "role": role, "declaredAt": _now()}
-        if orca:
-            entry["orca"] = orca
-        if worktree is not None and role in ("worker", "designer"):
-            entry["worktree"] = str(worktree.resolve())
-        sessions[k] = entry
+        if role == "concierge":
+            my_ids = set(keys) | ({orca} if orca else set())
+            for k, v in list(sessions.items()):
+                r = _role_of(v)
+                if r not in ("concierge", "git-operator"):
+                    continue
+                if r == "git-operator" and isinstance(v, dict) and v.get("ephemeral"):
+                    continue
+                v_orca = v.get("orca") if isinstance(v, dict) else None
+                if k in my_ids or (v_orca and v_orca in my_ids):
+                    continue
+                retired[k] = r
+                tab_id = str(v_orca or (v.get("orcaSessionId") if isinstance(v, dict) else "") or k).strip()
+                if tab_id:
+                    retired_orca_tabs[tab_id] = r
+                sessions.pop(k, None)
+            # Always drop any stale git-agent.json: a resident git-operator belongs strictly to the concierge that started it.
+            git_agent_path(main_repo).unlink(missing_ok=True)
 
-    try:
-        layout.save_json(spath, sessions)
-    except OSError:
-        return {"changed": False}
+        record_keys = list(dict.fromkeys(keys + ([orca] if (role == "git-operator" and orca) else [])))
+        is_ephemeral_git = role == "git-operator" and any(
+            isinstance(sessions.get(k), dict) and bool(sessions[k].get("ephemeral")) for k in record_keys
+        )
+        for k in record_keys:
+            prev = sessions.get(k) if isinstance(sessions.get(k), dict) else {}
+            entry: dict[str, Any] = {**prev, "role": role, "declaredAt": _now()}
+            if orca:
+                entry["orca"] = orca
+            if worktree is not None and role in ("worker", "designer"):
+                entry["worktree"] = str(worktree.resolve())
+            sessions[k] = entry
+
+        try:
+            layout.save_json(spath, sessions)
+        except OSError:
+            return {"changed": False}
+
+        if role == "git-operator" and orca and not is_ephemeral_git:
+            ga_path = git_agent_path(main_repo)
+            existing = layout.load_dict(ga_path)
+            if existing.get("dispatchId") and not existing.get("orcaSessionId"):
+                updated = {**existing, "role": "git-operator", "sessionId": orca, "orcaSessionId": orca}
+                if existing.get("sessionId") and existing.get("sessionId") != orca and not existing.get("terminalId"):
+                    updated["terminalId"] = existing["sessionId"]
+                try:
+                    layout.save_json(ga_path, updated)
+                    for k in record_keys:
+                        sessions[k] = {**sessions[k], "dispatchId": existing["dispatchId"], "orcaSessionId": orca}
+                    layout.save_json(spath, sessions)
+                except OSError:
+                    pass
+                rename_git_resident = True
+            elif not existing:
+                rename_git_resident = True
 
     if role == "concierge":
         labels = {"concierge": "旧窓口", "git-operator": "旧 Git 常駐"}
@@ -278,20 +306,7 @@ def declare(
         if orca:
             _rename_tab(orca, f"★窓口 {main_repo.name}", timeout=3)
 
-    if role == "git-operator" and orca:
-        ga_path = git_agent_path(main_repo)
-        existing = layout.load_dict(ga_path)
-        if existing.get("dispatchId") and not existing.get("orcaSessionId"):
-            updated = {**existing, "role": "git-operator", "sessionId": orca, "orcaSessionId": orca}
-            if existing.get("sessionId") and existing.get("sessionId") != orca and not existing.get("terminalId"):
-                updated["terminalId"] = existing["sessionId"]
-            try:
-                layout.save_json(ga_path, updated)
-                for k in record_keys:
-                    sessions[k] = {**sessions[k], "dispatchId": existing["dispatchId"], "orcaSessionId": orca}
-                layout.save_json(spath, sessions)
-            except OSError:
-                pass
+    if rename_git_resident and orca:
         _rename_tab(orca, f"Git 常駐 {main_repo.name}", timeout=3)
 
     return {"changed": True, "role": role, "retired": retired}
@@ -337,6 +352,8 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
                     parts.append(txt)
             except OSError:
                 pass
+
+    if parts and role in ("concierge", "task-lead"):
         bp = layout.ENGINE_ROOT / "blueprint.yaml"
         if bp.is_file():
             try:
@@ -370,7 +387,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     wdir = layout.docs_dir(main_repo, cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
     note = (
-        f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`planner`/`architect`、`report.md` は `concierge`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
+        f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
         f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
         f"一時置き場：`{tdir}`（git-operator への依頼文・起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
         f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`（`concierge` 専用）以外の書類は置かない。"
@@ -466,38 +483,57 @@ def register_session(
     session_id: Optional[str] = None,
     pane_key: Optional[str] = None,
     dispatch_id: Optional[str] = None,
+    ephemeral: bool = False,
 ) -> dict[str, Any]:
     norm_role = normalize_role(role) or role
     spath = sessions_path(repo)
-    sessions = layout.load_dict(spath)
-    live = live_orca_sessions() if norm_role == "git-operator" else None
-    orca_sid = resolve_git_orca_session_id(sessions, session_id, dispatch_id, live) if norm_role == "git-operator" else session_id
+    live = live_orca_sessions() if (norm_role == "git-operator" and not ephemeral) else None
+    rename_target: Optional[str] = None
 
-    entry: dict[str, Any] = {
-        "role": norm_role,
-        "dispatchId": dispatch_id,
-        "sessionId": orca_sid or session_id,
-        "paneKey": pane_key,
-        "registeredAt": _now(),
-    }
-    if norm_role == "git-operator":
-        if orca_sid and (live is None or orca_sid in live):
-            entry["orcaSessionId"] = orca_sid
-        if session_id and orca_sid and session_id != orca_sid:
-            entry["terminalId"] = session_id
+    with layout.repo_lock(repo):
+        sessions = layout.load_dict(spath)
+        orca_sid = (
+            resolve_git_orca_session_id(sessions, session_id, dispatch_id, live)
+            if (norm_role == "git-operator" and not ephemeral)
+            else session_id
+        )
 
-    for key in (session_id, orca_sid, pane_key):
-        if key:
-            prev = sessions.get(key)
-            sessions[key] = {**(prev if isinstance(prev, dict) else {}), **entry}
+        entry: dict[str, Any] = {
+            "role": norm_role,
+            "dispatchId": dispatch_id,
+            "sessionId": orca_sid or session_id,
+            "paneKey": pane_key,
+            "registeredAt": _now(),
+        }
+        if ephemeral:
+            entry["ephemeral"] = True
 
-    if norm_role == "git-operator":
-        layout.save_json(git_agent_path(repo), entry)
-        rename_target = entry.get("orcaSessionId") or session_id
-        if rename_target:
-            _rename_tab(str(rename_target), f"Git 常駐 {repo.name}", timeout=20)
+        if norm_role == "git-operator" and not ephemeral:
+            if orca_sid and (live is None or orca_sid in live):
+                entry["orcaSessionId"] = orca_sid
+            if session_id and orca_sid and session_id != orca_sid:
+                entry["terminalId"] = session_id
+            # Prune superseded resident git-operator entries so restarts do not accumulate stale rows.
+            for k, v in list(sessions.items()):
+                if not isinstance(v, dict) or _role_of(v) != "git-operator" or v.get("ephemeral"):
+                    continue
+                if dispatch_id and v.get("dispatchId") and v.get("dispatchId") != dispatch_id:
+                    sessions.pop(k, None)
 
-    layout.save_json(spath, sessions)
+        for key in (session_id, orca_sid, pane_key):
+            if key:
+                prev = sessions.get(key)
+                sessions[key] = {**(prev if isinstance(prev, dict) else {}), **entry}
+
+        if norm_role == "git-operator" and not ephemeral:
+            layout.save_json(git_agent_path(repo), entry)
+            rename_target = str(entry.get("orcaSessionId") or session_id or "") or None
+
+        layout.save_json(spath, sessions)
+
+    if rename_target:
+        _rename_tab(rename_target, f"Git 常駐 {repo.name}", timeout=20)
+
     return entry
 
 

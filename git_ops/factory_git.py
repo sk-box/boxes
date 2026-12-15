@@ -4,7 +4,7 @@
 Commands:
 - init, start, finish, close, status : deterministic repo & task lifecycle (`factory.tasks`)
 - sandbox create|list|rm|prune       : disposable verification sandbox worktrees (`factory.tasks`)
-- launch, quota                      : model selection & Orca session launch (`factory.launch`)
+- launch, followup, quota            : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
 - register-session, git-agent        : resident Git session registry (`factory.sessions`)
 - close-session                      : close a kept-open Orca session tab
 """
@@ -129,6 +129,22 @@ def cmd_launch(args: argparse.Namespace) -> int:
             worktree=args.worktree,
             sandbox=args.sandbox,
             keep_open=args.keep_open,
+            dry_run=args.dry_run,
+        )
+    )
+    return 0
+
+
+def cmd_followup(args: argparse.Namespace) -> int:
+    _dump(
+        launch.followup_session(
+            Path(args.repo),
+            role=args.role,
+            task_id=args.task,
+            spec_text=args.spec,
+            spec_file=args.spec_file,
+            subject=args.subject,
+            dispatch_id=args.dispatch,
             dry_run=args.dry_run,
         )
     )
@@ -273,7 +289,7 @@ def main() -> int:
 
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
     p_la.add_argument("--repo", required=True)
-    p_la.add_argument("--role", choices=("planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
+    p_la.add_argument("--role", choices=("task-lead", "planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
     p_la.add_argument("--playbook", action="append", default=[], help="Playbook(s) under playbooks/<category>/<name>.md (short name or category/name, e.g. dev/frontend, design/ui-design, review, issue)")
     p_la.add_argument("--task", default=None)
     p_la.add_argument("--title", default=None)
@@ -289,6 +305,17 @@ def main() -> int:
     p_la.add_argument("--dry-run", action="store_true", help="Write spec and print command without invoking orca")
     p_la.set_defaults(func=cmd_launch)
 
+    p_fu = sub.add_parser("followup", help="Send a same-context follow-up to an existing task worker or reviewer dispatch")
+    p_fu.add_argument("--repo", required=True)
+    p_fu.add_argument("--role", choices=("worker", "reviewer"), required=True)
+    p_fu.add_argument("--task", required=True)
+    p_fu.add_argument("--subject", default=None)
+    p_fu.add_argument("--spec-file", default=None)
+    p_fu.add_argument("--spec", default=None)
+    p_fu.add_argument("--dispatch", default=None, help="Explicit dispatchId override (defaults to .factory/tasks.json dispatches.<role>)")
+    p_fu.add_argument("--dry-run", action="store_true", help="Write body file and print command without invoking orca")
+    p_fu.set_defaults(func=cmd_followup)
+
     p_st = sub.add_parser("status", help="Show factory config and tasks")
     p_st.add_argument("--repo", required=True)
     p_st.set_defaults(func=cmd_status)
@@ -298,7 +325,7 @@ def main() -> int:
 
     p_reg = sub.add_parser("register-session", help="Register a resident session (e.g. ROLE=git-operator) in .factory/sessions.json")
     p_reg.add_argument("--repo", required=True)
-    p_reg.add_argument("--role", choices=("concierge", "planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
+    p_reg.add_argument("--role", choices=("concierge", "task-lead", "planner", "architect", "designer", "worker", "reviewer", "git-operator"), required=True)
     p_reg.add_argument("--session-id", default=None)
     p_reg.add_argument("--pane-key", default=None)
     p_reg.add_argument("--dispatch-id", default=None)

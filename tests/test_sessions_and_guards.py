@@ -207,6 +207,34 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
         with clean_factory_env():
             self.assertIsNone(sessions.git_agent_info(self.repo)["gitAgent"])
 
+    def test_urt_declaration_injects_task_lead_guide_and_urc_preserves_task_lead_and_ephemeral_git(self) -> None:
+        declare_role(self.repo, "urc", "old-concierge")
+        lead_ctx = declare_role(self.repo, "urt", "lead-1")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("# タスクリード（task-lead）", lead_ctx)
+        self.assertIn("## 工程ブループリント（`blueprint.yaml`）", lead_ctx)
+        self.assertIn("# 伝え方（全役割共通）", lead_ctx)
+
+        with clean_factory_env():
+            sessions.register_session(self.repo, role="git-operator", session_id="res-git-1", dispatch_id="ctx_res_1")
+            sessions.register_session(self.repo, role="git-operator", session_id="res-git-2", dispatch_id="ctx_res_2")
+            sessions.register_session(
+                self.repo, role="git-operator", session_id="eph-git-1", dispatch_id="ctx_eph_1", ephemeral=True
+            )
+
+        # Registering a new resident git-operator prunes the superseded resident row
+        before_urc = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
+        self.assertNotIn("res-git-1", before_urc)
+        self.assertIn("res-git-2", before_urc)
+        self.assertIn("eph-git-1", before_urc)
+
+        # Taking over with `urc` retires old concierge and resident git-operator, but preserves task-lead and ephemeral git-operator
+        declare_role(self.repo, "urc", "new-concierge")
+        after_urc = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            {k: v["role"] for k, v in after_urc.items()},
+            {"new-concierge": "concierge", "lead-1": "task-lead", "eph-git-1": "git-operator"},
+        )
+
     def test_urc_declaration_removes_stale_git_agent_file_even_when_sessions_json_is_empty(self) -> None:
         ga_path = self.repo / ".factory" / "git-agent.json"
         ga_path.parent.mkdir(parents=True, exist_ok=True)

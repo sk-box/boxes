@@ -13,6 +13,8 @@
 
 ### 意図と範囲の 4 要素で委譲する
 - 専門ロールへ渡す spec には、目的と終着状態、対象範囲と対象外、出力形式と保存先、参照する一次資料パスと外せない制約の 4 要素を揃える。
+- 複数ホップを伴う開発タスク（設計・デザイン・実装〜独立レビュー〜`finish`/PR・`close`）は、1 タスクにつき 1 本の `task-lead` へ預け、内部の工程バトン・技術小質問・リトライ通知を窓口へ流さない。途中の方針変更は該当 `task-lead` の `dispatchId` 宛てに `orca orchestration send` で渡す。
+- 1 往復で終わる単発作業（単発の調査・Issue 確認・`discuss` 起動・単独 `gh issue close`・外部 PR レビュー・連絡文下書き）は、直接 `planner` / `architect` / `reviewer` / 常駐 `git-operator` へ委譲する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
 - コード・DB・環境の調査は `architect`、要件・一次資料の調査は `planner` に任せ、完了報告と必要な節だけを受け取る。
 - 外部ガイドや一般基準を Web 調査する前に、`/Users/skbox/orca/software-factory/references/` を確認する。
@@ -29,15 +31,18 @@
 
 ## 役割の割り当て
 
+- `task-lead`：1 タスク専属の実行監督（既定：`ops/task-lead`、複数ホップ開発タスクの worktree〜設計・デザイン・実装・レビュー・PR・close を配下ヘルパーで完結させ、人間判断ゲートだけ窓口へ上げる）
 - `planner`：要件整理・分解（`planning/task-breakdown`）・Issue 本文（`planning/issue`）・議論の席（`planning/discussion`）・一次資料調査・文章下書き
 - `architect`：技術設計（`dev/architecture`）・コード／DB／環境調査・技術下書き
 - `designer`：UI デザイン（既定：`design/ui-design`、成果物は worktree 内 `.factory/design/`）
 - `worker`：実装（性質に応じて `dev/frontend`・`dev/backend`・`dev/bugfix`）
 - `reviewer`：独立レビュー（既定：`dev/review`、内部実装および外部 PR）
-- `git-operator`：Git・GitHub 操作（既定：`ops/git-ops`、常駐 1 本）
+- `git-operator`：Git・GitHub 操作（既定：`ops/git-ops`、窓口配下は常駐 1 本、`task-lead` 配下は `--spec-file` 付きの短命実行）
 
 ## 主なコマンド
 
-- 専門セッションの起動：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role <role> [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`（トークン付与・モデル選定・別ベンダーレビュー・Playbook 添付・議論の経緯付与は `launch` が担う）
+- 開発タスクの監督起動（複数ホップ用）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`（途中の方針変更は返る `dispatchId` 宛てに `orca orchestration send` で送る）
+- 専門セッションの起動（単発作業・コンテキストなし新規）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role <role> [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`（トークン付与・モデル選定・別ベンダーレビュー・Playbook 添付・議論の経緯付与・旧同ロールセッションの解放は `launch` が担う）
+- 既存 `worker` / `reviewer` への追指示（コンテキスト継続）：`/Users/skbox/orca/software-factory/bin/factory-git followup --repo <repo> --role worker|reviewer --task <id> --spec-file <path>`（`.factory/tasks.json` に記録された最新 `dispatchId` へ差分指示のみ送信。再開不能時は新規 `launch` へ切り替える）
 - 常駐 `git-operator` の確認と依頼送信：`/Users/skbox/orca/software-factory/bin/factory-git git-agent --repo <repo>` で返る `dispatchId` 宛てに `orca orchestration send` で送る。不在なら `factory-git launch --repo <repo> --role git-operator` で 1 本立てる。
 - 完了した対話／デザインセッションの終了：`/Users/skbox/orca/software-factory/bin/factory-git close-session --dispatch <dispatchId>`

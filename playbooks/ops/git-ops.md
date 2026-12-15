@@ -25,10 +25,10 @@
 
 ## 完了報告
 
-完了したら必ず `orca orchestration send --type worker_done --outcome succeeded`（失敗時は `failed`）で結果（`worktreeId` / commit SHA / Issue URL / PR URL / 失敗・競合理由等）を窓口へ返す。
+完了したら必ず `orca orchestration send --type worker_done --outcome succeeded`（失敗時は `failed`）の 1 通だけで結果（`worktreeId` / commit SHA / Issue URL / PR URL / 失敗・競合理由等）を呼び出し元へ返す。別途 `--type status`（特に `--thread-id` 付き）を送って二重通知にしない。
 
 ## 報告前の自己点検
 
 - [ ] 競合やエラー時に `--abort` 等でリポジトリを中途半端な状態のまま放置していないか
 - [ ] 下書きファイルの内容を勝手に書き換えずに投入したか
-- [ ] `orca orchestration send --type worker_done` で結果と必要な識別子（ID / SHA / URL）を窓口へ返したか
+- [ ] `orca orchestration send --type worker_done` の 1 通だけで結果と必要な識別子（ID / SHA / URL）を返し、余分な `status` 通知を出していないか

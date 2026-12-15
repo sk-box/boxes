@@ -19,7 +19,7 @@ PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to
 
 @dataclass(frozen=True)
 class PolicyContext:
-    role: Optional[str]  # "concierge" | "planner" | "architect" | "designer" | "worker" | "reviewer" | "git-operator" | None (undeclared)
+    role: Optional[str]  # "concierge" | "task-lead" | "planner" | "architect" | "designer" | "worker" | "reviewer" | "git-operator" | None (undeclared)
     main_repo: Path
     worktree_root: Path
     allowed_root: Path
@@ -55,8 +55,8 @@ def _needs_a_worker(resolved: str, ctx: PolicyContext) -> Optional[str]:
 
 
 def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
-    """Keep concierge context clean by blocking direct reads of tracked product source/test files."""
-    if ctx.role != "concierge":
+    """Keep concierge and task-lead contexts clean by blocking direct reads of tracked product source/test files."""
+    if ctx.role not in ("concierge", "task-lead"):
         return None
     resolved = os.path.realpath(raw_path if os.path.isabs(raw_path) else os.path.join(ctx.cwd or os.getcwd(), raw_path))
 
@@ -88,9 +88,9 @@ def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tup
 
     return (
         "CONTEXT-GUARD",
-        f"[CONTEXT-GUARD:concierge] 窓口がプロダクトのソース・テストを直接読むとコンテキストが肥大化します（{resolved}）。"
+        f"[CONTEXT-GUARD:{ctx.role}] 調整ロールがプロダクトのソース・テストを直接読むとコンテキストが肥大化します（{resolved}）。"
         f'Alternative: 専門ロール（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role planner|architect|reviewer ...`）に調査・要約させてください。'
-        f"作業フォルダ（`{ctx.docs_dir}`）や `.factory/`・`/tmp/factory/` は窓口がそのまま読めます。",
+        f"作業フォルダ（`{ctx.docs_dir}`）や `.factory/`・`/tmp/factory/` はそのまま読めます。",
     )
 
 
@@ -163,8 +163,8 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
             "RBAC",
             f"[RBAC:{label}] 作業フォルダ `{ctx.docs_dir}` への書き込みが許可されていないパスまたは役割です（{resolved}）。"
             f"Alternative: `decisions/<主題>.md` は `concierge`/`planner`、"
-            f"`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`planner`/`architect`、"
-            f"`report.md` は `concierge`/`planner`/`architect`/`reviewer`/`worker` のみ。"
+            f"`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、"
+            f"`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ。"
             f"デザイン成果物は隔離 worktree の `.factory/design/`（`designer` 専用）、一時ファイルは `{ctx.tmp_dir}` に書く。",
         )
 
@@ -211,11 +211,11 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     if role in ("reviewer", "architect") and _is_in_sandbox(resolved, ctx):
         return None
 
-    if role in ("planner", "architect", "reviewer", "designer", "git-operator"):
+    if role in ("task-lead", "planner", "architect", "reviewer", "designer", "git-operator"):
         return (
             "RBAC",
             f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). "
-            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`planner`/`architect`/`reviewer`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
+            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`task-lead`/`planner`/`architect`/`reviewer`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
         )
 
     return None

@@ -85,11 +85,39 @@ def find_by_worktree(repo: Path, wt_path: Optional[Path]) -> Optional[dict[str, 
 
 
 def record_worker_agent(repo: Path, task_id: str, agent: str) -> None:
-    tasks = load_tasks(repo)
-    task = tasks.get(task_id)
-    if isinstance(task, dict):
-        task["workerAgent"] = agent
-        save_tasks(repo, tasks)
+    with layout.repo_lock(repo):
+        tasks = load_tasks(repo)
+        task = tasks.get(task_id)
+        if isinstance(task, dict):
+            task["workerAgent"] = agent
+            save_tasks(repo, tasks)
+
+
+def get_task_dispatch(repo: Path, task_id: str, role: str) -> Optional[str]:
+    task = load_tasks(repo).get(task_id)
+    if not isinstance(task, dict):
+        return None
+    dispatches = task.get("dispatches")
+    if isinstance(dispatches, dict):
+        val = dispatches.get(role)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def record_task_dispatch(repo: Path, task_id: str, role: str, dispatch_id: str) -> None:
+    if not dispatch_id or not dispatch_id.strip():
+        return
+    with layout.repo_lock(repo):
+        tasks = load_tasks(repo)
+        task = tasks.get(task_id)
+        if isinstance(task, dict):
+            dispatches = task.get("dispatches")
+            if not isinstance(dispatches, dict):
+                dispatches = {}
+            dispatches[role] = dispatch_id.strip()
+            task["dispatches"] = dispatches
+            save_tasks(repo, tasks)
 
 
 def _extract_orca_wt(data: Any) -> tuple[Optional[str], Optional[str]]:
@@ -152,55 +180,56 @@ def start_task(
 ) -> dict[str, Any]:
     """Create an isolated worktree, wire hooks, and register the task."""
     repo = repo.resolve()
-    cfg = layout.load_config(repo)
-    tasks = load_tasks(repo)
+    with layout.repo_lock(repo):
+        cfg = layout.load_config(repo)
+        tasks = load_tasks(repo)
 
-    if task_id in tasks and tasks[task_id].get("status") not in CLOSED_STATUSES:
-        raise SystemExit(f"Task already active (`{tasks[task_id].get('status')}`): {task_id}")
+        if task_id in tasks and tasks[task_id].get("status") not in CLOSED_STATUSES:
+            raise SystemExit(f"Task already active (`{tasks[task_id].get('status')}`): {task_id}")
 
-    prefix = str(cfg.get("branchPrefix", "factory/"))
-    base = base_branch or cfg.get("defaultBranch") or "HEAD"
-    br = branch or f"{prefix}{task_id}-{_slug(title)}"
-    wt_path = (repo.parent / f"{repo.name}-worktrees" / f"{task_id}-{_slug(title)}").resolve()
-    orca_wt_id: Optional[str] = None
+        prefix = str(cfg.get("branchPrefix", "factory/"))
+        base = base_branch or cfg.get("defaultBranch") or "HEAD"
+        br = branch or f"{prefix}{task_id}-{_slug(title)}"
+        wt_path = (repo.parent / f"{repo.name}-worktrees" / f"{task_id}-{_slug(title)}").resolve()
+        orca_wt_id: Optional[str] = None
 
-    if mode == "orca":
-        orca_bin = shutil.which("orca")
-        if not orca_bin:
-            raise SystemExit("`orca` CLI not found on PATH.")
-        cmd = [orca_bin, "worktree", "create", "--repo", f"path:{repo}", "--name", f"{task_id}-{_slug(title)}", "--branch", br, "--no-parent", "--json"]
-        if base and base != "HEAD":
-            cmd.extend(["--base-branch", base])
-        res = _run(cmd, cwd=repo, check=False)
-        if res.returncode != 0:
-            raise SystemExit(f"orca worktree create failed: {res.stderr or res.stdout}")
-        p_str, orca_wt_id = _extract_orca_wt(json.loads(res.stdout))
-        if not p_str:
-            raise SystemExit(f"Could not parse worktree path from orca output: {res.stdout[:400]}")
-        wt_path = Path(p_str).resolve()
-    else:
-        wt_path.parent.mkdir(parents=True, exist_ok=True)
-        res = _run(["git", "worktree", "add", "-b", br, str(wt_path), base], cwd=repo, check=False)
-        if res.returncode != 0:
-            raise SystemExit(f"git worktree add failed: {res.stderr or res.stdout}")
+        if mode == "orca":
+            orca_bin = shutil.which("orca")
+            if not orca_bin:
+                raise SystemExit("`orca` CLI not found on PATH.")
+            cmd = [orca_bin, "worktree", "create", "--repo", f"path:{repo}", "--name", f"{task_id}-{_slug(title)}", "--branch", br, "--no-parent", "--json"]
+            if base and base != "HEAD":
+                cmd.extend(["--base-branch", base])
+            res = _run(cmd, cwd=repo, check=False)
+            if res.returncode != 0:
+                raise SystemExit(f"orca worktree create failed: {res.stderr or res.stdout}")
+            p_str, orca_wt_id = _extract_orca_wt(json.loads(res.stdout))
+            if not p_str:
+                raise SystemExit(f"Could not parse worktree path from orca output: {res.stdout[:400]}")
+            wt_path = Path(p_str).resolve()
+        else:
+            wt_path.parent.mkdir(parents=True, exist_ok=True)
+            res = _run(["git", "worktree", "add", "-b", br, str(wt_path), base], cwd=repo, check=False)
+            if res.returncode != 0:
+                raise SystemExit(f"git worktree add failed: {res.stderr or res.stdout}")
 
-    layout.exclude_wiring(repo)
-    agents.wire_hooks(wt_path)
+        layout.exclude_wiring(repo)
+        agents.wire_hooks(wt_path)
 
-    task_checks = list(checks) if checks else list(cfg.get("checks") or [])
-    rec: dict[str, Any] = {
-        "taskId": task_id,
-        "title": title,
-        "status": "open",
-        "branch": br,
-        "worktreePath": str(wt_path),
-        "orcaWorktreeId": orca_wt_id,
-        "mode": mode,
-        "checks": task_checks,
-        "startedAt": _now(),
-    }
-    tasks[task_id] = rec
-    save_tasks(repo, tasks)
+        task_checks = list(checks) if checks else list(cfg.get("checks") or [])
+        rec: dict[str, Any] = {
+            "taskId": task_id,
+            "title": title,
+            "status": "open",
+            "branch": br,
+            "worktreePath": str(wt_path),
+            "orcaWorktreeId": orca_wt_id,
+            "mode": mode,
+            "checks": task_checks,
+            "startedAt": _now(),
+        }
+        tasks[task_id] = rec
+        save_tasks(repo, tasks)
 
     # Display-only launch hint (not persisted in tasks.json)
     return {
@@ -252,11 +281,15 @@ def finish_task(
     _run(["git", "commit", "-m", message or f"feat({task_id}): {task['title']}"], cwd=wt_path)
     sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
 
-    task["status"] = "ready_for_merge"
-    task["commitSha"] = sha
-    task["finishedAt"] = _now()
-    save_tasks(repo, tasks)
-    return task
+    with layout.repo_lock(repo):
+        fresh_tasks = load_tasks(repo)
+        fresh_task = fresh_tasks.get(task_id, task)
+        fresh_task["status"] = "ready_for_merge"
+        fresh_task["commitSha"] = sha
+        fresh_task["finishedAt"] = _now()
+        fresh_tasks[task_id] = fresh_task
+        save_tasks(repo, fresh_tasks)
+        return fresh_task
 
 
 def _remove_worktree(repo: Path, task: dict[str, Any]) -> bool:
@@ -355,6 +388,29 @@ def close_task(
         raise SystemExit(f"Unknown outcome: {outcome}")
 
     repo = repo.resolve()
+    with layout.repo_lock(repo):
+        return _close_task_locked(
+            repo,
+            task_id=task_id,
+            outcome=outcome,
+            into=into,
+            pr=pr,
+            merge_sha=merge_sha,
+            keep_worktree=keep_worktree,
+            force=force,
+        )
+
+
+def _close_task_locked(
+    repo: Path,
+    task_id: str,
+    outcome: str,
+    into: Optional[str] = None,
+    pr: Optional[str] = None,
+    merge_sha: Optional[str] = None,
+    keep_worktree: bool = False,
+    force: bool = False,
+) -> tuple[int, dict[str, Any]]:
     cfg = layout.load_config(repo)
     tasks = load_tasks(repo)
     task = tasks.get(task_id)
@@ -557,6 +613,17 @@ def create_sandbox(
         raise SystemExit("`--task` and `--ref` are mutually exclusive.")
 
     repo = repo.resolve()
+    with layout.repo_lock(repo):
+        return _create_sandbox_locked(repo, name=name, task_id=task_id, ref=ref, mode=mode)
+
+
+def _create_sandbox_locked(
+    repo: Path,
+    name: Optional[str] = None,
+    task_id: Optional[str] = None,
+    ref: Optional[str] = None,
+    mode: str = "local",
+) -> dict[str, Any]:
     cfg = layout.load_config(repo)
     sandboxes = load_sandboxes(repo)
 
@@ -684,6 +751,11 @@ def list_sandboxes(repo: Path) -> dict[str, Any]:
 def remove_sandbox(repo: Path, name: str) -> dict[str, Any]:
     """Immediately delete a disposable sandbox worktree and any temporary branch without safety prompts."""
     repo = repo.resolve()
+    with layout.repo_lock(repo):
+        return _remove_sandbox_locked(repo, name=name)
+
+
+def _remove_sandbox_locked(repo: Path, name: str) -> dict[str, Any]:
     cfg = layout.load_config(repo)
     sandboxes = load_sandboxes(repo)
     rec = sandboxes.get(name)

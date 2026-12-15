@@ -87,6 +87,46 @@ class QuotaProfileSelectionTests(unittest.TestCase):
         self.assertEqual(result["recommended"]["agent"], "codex")
         self.assertEqual(result["reviewer"]["agent"], "codex")
 
+    def test_exhausted_claude_switches_to_codex_with_extra_usage_or_remaining_quota(self) -> None:
+        with_extra = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "session": {"usedPercent": 100}, "weekly": {"usedPercent": 26}, "extraUsage": None},
+                "codex": {
+                    "status": "ok",
+                    "session": {"usedPercent": 100},
+                    "weekly": {"usedPercent": 87},
+                    "extraUsage": {"enabled": True, "balance": 1000, "unlimited": False},
+                },
+            }
+        )
+        self.assertEqual(with_extra["recommended"]["agent"], "codex")
+        self.assertEqual(with_extra["reviewer"]["agent"], "codex")
+        self.assertFalse(with_extra["askUser"])
+
+        no_extra_but_alive = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "session": {"usedPercent": 100}, "extraUsage": None},
+                "codex": {"status": "ok", "session": {"usedPercent": 90}, "extraUsage": None},
+            }
+        )
+        self.assertEqual(no_extra_but_alive["recommended"]["agent"], "codex")
+        self.assertEqual(no_extra_but_alive["reviewer"]["agent"], "codex")
+        self.assertTrue(no_extra_but_alive["askUser"])
+
+        opposite_with_extra = launch.pick_worker_profile(
+            {
+                "claude": {"status": "ok", "session": {"usedPercent": 20}},
+                "codex": {
+                    "status": "ok",
+                    "session": {"usedPercent": 100},
+                    "extraUsage": {"enabled": True, "balance": 500, "unlimited": False},
+                },
+            }
+        )
+        self.assertEqual(opposite_with_extra["recommended"]["agent"], "claude")
+        self.assertEqual(opposite_with_extra["reviewer"]["agent"], "codex")
+        self.assertFalse(opposite_with_extra["askUser"])
+
 
 class LaunchSpecAndOptionsTests(unittest.TestCase):
     """`launch` assembles role tokens, playbooks, titles, worktrees, and model/effort overrides deterministically."""
@@ -259,6 +299,39 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                     self.repo, role="worker", task_id="T-L1", playbooks=["nonexistent"], spec_text="x", dry_run=True
                 )
         self.assertIn("Unknown playbook", str(bad_pb.exception))
+
+    def test_task_lead_and_one_shot_git_operator_launch_options(self) -> None:
+        with clean_factory_env():
+            lead = launch.launch_session(
+                self.repo,
+                role="task-lead",
+                title="検索改善",
+                spec_text="Issue #10 を設計からPR作成まで進める",
+                dry_run=True,
+            )
+            ephemeral_git = launch.launch_session(
+                self.repo,
+                role="git-operator",
+                task_id="T-L1",
+                title="finish と PR 作成",
+                spec_text="factory-git finish と PR 作成を実行して結果を返す",
+                dry_run=True,
+            )
+
+        self.assertEqual(lead["token"], "urt")
+        self.assertEqual(lead["playbooks"], ["ops/task-lead"])
+        self.assertEqual(lead["title"], "タスク：検索改善")
+        self.assertFalse(lead["keepOpen"])
+        self.assertEqual(lead["profile"]["effort"], "high")
+        self.assertTrue(lead["spec"].startswith('urt\n<playbook name="ops/task-lead">\n# タスク実行監督'))
+
+        self.assertEqual(ephemeral_git["token"], "urg")
+        self.assertEqual(ephemeral_git["playbooks"], ["ops/git-ops"])
+        self.assertEqual(ephemeral_git["title"], "Git：finish と PR 作成")
+        self.assertTrue(ephemeral_git["ephemeral"])
+        self.assertFalse(ephemeral_git["keepOpen"])
+        self.assertNotIn("--keep-open", ephemeral_git["command"])
+        self.assertEqual(ephemeral_git["profile"]["effort"], "medium")
 
     def test_model_effort_and_worktree_overrides(self) -> None:
         with clean_factory_env():
@@ -442,6 +515,180 @@ class LaunchCliIntegrationTests(unittest.TestCase):
             run_factory_git(["git-agent", "--repo", str(self.repo)], env_extra=mock_env).stdout
         )
         self.assertIsNotNone(git_agent_out["gitAgent"])
+
+    def test_worker_and_reviewer_followup_reuses_and_advances_dispatch_and_fresh_launch_releases_previous(self) -> None:
+        run_factory_git(["start", "--repo", str(self.repo), "--task", "T-FU", "--title", "Polish release notes"])
+        log_file = self.base / "orca_calls.jsonl"
+        mock_env = create_mock_orca(
+            self.base / "mock_bin_fu",
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"log = pathlib.Path({str(log_file)!r})\n"
+            "seq = sum(1 for _ in log.open()) + 1 if log.exists() else 1\n"
+            "argv = sys.argv[1:]\n"
+            "with log.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(argv) + '\\n')\n"
+            "if argv[:2] == ['account', 'list']:\n"
+            "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'ok', 'weekly': {'usedPercent': 10}}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
+            "elif argv[:2] == ['orchestration', 'worker-start']:\n"
+            "    print(json.dumps({'ok': True, 'result': {'dispatchId': f'disp_start_{seq}'}}))\n"
+            "elif argv[:2] == ['orchestration', 'send']:\n"
+            "    print(json.dumps({'ok': True, 'result': {'dispatchId': f'disp_fu_{seq}'}}))\n"
+            "elif argv[:2] == ['orchestration', 'worker-release']:\n"
+            "    print(json.dumps({'ok': True, 'result': {'processAction': 'already_released'}}))\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True, 'argv': argv}))\n",
+        )
+
+        # 1) Initial fresh worker and reviewer launches record per-role dispatch IDs
+        w1 = json.loads(
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-FU", "--spec", "Initial impl"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        r1 = json.loads(
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "reviewer", "--task", "T-FU", "--spec", "Initial review"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(tasks.get_task_dispatch(self.repo, "T-FU", "worker"), w1["dispatchId"])
+        self.assertEqual(tasks.get_task_dispatch(self.repo, "T-FU", "reviewer"), r1["dispatchId"])
+
+        # 2) First worker follow-up sends to w1 without re-injecting playbooks and advances stored dispatch ID
+        fu1 = json.loads(
+            run_factory_git(
+                ["followup", "--repo", str(self.repo), "--role", "worker", "--task", "T-FU", "--spec", "Shrink heading font"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(fu1["targetDispatchId"], w1["dispatchId"])
+        self.assertNotEqual(fu1["dispatchId"], w1["dispatchId"])
+        self.assertEqual(tasks.get_task_dispatch(self.repo, "T-FU", "worker"), fu1["dispatchId"])
+        fu1_body = Path(fu1["specFile"]).read_text(encoding="utf-8")
+        self.assertEqual(fu1_body, "urw\nShrink heading font\n")
+        self.assertNotIn("<playbook", fu1_body)
+
+        # 3) Second consecutive worker follow-up automatically chains onto fu1's returned dispatch ID
+        fu2 = json.loads(
+            run_factory_git(
+                ["followup", "--repo", str(self.repo), "--role", "worker", "--task", "T-FU", "--spec", "urw\nTrim subtitle"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(fu2["targetDispatchId"], fu1["dispatchId"])
+        self.assertEqual(Path(fu2["specFile"]).read_text(encoding="utf-8"), "urw\nTrim subtitle\n")
+
+        # 4) Reviewer follow-up sends to r1 with urr token and no playbook duplication
+        rfu = json.loads(
+            run_factory_git(
+                ["followup", "--repo", str(self.repo), "--role", "reviewer", "--task", "T-FU", "--spec", "Verify P1 fix"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(rfu["targetDispatchId"], r1["dispatchId"])
+        self.assertEqual(Path(rfu["specFile"]).read_text(encoding="utf-8"), "urr\nVerify P1 fix\n")
+
+        # 5) Fresh worker launch releases the latest worker dispatch first and overwrites the stored ID
+        w2 = json.loads(
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "worker", "--task", "T-FU", "--spec", "Redesign from scratch"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(w2["releasedPreviousDispatch"]["dispatchId"], fu2["dispatchId"])
+        self.assertTrue(w2["releasedPreviousDispatch"]["released"])
+        self.assertEqual(tasks.get_task_dispatch(self.repo, "T-FU", "worker"), w2["dispatchId"])
+        # Reviewer dispatch remains untouched by worker replacement
+        self.assertEqual(tasks.get_task_dispatch(self.repo, "T-FU", "reviewer"), rfu["dispatchId"])
+
+        calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+        release_calls = [c for c in calls if c[:2] == ["orchestration", "worker-release"]]
+        self.assertEqual(len(release_calls), 1)
+        self.assertIn(fu2["dispatchId"], release_calls[0])
+
+    def test_followup_rejects_missing_dispatch_wrong_token_send_failure_and_closed_task(self) -> None:
+        run_factory_git(["start", "--repo", str(self.repo), "--task", "T-ERR", "--title", "Error cases"])
+
+        # Missing previous dispatch
+        no_disp = run_factory_git(
+            ["followup", "--repo", str(self.repo), "--role", "worker", "--task", "T-ERR", "--spec", "Fix typo"],
+            check=False,
+        )
+        self.assertNotEqual(no_disp.returncode, 0)
+        self.assertIn("launch", no_disp.stderr)
+
+        tasks.record_task_dispatch(self.repo, "T-ERR", "worker", "disp_existing")
+
+        # Mismatched role token in spec
+        bad_tok = run_factory_git(
+            ["followup", "--repo", str(self.repo), "--role", "worker", "--task", "T-ERR", "--spec", "urr\nWrong role", "--dry-run"],
+            check=False,
+        )
+        self.assertNotEqual(bad_tok.returncode, 0)
+        self.assertIn("expected `worker`", bad_tok.stderr)
+
+        # Failed `orca orchestration send` points caller to fresh `launch`
+        fail_env = create_mock_orca(
+            self.base / "mock_bin_fail",
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stderr.write('dispatch_inactive\\n')\n"
+            "sys.exit(1)\n",
+        )
+        send_fail = run_factory_git(
+            ["followup", "--repo", str(self.repo), "--role", "worker", "--task", "T-ERR", "--spec", "Fix typo"],
+            env_extra=fail_env,
+            check=False,
+        )
+        self.assertNotEqual(send_fail.returncode, 0)
+        self.assertIn("dispatch_inactive", send_fail.stderr)
+        self.assertIn("launch", send_fail.stderr)
+
+        # Closed task rejects follow-up
+        run_factory_git(["close", "--repo", str(self.repo), "--task", "T-ERR", "--outcome", "discarded", "--force"])
+        closed = run_factory_git(
+            ["followup", "--repo", str(self.repo), "--role", "worker", "--task", "T-ERR", "--spec", "Too late", "--dry-run"],
+            check=False,
+        )
+        self.assertNotEqual(closed.returncode, 0)
+        self.assertIn("already `discarded`", closed.stderr)
+
+    def test_one_shot_git_operator_does_not_overwrite_resident_git_agent_json(self) -> None:
+        mock_env = create_mock_orca(
+            self.base / "mock_bin_ephemeral_git",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "argv = sys.argv[1:]\n"
+            "if argv[:2] == ['account', 'list']:\n"
+            "    print(json.dumps({'result': {'rateLimits': {'claude': {'status': 'ok', 'weekly': {'usedPercent': 10}}, 'codex': {'status': 'ok', 'weekly': {'usedPercent': 10}}}}}))\n"
+            "elif argv[:2] == ['orchestration', 'worker-start']:\n"
+            "    is_resident = '--keep-open' in argv\n"
+            "    did = 'ctx_resident' if is_resident else 'ctx_oneshot'\n"
+            "    sid = 'sess_resident' if is_resident else 'sess_oneshot'\n"
+            "    print(json.dumps({'ok': True, 'result': {'dispatchId': did, 'orcaSessionId': sid}}))\n"
+            "elif argv[:2] == ['agent', 'list']:\n"
+            "    print(json.dumps({'result': {'agents': [{'orcaSessionId': 'sess_resident'}, {'orcaSessionId': 'sess_oneshot'}]}}))\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True}))\n",
+        )
+
+        run_factory_git(["launch", "--repo", str(self.repo), "--role", "git-operator"], env_extra=mock_env)
+        oneshot = json.loads(
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "git-operator", "--title", "start worktree", "--spec", "worktree作成"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertTrue(oneshot["ephemeral"])
+        self.assertTrue(oneshot["registered"]["ephemeral"])
+
+        ga = json.loads((self.repo / ".factory" / "git-agent.json").read_text(encoding="utf-8"))
+        self.assertEqual(ga["dispatchId"], "ctx_resident")
+        stored_sessions = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored_sessions["sess_oneshot"]["role"], "git-operator")
+        self.assertTrue(stored_sessions["sess_oneshot"]["ephemeral"])
 
 
 if __name__ == "__main__":

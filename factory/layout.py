@@ -8,12 +8,15 @@ Hides:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 ENGINE_ROOT = Path(__file__).resolve().parent.parent
 HOOK_BIN = ENGINE_ROOT / "bin" / "factory-hook"
@@ -65,7 +68,31 @@ def load_dict(path: Path) -> dict[str, Any]:
 
 def save_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def repo_lock(main_repo: Path) -> Iterator[None]:
+    """Serialize repo-level state/git mutations across concurrent task-lead / git-operator sessions."""
+    lock_path = state_file(main_repo, "git.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def is_within(child: str | Path, parent: str | Path) -> bool:
@@ -211,8 +238,8 @@ def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[st
         if fname == "review.md":
             return role in (None, "concierge", "reviewer")
         if fname == "draft.md":
-            return role in (None, "concierge", "planner", "architect")
-        return role in (None, "concierge", "planner", "architect", "reviewer", "worker")
+            return role in (None, "concierge", "task-lead", "planner", "architect")
+        return role in (None, "concierge", "task-lead", "planner", "architect", "reviewer", "worker")
     return False
 
 

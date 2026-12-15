@@ -411,21 +411,36 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
     def test_factory_git_subcommands_are_gated_by_role(self) -> None:
         worker = make_policy_context("worker", self.repo, worktree_root=self.wt)
         planner = make_policy_context("planner", self.repo)
+        reviewer = make_policy_context("reviewer", self.repo)
         concierge = make_policy_context("concierge", self.repo)
+        task_lead = make_policy_context("task-lead", self.repo)
         git_op = make_policy_context("git-operator", self.repo)
 
         matrix = [
             (worker, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", False),
+            (worker, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", False),
             (worker, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
             (worker, f"{FGIT_BIN} register-session --repo {self.repo} --role git", False),
             (worker, f"{FGIT_BIN} status --repo {self.repo}", True),
             (planner, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", False),
+            (planner, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", False),
             (planner, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
             (planner, f"{FGIT_BIN} register-session --repo {self.repo} --role git", False),
             (planner, f"{FGIT_BIN} status --repo {self.repo}", True),
+            (reviewer, f"{FGIT_BIN} followup --repo {self.repo} --role reviewer --task T-SH --spec check --dry-run", False),
+            (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role task-lead --spec hi --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", True),
+            (concierge, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", True),
             (concierge, f"{FGIT_BIN} git-agent --repo {self.repo}", True),
             (concierge, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
+            (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role worker --task T-SH --spec hi --dry-run", True),
+            (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role git-operator --spec-file /tmp/req.md --dry-run", True),
+            (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role git-operator --dry-run", False),
+            (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role task-lead --spec nested --dry-run", False),
+            (task_lead, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", True),
+            (task_lead, f"{FGIT_BIN} close-session --dispatch ctx_1", True),
+            (task_lead, f"{FGIT_BIN} register-session --repo {self.repo} --role git-operator", False),
+            (task_lead, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
             (git_op, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", True),
         ]
 

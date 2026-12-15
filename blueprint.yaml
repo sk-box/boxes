@@ -8,12 +8,14 @@ blueprint:
         when: 要件の輪郭が曖昧な大きい要望や Epic 級の新規テーマ、または複数論点・広範囲横断を含み複数の Issue へ分けるべきタスク（粒度の目安は references/small-cls.md）
       - stage: issue
         when: Issue の新規起票または更新
+      - stage: deliver
+        when: 複数ホップを伴う開発タスク（技術設計・UI デザイン・実装〜独立レビュー〜PR・close の一連を task-lead 1 本へ預けて窓口の割り込みを防ぐとき）
       - stage: design
-        when: UI・画面配置・見た目の設計判断が必要なタスク（配置と見た目の両方が合意済みの単純配置や軽微調整は implement へ直行）
+        when: UI・画面配置・見た目の設計判断が必要なタスク（配置と見た目の両方が合意済みの単純配置や軽微調整は implement へ直行。task-lead が配下で実行する）
       - stage: architecture
-        when: 実装前にデータ構造・責務境界の技術設計が必要なタスク
+        when: 実装前にデータ構造・責務境界の技術設計が必要なタスク（単発調査は窓口直結、実装まで続けるタスクは deliver 内で実行）
       - stage: implement
-        when: 完了条件と「やらないこと」が明確な Issue・子 Issue・既存拡張・バグ修正
+        when: 完了条件と「やらないこと」が明確な Issue・子 Issue・既存拡張・バグ修正（複数ホップになる場合は deliver 経由で task-lead が実行）
       - stage: external_review
         when: 外部 PR のレビュー
       - stage: external_message
@@ -77,6 +79,25 @@ blueprint:
       outputs: Issue URL
       to: end
 
+    deliver:
+      role: task-lead
+      playbook: ops/task-lead
+      invoke: >-
+        factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>
+        （元 Issue の完了条件・Non-Goals・対象範囲・参照する一次資料・期待する開始工程を渡す。
+        task-lead は配下ヘルパーで worktree 作成（短命 git-operator）・design / architecture / implement / review / bugfix / finish / close を進め、
+        人間判断ゲートだけ orca orchestration ask で窓口へ上げる）
+      outputs: 統合完了・PR URL・成果物サマリ
+      to:
+        - stage: design
+          when: 配下で UI デザインから着手する
+        - stage: architecture
+          when: 配下で技術設計から着手する
+        - stage: implement
+          when: 配下で実装から着手する
+        - stage: end
+          when: 承認・close まで一連のタスクが完了した
+
     architecture:
       role: architect
       playbook: dev/architecture
@@ -137,9 +158,12 @@ blueprint:
       role: reviewer
       playbook: dev/review
       invoke: >-
-        factory-git launch --repo <repo> --role reviewer --task <id> --spec-file <path>
+        初回独立レビュー・設計変更や広範囲の書き直し後・前回レビューの思い込みを切って初見で見直したいときは、
+        factory-git launch --repo <repo> --role reviewer --task <id> --spec-file <path> でコンテキストなし新規起動する
         （元 Issue の完了条件・確定デザイン（あれば）・技術設計 active/<task>/report.md（あれば）・実装 spec・出力先 active/<task>/review.md だけを渡し、worker の完了報告や前回周回の review.md 全文は渡さない。
-        本命 worktree を汚さずに再現テスト等を書いて動かしたいときだけ、任意で事前に git-operator へ factory-git sandbox create --task <id> を作らせ --sandbox <name> を付けて起動し、完了後に sandbox rm で破棄する）
+        本命 worktree を汚さずに再現テスト等を書いて動かしたいときだけ、任意で事前に git-operator へ factory-git sandbox create --task <id> を作らせ --sandbox <name> を付けて起動し、完了後に sandbox rm で破棄する）。
+        前回自分が挙げた P0/P1 指摘や軽微修正が想定どおり直ったかのピンポイント再確認は、
+        factory-git followup --repo <repo> --role reviewer --task <id> --spec-file <path> で同一セッションへコンテキスト継続で送る
       outputs: active/<task>/review.md
       to:
         - stage: bugfix
@@ -151,8 +175,10 @@ blueprint:
       role: worker
       playbook: dev/bugfix
       invoke: >-
-        factory-git launch --repo <repo> --role worker --playbook dev/bugfix
-        --task <id> --spec-file <path>
+        設計・方針がそのままの局所修正（人間確認後の文言・スタイル・軽微 UI 調整、P2 修正、再現箇所が単一で明確な P1 修正）は、
+        factory-git followup --repo <repo> --role worker --task <id> --spec-file <path> で同一セッションへコンテキスト継続で送る。
+        設計・アプローチのやり直し、同じ指摘で 2 周目に入るループ、仕様や前提の読み違いが見つかったときは、
+        factory-git launch --repo <repo> --role worker --playbook dev/bugfix --task <id> --spec-file <path> でコンテキストなし新規起動する
         （直近 1 回分の P0/P1 の再現事実（該当箇所・再現コマンド・実出力・本来の挙動）だけを渡し、P2・Dropped・修正案の推測・古い周回の履歴は渡さない。再現テスト先行で修正）
       outputs: 修正済みコードと回帰テスト通過
       to: review
@@ -161,8 +187,8 @@ blueprint:
       role: git-operator
       playbook: ops/git-ops
       invoke: >-
-        git-operator へ factory-git finish（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を依頼する。
-        通常開発の PR 経路は、concierge が手元の元 Issue・完了報告・review.md から active/<task>/draft.md を直接用意し（専用 planner は起動しない）、
+        git-operator（task-lead 配下は --spec-file 付きの短命ヘルパー）へ factory-git finish（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を依頼する。
+        通常開発の PR 経路は、呼び出し元（task-lead または concierge）が手元の元 Issue・完了報告・review.md から active/<task>/draft.md を直接用意し（専用 planner は起動しない）、
         事前確認で止めずにそのまま push・PR 作成まで完了させる（本番反映や外部公開リポへの PR 公開だけは作成前に承認を得る）
       outputs: コミット済みブランチ（通常開発の PR 経路は作成済み PR URL を含む）
       gates:

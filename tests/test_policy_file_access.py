@@ -224,6 +224,10 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
             ("worker", self.wt1, work / "active" / "T-1" / "spec.html", False),
             ("worker", self.wt1, work / "active" / "T-1" / "probe.json", False),
             ("git-operator", self.repo, work / "active" / "T-1" / "report.md", False),
+            ("task-lead", self.repo, work / "active" / "T-1" / "draft.md", True),
+            ("task-lead", self.repo, work / "active" / "T-1" / "report.md", True),
+            ("task-lead", self.repo, work / "decisions" / "arch.md", False),
+            ("task-lead", self.repo, work / "active" / "T-1" / "review.md", False),
         ]
 
         for role, wt, target, expected_allow in matrix:
@@ -231,6 +235,23 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
                 ctx = make_policy_context(role, self.repo, worktree_root=wt, docs_dir=work)
                 verdict = policy.decide_pre_tool_use(write_tool_event(target), ctx)
                 self.assertEqual(verdict.allow, expected_allow, verdict.reason)
+
+    def test_task_lead_cannot_read_or_edit_product_source_or_project_rule(self) -> None:
+        ctx = make_policy_context("task-lead", self.repo)
+        read_src = policy.decide_pre_tool_use(read_tool_event(self.repo / "app.py"), ctx)
+        self.assertFalse(read_src.allow)
+        self.assertEqual(read_src.code, "CONTEXT-GUARD")
+
+        read_md = policy.decide_pre_tool_use(read_tool_event(self.repo / "README.md"), ctx)
+        self.assertTrue(read_md.allow)
+
+        edit_src = policy.decide_pre_tool_use(write_tool_event(self.repo / "app.py"), ctx)
+        self.assertFalse(edit_src.allow)
+        self.assertEqual(edit_src.code, "RBAC")
+
+        edit_rule = policy.decide_pre_tool_use(write_tool_event(self.repo / ".factory" / "project-rule.md"), ctx)
+        self.assertFalse(edit_rule.allow)
+        self.assertEqual(edit_rule.code, "RBAC")
 
     def test_worker_is_confined_to_assigned_worktree_and_scratch_areas(self) -> None:
         artifact_dir = self.base / "brain" / "conv-1"
