@@ -30,11 +30,11 @@
   `/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role git-operator [--task <id>] --title "<操作名>" --spec-file <path>`
 - `--spec-file` を付けて起動した `git-operator` は常駐化せず、1 依頼を完了して `worker_done` を返したあと自動終了する。main リポ操作の直列排他は `factory-git` 側のファイルロックが担保する。
 
-### 人間ゲートでの一時停止と圧縮報告
-- `lofi_confirm`・`hifi_confirm`・`delivery_confirm` に達したら、確認可能な状態（デザイン HTML や実画面をブラウザで開く等）を整えたうえで、`orca orchestration ask` で `concierge` へ 1 通だけ確認を送り、ターンを終えて回答を待つ。
-- `concierge` へ送る `ask` や最終 `worker_done` には配下ログをそのまま貼らず、結論・判断に必要な事実（確認 URL・PR URL・対立する選択肢と推奨）・詳細ファイルパス（`review.md` / `report.md`）だけに圧縮して返す。
-- `concierge` から承認や方針変更（`reply` または `send`）が戻ったら、そのまま次工程（`implement`、`close`、やり直し等）へ進める。
-- 全工程が終わったら、開いたままにした `designer` 等があれば `factory-git close-session --dispatch <dispatchId>` で閉じ、最後に `orca orchestration send --type worker_done --outcome succeeded` の 1 通で `concierge` へ最終結果を返す。
+### 人間ゲートでの一時停止と完了報告（1 ゲート 1 通）
+- 途中ゲート（`lofi_confirm`・`hifi_confirm`・本物の設計分岐）：確認可能な状態（デザイン HTML をブラウザで開く等）を整えたら、`orca orchestration ask`（`--wait` なし）を 1 通だけ送り、そのままターンを終えて `concierge` の `reply` を待つ。回答前に推奨案で勝手に先行進行したり、追加の `--type status` を送って二重通知にしたりしない。
+- 最終ゲート（`delivery_confirm` ＝ PR 作成＋画面変更タスクの実画面オープン完了）：長時間待機による `Worker stopped / lost` を防ぐため、`ask` で生きたまま待たずにここでタスクを完了させる。開いたままにした `designer` 等があれば `factory-git close-session --dispatch <dispatchId>` で閉じ、PR URL・確認用 URL・要点・詳細ファイルパス（`review.md` / `report.md`）を圧縮して `orca orchestration send --type worker_done --outcome succeeded` の 1 通だけで `concierge` へ返す（承認後のマージ・`close` は `concierge` が短命 `git-operator` で実行し、修正指示があれば `concierge` から `followup` / `send` で再開される）。
+- `concierge` へ送る `ask` や最終 `worker_done` には配下ログをそのまま貼らず、結論・判断に必要な事実（確認 URL・PR URL・対立する選択肢と推奨）・詳細ファイルパスだけに圧縮して返す。
+- 途中ゲートで `concierge` から承認や方針変更（`reply` または `send`）が戻ったら、そのまま次工程へ進める。
 
 ## 主なコマンド
 

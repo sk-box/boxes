@@ -31,7 +31,7 @@
 
 ## 役割の割り当て
 
-- `task-lead`：1 タスク専属の実行監督（既定：`ops/task-lead`、複数ホップ開発タスクの worktree〜設計・デザイン・実装・レビュー・PR・close を配下ヘルパーで完結させ、人間判断ゲートだけ窓口へ上げる）
+- `task-lead`：1 タスク専属の実行監督（既定：`ops/task-lead`、worktree〜設計・デザイン・実装・レビュー・PR・実画面準備までを配下ヘルパーで完結させ、途中ゲートだけ `ask`、マージ承認待ち到達時は `worker_done` 1 通で窓口へ渡す）
 - `planner`：要件整理・分解（`planning/task-breakdown`）・Issue 本文（`planning/issue`）・議論の席（`planning/discussion`）・一次資料調査・文章下書き
 - `architect`：技術設計（`dev/architecture`）・コード／DB／環境調査・技術下書き
 - `designer`：UI デザイン（既定：`design/ui-design`、成果物は worktree 内 `.factory/design/`）
@@ -44,5 +44,5 @@
 - 開発タスクの監督起動（新規着手・既存タスクの追加修正）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`
 - 既存 `task-lead` への追指示（方針変更・追加修正）：`/Users/skbox/orca/software-factory/bin/factory-git followup --repo <repo> --role task-lead --task <id> --spec-file <path>`（または `orca orchestration send --to dispatch:<task-lead>`）
 - 単発の専門セッション起動（`planner`・`--task` なしの `architect`/`reviewer`）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
-- 単独の Git / GitHub 操作（Issue 起票/Close 等、待機中通知なしの 1 回実行）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role git-operator --title "<操作名>" --spec-file <path>`
+- 単独の Git / GitHub 操作（Issue 起票/Close、マージ承認後のマージ・`factory-git close` 等、待機中通知なしの 1 回実行）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role git-operator --title "<操作名>" --spec-file <path>`
 - 完了した対話セッションの終了：`/Users/skbox/orca/software-factory/bin/factory-git close-session --dispatch <dispatchId>`

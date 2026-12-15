@@ -75,9 +75,10 @@ blueprint:
       invoke: >-
         factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>
         （元 Issue の完了条件・Non-Goals・対象範囲・参照する一次資料・期待する開始工程を渡す。
-        task-lead は配下ヘルパーで worktree 作成（短命 git-operator）・design / architecture / implement / review / bugfix / finish / close を進め、
-        人間判断ゲートだけ orca orchestration ask で窓口へ上げる）
-      outputs: 統合完了・PR URL・成果物サマリ
+        task-lead は配下ヘルパーで worktree 作成（短命 git-operator）・design / architecture / implement / review / bugfix / finish（PR作成・実画面準備）までを進める。
+        途中の人間ゲート（lofi_confirm / hifi_confirm / 本物の設計分岐）だけ orca orchestration ask（--wait なし・先行進行なし）で窓口へ上げ、
+        delivery_confirm 到達時は ask 待機せず worker_done の 1 通で完了して窓口へ渡す。承認後のマージ・close は窓口が短命 git-operator で実行する）
+      outputs: PR URL・実画面確認可能状態・成果物サマリ
       to:
         - stage: design
           when: 配下で UI デザインから着手する
@@ -85,8 +86,10 @@ blueprint:
           when: 配下で技術設計から着手する
         - stage: implement
           when: 配下で実装から着手する
+        - stage: close
+          when: 窓口でマージ承認を得たあと、窓口から短命 git-operator でマージと close を実行する
         - stage: end
-          when: 承認・close まで一連のタスクが完了した
+          when: 独立した Design Issue 等で close まで完了した
 
     architecture:
       role: architect
