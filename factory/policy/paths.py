@@ -172,12 +172,15 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     if any(layout.is_within(resolved, d) for d in ctx.scratch_dirs):
         return None
 
-    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` for `concierge`
-    #    and isolated worktree `.factory/design/` artifacts for `designer`)
+    # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` and `.factory/handover.md`
+    #    for `concierge`, and isolated worktree `.factory/design/` artifacts for `designer`)
     for root in {ctx.worktree_root, ctx.main_repo, *ctx.sandbox_roots}:
         fdir = os.path.realpath(os.path.join(str(root), ".factory"))
         if layout.is_within(resolved, fdir):
-            if role == "concierge" and resolved == os.path.realpath(str(layout.project_rule_path(ctx.main_repo))):
+            if role == "concierge" and resolved in {
+                os.path.realpath(str(layout.project_rule_path(ctx.main_repo))),
+                os.path.realpath(str(layout.handover_path(ctx.main_repo))),
+            }:
                 return None
             if role == "designer" and layout.is_allowed_design_doc(resolved, ctx.allowed_root, ctx.main_repo):
                 return None
@@ -186,7 +189,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
                 f"[RBAC:{label}] `.factory/` は工場の状態ファイル専用で、書き込めない（{resolved}）。"
                 f"Alternative: 調査・レビュー・下書きは作業フォルダ `{ctx.docs_dir}` に書く。"
                 f"デザイン成果物（`design.html`・`design.md`）は隔離 worktree の `.factory/design/` に書く（`designer` 専用）。"
-                f"このリポにしかない決まり `.factory/{layout.REPO_RULES}` は `concierge` のみ編集可。",
+                f"このリポにしかない決まり `.factory/{layout.REPO_RULES}` と一時引き継ぎメモ `.factory/{layout.HANDOVER_FILE}` は `concierge` のみ編集可。",
             )
 
     if role is None:

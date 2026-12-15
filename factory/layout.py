@@ -46,6 +46,7 @@ FINISH_UNSTAGE_PATHS: tuple[str, ...] = (
 )
 
 REPO_RULES = "project-rule.md"
+HANDOVER_FILE = "handover.md"
 DEFAULT_WORK_DIR = ".factory/work"
 WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md"})
 WORKTREE_DESIGN_DIR = ".factory/design"
@@ -196,6 +197,10 @@ def state_file(main_repo: Path, name: str) -> Path:
 
 def project_rule_path(main_repo: Path) -> Path:
     return main_repo / ".factory" / REPO_RULES
+
+
+def handover_path(main_repo: Path) -> Path:
+    return main_repo / ".factory" / HANDOVER_FILE
 
 
 def docs_dir(main_repo: Path, cfg: Optional[dict[str, Any]] = None) -> Path:

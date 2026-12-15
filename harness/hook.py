@@ -212,7 +212,9 @@ def _check_context_guard(event: Event, ctx: HookContext) -> Optional[str]:
         msg = (
             f"[CONTEXT-GUARD:{ctx.role}] Context threshold exceeded ({summary_metric}). "
             "Switch to a fresh concierge tab with `/urc` instead of `/compact` "
-            "(role instructions are lost on compaction; `/urc` automatically injects them with live tasks, worktrees, and running sessions)."
+            "(role instructions are lost on compaction; `/urc` automatically injects them with live tasks, worktrees, and running sessions). "
+            f"If you want to carry over a recent overview without re-investigating, overwrite `.factory/{layout.HANDOVER_FILE}` "
+            "(auto-injected on `/urc`, auto-deleted 72h after last update; reference only, never a work queue)."
         )
     else:
         msg = f"[CONTEXT-GUARD:{ctx.role}] Context growing ({summary_metric}). Offload heavy work to specialist sessions."
@@ -252,6 +254,9 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
                     if summary:
                         messages.append(summary)
                 ctx = resolve_context(event) or ctx
+
+    if ctx.role == "concierge":
+        sessions.expire_stale_handover(ctx.main_repo)
 
     guard_msg = _check_context_guard(event, ctx)
     if guard_msg:

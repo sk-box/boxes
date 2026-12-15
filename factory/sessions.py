@@ -16,10 +16,13 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 from factory import layout
+
+HANDOVER_TTL_SECONDS = 72 * 3600
 
 ROLE_TO_TOKEN: dict[str, str] = {
     "concierge": "urc",
@@ -342,10 +345,56 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
         f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
         f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
         f"一時置き場：`{tdir}`（起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
-        f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`（`concierge` 専用）以外の書類は置かない。"
+        f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`・`.factory/{layout.HANDOVER_FILE}`（いずれも `concierge` 専用）以外の書類は置かない。"
     )
     parts.append(note)
     return "\n\n---\n\n".join(parts)
+
+
+def expire_stale_handover(main_repo: Path, now: Optional[float] = None) -> bool:
+    """Remove `.factory/handover.md` if its mtime is older than `HANDOVER_TTL_SECONDS`."""
+    hpath = layout.handover_path(main_repo)
+    try:
+        st = hpath.stat()
+    except OSError:
+        return False
+    cur = time.time() if now is None else now
+    if (cur - st.st_mtime) > HANDOVER_TTL_SECONDS:
+        try:
+            hpath.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def load_or_expire_handover(main_repo: Path, now: Optional[float] = None) -> tuple[Optional[str], Optional[float]]:
+    """Return `(content, age_seconds)` if `.factory/handover.md` is fresh (<= 72h), else delete if expired."""
+    hpath = layout.handover_path(main_repo)
+    try:
+        st = hpath.stat()
+    except OSError:
+        return None, None
+    cur = time.time() if now is None else now
+    age = max(0.0, cur - st.st_mtime)
+    if age > HANDOVER_TTL_SECONDS:
+        try:
+            hpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None, None
+    try:
+        txt = hpath.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, None
+    if not txt:
+        return None, None
+    return txt, age
+
+
+def _format_handover_age(age_seconds: float) -> str:
+    hours = int(age_seconds // 3600)
+    return "1時間未満前" if hours < 1 else f"約{hours}時間前"
 
 
 def format_takeover_summary(
@@ -392,4 +441,17 @@ def format_takeover_summary(
         lines.append(f"- 稼働中の別セッション（`orca agent list`）：{run_desc}")
 
     lines.append("- 残タスク・優先順位の正本は GitHub Issue・`decisions/`・ユーザーの指示のみ。")
-    return "## 実状態スナップショット（自動取得）\n" + "\n".join(lines)
+    out = "## 実状態スナップショット（自動取得）\n" + "\n".join(lines)
+
+    handover_text, age = load_or_expire_handover(main_repo)
+    if handover_text and age is not None:
+        age_label = _format_handover_age(age)
+        out += (
+            f"\n\n## 前窓口の一時引き継ぎメモ（`.factory/{layout.HANDOVER_FILE}`・{age_label}に更新・72時間で自動削除）\n"
+            "- あくまで直近の整理を再調査せずに把握するための参考メモであり、実行予定や優先リストではない。\n"
+            "- この中から選んで着手する前提も、優先的に取り組む義務もない。何を進めるかは常にユーザーのその場の指示を最優先し、ここにない依頼や割り込みをそのまま進めること。\n"
+            "- ここに載っている項目を途中でやめる・廃棄することも普通にあり得る。残っている項目を未消化の宿題扱いせず、ユーザーから求められていないのに蒸し返したり、押し付けたり、ここへ話題を固定したりしないこと。\n"
+            "- 正本は GitHub Issue・`decisions/`・ユーザーの指示であり、食い違いがあれば一次情報を優先すること。\n\n"
+            + handover_text
+        )
+    return out

@@ -180,6 +180,27 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
                 self.assertFalse(verdict.allow)
                 self.assertEqual(verdict.code, "RBAC")
 
+    def test_handover_md_is_owned_exclusively_by_concierge(self) -> None:
+        handover_path = self.repo / ".factory" / "handover.md"
+
+        concierge_ctx = make_policy_context("concierge", self.repo)
+        self.assertTrue(policy.decide_pre_tool_use(write_tool_event(handover_path), concierge_ctx).allow)
+        self.assertTrue(policy.decide_pre_tool_use(read_tool_event(handover_path), concierge_ctx).allow)
+
+        for role, wt in (
+            ("planner", self.repo),
+            ("architect", self.repo),
+            ("reviewer", self.repo),
+            ("designer", self.wt1),
+            ("worker", self.wt1),
+            ("task-lead", self.repo),
+        ):
+            with self.subTest(role=role):
+                ctx = make_policy_context(role, self.repo, worktree_root=wt)
+                verdict = policy.decide_pre_tool_use(write_tool_event(handover_path), ctx)
+                self.assertFalse(verdict.allow)
+                self.assertEqual(verdict.code, "RBAC")
+
     def test_concierge_document_schema_with_custom_work_dir(self) -> None:
         custom_work = (self.repo / "notes" / "work").resolve()
         ctx = make_policy_context("concierge", self.repo, docs_dir=custom_work)

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -202,6 +203,37 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
 
         stored = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
         self.assertEqual({k: v["role"] for k, v in stored.items()}, {"new-tab": "concierge"})
+
+    def test_urc_injects_fresh_handover_as_non_binding_reference_and_expires_stale_handover(self) -> None:
+        hpath = self.repo / ".factory" / "handover.md"
+        hpath.parent.mkdir(parents=True, exist_ok=True)
+        hpath.write_text("# 残タスク整理\n- #748 口コミUPDATE\n", encoding="utf-8")
+
+        fresh = declare_role(self.repo, "urc", "fresh-concierge")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("前窓口の一時引き継ぎメモ", fresh)
+        self.assertIn("#748 口コミUPDATE", fresh)
+        self.assertIn("実行予定や優先リストではない", fresh)
+        self.assertIn("この中から選んで着手する前提も、優先的に取り組む義務もない", fresh)
+        self.assertIn("途中でやめる・廃棄することも普通にあり得る", fresh)
+        self.assertTrue(hpath.is_file())
+
+        # Fresh handover stays intact on ordinary concierge followups
+        declare_role(self.repo, "別の雑談", "fresh-concierge")
+        self.assertTrue(hpath.is_file())
+
+        # Expired (> 72h) handover is deleted automatically on concierge prompt
+        old_mtime = time.time() - sessions.HANDOVER_TTL_SECONDS - 60
+        os.utime(hpath, (old_mtime, old_mtime))
+        declare_role(self.repo, "別の確認", "fresh-concierge")
+        self.assertFalse(hpath.exists())
+
+        # Expired (> 72h) handover is also deleted and omitted on fresh `urc` takeover
+        hpath.write_text("# 古いメモ\n- #100 昔の話\n", encoding="utf-8")
+        os.utime(hpath, (old_mtime, old_mtime))
+        after_expire = declare_role(self.repo, "urc", "next-concierge")["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("前窓口の一時引き継ぎメモ", after_expire)
+        self.assertNotIn("#100 昔の話", after_expire)
+        self.assertFalse(hpath.exists())
 
     def test_urt_declaration_injects_task_lead_guide_and_urc_preserves_task_lead(self) -> None:
         declare_role(self.repo, "urc", "old-concierge")
