@@ -320,7 +320,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
 
         self.assertEqual(lead["token"], "urt")
         self.assertEqual(lead["playbooks"], ["ops/task-lead"])
-        self.assertEqual(lead["title"], "タスク：検索改善")
+        self.assertEqual(lead["title"], "タスクリード：検索改善")
         self.assertFalse(lead["keepOpen"])
         self.assertEqual(lead["profile"]["effort"], "high")
         self.assertTrue(lead["spec"].startswith('urt\n<playbook name="ops/task-lead">\n# タスク実行監督'))
@@ -332,6 +332,14 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertFalse(ephemeral_git["keepOpen"])
         self.assertNotIn("--keep-open", ephemeral_git["command"])
         self.assertEqual(ephemeral_git["profile"]["effort"], "medium")
+
+        with clean_factory_env():
+            w = launch.launch_session(self.repo, role="worker", task_id="T-L1", spec_text="実装", dry_run=True)
+            a = launch.launch_session(self.repo, role="architect", title="DB設計", spec_text="調査", dry_run=True)
+            p = launch.launch_session(self.repo, role="planner", title="切り分け", spec_text="整理", dry_run=True)
+        self.assertEqual(w["title"], "実装：Add search")
+        self.assertEqual(a["title"], "設計：DB設計")
+        self.assertEqual(p["title"], "計画：切り分け")
 
     def test_model_effort_and_worktree_overrides(self) -> None:
         with clean_factory_env():

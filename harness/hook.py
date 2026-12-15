@@ -228,9 +228,17 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
 
     # Scan for a role token only until this session has formally declared its role (same across all vendors).
     if not ctx.declared:
-        new_role = sessions.parse_role_token(agents.first_prompts(event))
+        raw_prompt = agents.first_prompts(event)
+        new_role = sessions.parse_role_token(raw_prompt)
         if new_role:
-            res = sessions.declare(ctx.main_repo, event.own_session_ids, new_role, worktree=ctx.worktree_root)
+            ephemeral = new_role == "git-operator" and sessions.is_ephemeral_git_prompt(raw_prompt)
+            res = sessions.declare(
+                ctx.main_repo,
+                event.own_session_ids,
+                new_role,
+                worktree=ctx.worktree_root,
+                ephemeral=ephemeral,
+            )
             if res.get("changed"):
                 messages.append(f"このセッションの役割は `{new_role}` として登録された。")
                 guide = sessions.build_role_guide(ctx.main_repo, new_role, ctx.cfg)

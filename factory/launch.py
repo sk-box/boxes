@@ -373,7 +373,11 @@ def launch_session(
             effective_keep_open = True
     elif role == "task-lead":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "タスク"))
-        effective_title = base_title if base_title.startswith(("タスク：", "タスク:")) else f"タスク：{base_title}"
+        effective_title = (
+            base_title
+            if base_title.startswith(("タスクリード：", "タスクリード:"))
+            else f"タスクリード：{base_title}"
+        )
         effective_keep_open = keep_open
     elif role == "designer":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "デザイン"))
@@ -390,6 +394,18 @@ def launch_session(
     elif is_issue:
         base_title = title or (task_rec["title"] if task_rec else "起票")
         effective_title = base_title if base_title.startswith(("Issue：", "Issue:")) else f"Issue：{base_title}"
+        effective_keep_open = keep_open
+    elif role == "worker":
+        base_title = title or (task_rec["title"] if task_rec else (task_id or "実装"))
+        effective_title = base_title if base_title.startswith(("実装：", "実装:")) else f"実装：{base_title}"
+        effective_keep_open = keep_open
+    elif role == "architect":
+        base_title = title or (task_rec["title"] if task_rec else (task_id or "設計"))
+        effective_title = base_title if base_title.startswith(("設計：", "設計:")) else f"設計：{base_title}"
+        effective_keep_open = keep_open
+    elif role == "planner":
+        base_title = title or (task_rec["title"] if task_rec else (task_id or "計画"))
+        effective_title = base_title if base_title.startswith(("計画：", "計画:")) else f"計画：{base_title}"
         effective_keep_open = keep_open
     else:
         effective_title = title or (task_rec["title"] if task_rec else role)

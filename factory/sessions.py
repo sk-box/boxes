@@ -216,11 +216,35 @@ def _running_orca_sessions(main_repo: Path, exclude_ids: set[str]) -> list[dict[
     return out
 
 
+PLAYBOOK_BLOCK_RE = re.compile(r"<playbook\b[^>]*>.*?</playbook>", re.S)
+
+
+def is_ephemeral_git_prompt(text: str) -> bool:
+    """True when a dispatched `urg` prompt carries a one-shot task body after the git-ops playbook."""
+    if not text:
+        return False
+    m_task = TASK_MARKER_RE.search(text)
+    if not m_task:
+        return False
+    body = text[m_task.end() :]
+    lines = body.splitlines()
+    first_idx = next((i for i, ln in enumerate(lines) if ln.strip() and ln.strip() not in ("<USER_REQUEST>", "</USER_REQUEST>")), None)
+    if first_idx is None:
+        return False
+    if parse_role_token(lines[first_idx]) != "git-operator":
+        return False
+    rest = "\n".join(lines[first_idx + 1 :])
+    rest = PLAYBOOK_BLOCK_RE.sub("", rest)
+    rest = rest.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
+    return bool(rest)
+
+
 def declare(
     main_repo: Path,
     own_ids: tuple[str, ...] | list[str],
     role: str,
     worktree: Optional[Path] = None,
+    ephemeral: bool = False,
 ) -> dict[str, Any]:
     """Record a session's declared role.
 
@@ -264,12 +288,15 @@ def declare(
             git_agent_path(main_repo).unlink(missing_ok=True)
 
         record_keys = list(dict.fromkeys(keys + ([orca] if (role == "git-operator" and orca) else [])))
-        is_ephemeral_git = role == "git-operator" and any(
-            isinstance(sessions.get(k), dict) and bool(sessions[k].get("ephemeral")) for k in record_keys
+        is_ephemeral_git = role == "git-operator" and (
+            ephemeral
+            or any(isinstance(sessions.get(k), dict) and bool(sessions[k].get("ephemeral")) for k in record_keys)
         )
         for k in record_keys:
             prev = sessions.get(k) if isinstance(sessions.get(k), dict) else {}
             entry: dict[str, Any] = {**prev, "role": role, "declaredAt": _now()}
+            if is_ephemeral_git:
+                entry["ephemeral"] = True
             if orca:
                 entry["orca"] = orca
             if worktree is not None and role in ("worker", "designer"):
@@ -465,7 +492,7 @@ def resolve_git_orca_session_id(
 
     candidates: list[tuple[str, str]] = []
     for k, v in sessions.items():
-        if not isinstance(v, dict) or _role_of(v) != "git-operator":
+        if not isinstance(v, dict) or _role_of(v) != "git-operator" or v.get("ephemeral"):
             continue
         orca_id = str(v.get("orca") or v.get("orcaSessionId") or k).strip()
         if orca_id and orca_id in live and orca_id not in claimed_elsewhere:

@@ -235,6 +235,30 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
             {"new-concierge": "concierge", "lead-1": "task-lead", "eph-git-1": "git-operator"},
         )
 
+    def test_dispatched_oneshot_git_operator_marks_ephemeral_on_first_turn_before_registration(self) -> None:
+        oneshot_prompt = (
+            "You are a dispatched worker.\n=== TASK ===\n"
+            'urg\n<playbook name="ops/git-ops">\n# Git / GitHub\n</playbook>\n\n'
+            "worktree を作成して結果を返す"
+        )
+        resident_prompt = (
+            "You are a dispatched worker.\n=== TASK ===\n"
+            'urg\n<playbook name="ops/git-ops">\n# Git / GitHub\n</playbook>\n'
+        )
+        self.assertTrue(sessions.is_ephemeral_git_prompt(oneshot_prompt))
+        self.assertFalse(sessions.is_ephemeral_git_prompt(resident_prompt))
+
+        declare_role(
+            self.repo,
+            oneshot_prompt,
+            "oneshot-own",
+            env_extra={"ORCA_AGENT_SESSION_ID": "orca-oneshot-tab"},
+        )
+        stored = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
+        self.assertTrue(stored["oneshot-own"]["ephemeral"])
+        self.assertTrue(stored["orca-oneshot-tab"]["ephemeral"])
+        self.assertFalse((self.repo / ".factory" / "git-agent.json").exists())
+
     def test_urc_declaration_removes_stale_git_agent_file_even_when_sessions_json_is_empty(self) -> None:
         ga_path = self.repo / ".factory" / "git-agent.json"
         ga_path.parent.mkdir(parents=True, exist_ok=True)
