@@ -279,7 +279,8 @@ def _handle_stop(event: Event, ctx: HookContext) -> StopDecision:
     for cmd in ctx.checks:
         res = subprocess.run(cmd, shell=True, cwd=run_cwd, env=run_env, capture_output=True, text=True, timeout=110)
         if res.returncode != 0:
-            failures.append(f"`{cmd}` failed (exit {res.returncode}):\n{((res.stderr or '') + '\n' + (res.stdout or '')).strip()[-800:]}")
+            output = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-800:]
+            failures.append(f"`{cmd}` failed (exit {res.returncode}):\n{output}")
 
     if not failures:
         return StopDecision(continue_work=False)
