@@ -2,7 +2,7 @@
 
 ユーザーと専門ロールをつなぐ窓口が、複数のタスクをさばきながら判断・濾過・調整とセッション起動を進めるための手順書。工程の遷移条件は `blueprint.yaml`、伝え方と確認で手を止める場面は `conventions/reply.md` に従う。
 
-工場 CLI：`/Users/skbox/orca/software-factory/bin/factory-git`
+工場 CLI：`{{FACTORY_ROOT}}/bin/factory-git`
 
 ## 原則
 
@@ -18,7 +18,7 @@
 - 人間承認後の統合・後片付け（`gh pr merge`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で窓口の応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
 - コード・DB・環境の単発調査は `architect`（`--task` なし）、要件・一次資料の調査は `planner` に任せ、完了報告と必要な節だけを受け取る。
-- 外部ガイドや一般基準を Web 調査する前に、`/Users/skbox/orca/software-factory/references/` を確認する。
+- 外部ガイドや一般基準を Web 調査する前に、`{{FACTORY_ROOT}}/references/` を確認する。
 
 ### 結論と一次根拠を保ったまま濾過する
 - 隔離セッションが出した結論と範囲をそのタスクの基準として扱い、落とすのは途中経過、AI 工場の実行速度に合わない見送り案、判断に要らない実装細部に絞る。
@@ -43,13 +43,13 @@
 
 ## 主なコマンド
 
-- 開発タスクの監督起動（新規着手・既存タスクの追加修正）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`
-- 既存 `task-lead` への追指示（方針変更・追加修正）：`/Users/skbox/orca/software-factory/bin/factory-git followup --repo <repo> --role task-lead --task <id> --spec-file <path>`（または `orca orchestration send --to dispatch:<task-lead>`）
-- 単発の専門セッション起動（`planner`・`--task` なしの `architect`/`reviewer`）：`/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
+- 開発タスクの監督起動（新規着手・既存タスクの追加修正）：`{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`
+- 既存 `task-lead` への追指示（方針変更・追加修正）：`{{FACTORY_ROOT}}/bin/factory-git followup --repo <repo> --role task-lead --task <id> --spec-file <path>`（または `orca orchestration send --to dispatch:<task-lead>`）
+- 単発の専門セッション起動（`planner`・`--task` なしの `architect`/`reviewer`）：`{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
 - 承認後の統合・後片付け（窓口が直接実行）：
-  - PR マージ＋掃除：`gh pr merge <url> ...` のあと `/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome merged-pr --pr <url>`
-  - ローカルマージ＋掃除：`/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome merged-local [--into <branch>]`
-  - タスク破棄：`/Users/skbox/orca/software-factory/bin/factory-git close --repo <repo> --task <id> --outcome discarded`
-- 外部 PR 確認用の使い捨てサンドボックス：`/Users/skbox/orca/software-factory/bin/factory-git sandbox create --repo <repo> --ref <ref>` / `sandbox rm --repo <repo> --name <name>`
+  - PR マージ＋掃除：`gh pr merge <url> ...` のあと `{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome merged-pr --pr <url>`
+  - ローカルマージ＋掃除：`{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome merged-local [--into <branch>]`
+  - タスク破棄：`{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome discarded`
+- 外部 PR 確認用の使い捨てサンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create --repo <repo> --ref <ref>` / `sandbox rm --repo <repo> --name <name>`
 - Issue 操作（窓口が直接実行）：`gh issue create --body-file <path> ...` / `gh issue edit ...` / `gh issue close ...`
-- 完了した対話セッションの終了：`/Users/skbox/orca/software-factory/bin/factory-git close-session --dispatch <dispatchId>`
+- 完了した対話セッションの終了：`{{FACTORY_ROOT}}/bin/factory-git close-session --dispatch <dispatchId>`

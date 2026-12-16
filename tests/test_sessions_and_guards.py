@@ -25,7 +25,7 @@ from helpers import (
     make_temp_repo_root,
 )
 
-from factory import launch, sessions, tasks
+from factory import launch, layout, sessions, tasks
 
 
 class _IsolatedFactoryRepoTestCase(unittest.TestCase):
@@ -470,6 +470,28 @@ class ContextGuardTests(_IsolatedFactoryRepoTestCase):
                 )
                 self.assertEqual(res_cc, {})
                 self.assertEqual(res_agy, {})
+
+
+class RoleGuideTemplateExpansionTests(_IsolatedFactoryRepoTestCase):
+    """Role guides and playbooks expand `{{FACTORY_ROOT}}` to this checkout's path at runtime."""
+
+    def test_build_role_guide_expands_factory_root_for_every_role(self) -> None:
+        engine_root = str(layout.ENGINE_ROOT)
+        for role in ("concierge", "task-lead", "planner", "architect", "designer", "worker", "reviewer"):
+            guide = sessions.build_role_guide(self.repo, role)
+            self.assertTrue(guide, f"missing role guide for {role}")
+            self.assertNotIn(layout.FACTORY_ROOT_TOKEN, guide)
+            self.assertIn(engine_root, guide)
+
+        concierge_guide = sessions.build_role_guide(self.repo, "concierge")
+        self.assertIn(f"{engine_root}/bin/factory-git", concierge_guide)
+        self.assertIn(f"{engine_root}/blueprint.yaml", concierge_guide)
+
+    def test_roles_and_playbooks_contain_no_hardcoded_user_home_paths(self) -> None:
+        for base_dir in (layout.ENGINE_ROOT / "roles", layout.ENGINE_ROOT / "playbooks"):
+            for md in base_dir.rglob("*.md"):
+                text = md.read_text(encoding="utf-8")
+                self.assertNotIn("/Users/", text, f"hardcoded home path in {md}")
 
 
 if __name__ == "__main__":

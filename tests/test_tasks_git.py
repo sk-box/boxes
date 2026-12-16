@@ -63,11 +63,11 @@ class TaskLifecycleAndFinishTests(_IsolatedGitOpsTestCase):
         self.addCleanup(cleanup_factory_tmp, team)
         run_git(["checkout", "-qb", "dev"], team)
 
-        run_factory_git(["init", str(team), "--default-branch", "dev", "--branch-prefix", "sk-box/", "--protected-branch", "main"])
+        run_factory_git(["init", str(team), "--default-branch", "dev", "--branch-prefix", "alice/", "--protected-branch", "main"])
         self.assertEqual(run_git(["status", "--short"], team).stdout.strip(), "")
 
         task = json.loads(run_factory_git(["start", "--repo", str(team), "--task", "560", "--title", "fix auth"]).stdout)
-        self.assertEqual(task["branch"], "sk-box/560-fix-auth")
+        self.assertEqual(task["branch"], "alice/560-fix-auth")
         wt = Path(task["worktreePath"])
         active_dir = team / ".factory" / "work" / "active" / "560"
         active_dir.mkdir(parents=True, exist_ok=True)
@@ -94,7 +94,7 @@ class TaskLifecycleAndFinishTests(_IsolatedGitOpsTestCase):
         self.assertTrue(done["docsCleaned"])
         self.assertFalse(wt.exists())
         self.assertFalse(active_dir.exists())
-        self.assertNotIn("sk-box/560-fix-auth", run_git(["branch", "--list"], team).stdout)
+        self.assertNotIn("alice/560-fix-auth", run_git(["branch", "--list"], team).stdout)
         self.assertIn("# updated", (team / "README.md").read_text(encoding="utf-8"))
         self.assertNotIn(".claude/settings.local.json", run_git(["ls-files"], team).stdout.splitlines())
 

@@ -5,7 +5,7 @@ Issue は「誰が・いつ・何を達成／判断したいか（作業の起�
 ## 原則
 
 - 解決策ではなく問題空間（Job Story）を書く：一次情報から困りごと・目的が読み取れないときは推測で補わず、確認すべき点を窓口へ返す。
-- 分ける実益があるときだけ分割する：1 本で通貫できる規模はそのまま 1 Issue にする。デザイン未確定で API の形に UI が引っ張られるとき・独立利用や並行開発の実益があるとき・差分が大きすぎるときだけ、Backend（ドメイン能力）と Frontend（体験・画面）を互いに依存させず独立に建てる（基準の詳細は `/Users/skbox/orca/software-factory/playbooks/planning/task-breakdown.md`、変更粒度の参考原典は `/Users/skbox/orca/software-factory/references/small-cls.md`）。
+- 分ける実益があるときだけ分割する：1 本で通貫できる規模はそのまま 1 Issue にする。デザイン未確定で API の形に UI が引っ張られるとき・独立利用や並行開発の実益があるとき・差分が大きすぎるときだけ、Backend（ドメイン能力）と Frontend（体験・画面）を互いに依存させず独立に建てる（基準の詳細は `{{FACTORY_ROOT}}/playbooks/planning/task-breakdown.md`、変更粒度の参考原典は `{{FACTORY_ROOT}}/references/small-cls.md`）。
 - UI は外（ページ文脈・配置）から内（部品）の順で建て、デザインは規模で使い分ける：ページ全体の配置・既存セクションとの整合・空や読込の流儀が未決のまま部品単体 Issue を先に建てない（部品単体の独立 Issue は配置合意済みか汎用部品のみ）。確定済み部品の単純配置で配置位置・見た目が合意済みのときはデザインを省き、通常の UI タスクは実装前のデザインフェーズ（`--role designer`）、画面全体や複数実装にまたがる大きいデザインは独立した Design Issue（出口＝デザイン合意）として建てて Frontend 実装 Issue はデザイン確定後に建てる。
 - Outcome で完了条件を切る：UI タスクの完了条件は画面部品の有無ではなくユーザーが達成・判断できることで書き、Design Issue の完了条件はデザインの合意で書く。
 

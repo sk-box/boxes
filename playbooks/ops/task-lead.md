@@ -2,7 +2,7 @@
 
 1 タスクの設計・デザイン・実装・独立レビュー・`finish`・PR 作成・完了掃除までを、窓口（`concierge`）へ中間ノイズを漏らさずに完遂するための手順書。工程遷移とゲート条件は `blueprint.yaml`、伝え方は `conventions/reply.md` に従う。
 
-工場 CLI：`/Users/skbox/orca/software-factory/bin/factory-git`
+工場 CLI：`{{FACTORY_ROOT}}/bin/factory-git`
 
 ## 原則
 
@@ -38,15 +38,15 @@
 ## 主なコマンド
 
 - ヘルパー起動：
-  `/Users/skbox/orca/software-factory/bin/factory-git launch --repo <repo> --role architect|designer|worker|reviewer|planner [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`
+  `{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role architect|designer|worker|reviewer|planner [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`
 - タスク限定 Git / PR 操作（`task-lead` が直接実行）：
-  - worktree 作成：`/Users/skbox/orca/software-factory/bin/factory-git start --repo <repo> --task <id> --title "<title>" --mode orca`
-  - チェック＆ブランチコミット：`/Users/skbox/orca/software-factory/bin/factory-git finish --repo <repo> --task <id>`
-  - タスクブランチの push：`/Users/skbox/orca/software-factory/bin/factory-git push --repo <repo> --task <id>`
-  - worktree 限定の安全 rebase（競合時自動 `--abort`）：`/Users/skbox/orca/software-factory/bin/factory-git rebase --repo <repo> --task <id>`
-  - PR 作成（自動 push 付き）／更新：`/Users/skbox/orca/software-factory/bin/factory-git pr create --repo <repo> --task <id> --body-file <draft.md>` / `pr edit --repo <repo> --task <id> --body-file <draft.md>`
-  - 検証用サンドボックス：`/Users/skbox/orca/software-factory/bin/factory-git sandbox create --repo <repo> --task <id>` / `sandbox rm --repo <repo> --name <name>`
+  - worktree 作成：`{{FACTORY_ROOT}}/bin/factory-git start --repo <repo> --task <id> --title "<title>" --mode orca`
+  - チェック＆ブランチコミット：`{{FACTORY_ROOT}}/bin/factory-git finish --repo <repo> --task <id>`
+  - タスクブランチの push：`{{FACTORY_ROOT}}/bin/factory-git push --repo <repo> --task <id>`
+  - worktree 限定の安全 rebase（競合時自動 `--abort`）：`{{FACTORY_ROOT}}/bin/factory-git rebase --repo <repo> --task <id>`
+  - PR 作成（自動 push 付き）／更新：`{{FACTORY_ROOT}}/bin/factory-git pr create --repo <repo> --task <id> --body-file <draft.md>` / `pr edit --repo <repo> --task <id> --body-file <draft.md>`
+  - 検証用サンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create --repo <repo> --task <id>` / `sandbox rm --repo <repo> --name <name>`
 - 同一文脈での追指示（`worker` / `reviewer`）：
-  `/Users/skbox/orca/software-factory/bin/factory-git followup --repo <repo> --role worker|reviewer --task <id> --spec-file <path>`
+  `{{FACTORY_ROOT}}/bin/factory-git followup --repo <repo> --role worker|reviewer --task <id> --spec-file <path>`
 - 完了した対話／デザインヘルパーの終了：
-  `/Users/skbox/orca/software-factory/bin/factory-git close-session --dispatch <dispatchId>`
+  `{{FACTORY_ROOT}}/bin/factory-git close-session --dispatch <dispatchId>`

@@ -2,6 +2,21 @@
 
 Role（人＝独立セッション・責任・権限境界） × Playbook（手順・ナレッジ・スキル） × Convention（共通規約） × Reference（原典の参考ドキュメント）の 4 層で構成するエージェント開発工場。
 
+## 背景
+
+複数のコーディングエージェントを素のまま 1 リポジトリで動かすと、作業領域の衝突（メインチェックアウトや別タスクへの誤書き込み）、生の Git/PR 操作による事故、テスト未通過のままの完了報告、実装者とレビュワーの同化、作業用設定ファイルの誤コミットが起きやすい。
+
+`software-factory` はプロンプトでのお願いだけに頼らず、ツール実行前後の決定論的フック（`bin/factory-hook`）とタスク単位の Git/worktree ラッパ（`bin/factory-git`）で、役割ごとの権限境界と完了条件を構造的に強制する。
+
+## 前提環境と用語
+
+- 必須：Python 3.10+（標準ライブラリのみ、外部依存なし）、`git`
+- 対象エージェント（3 ベンダー）：Claude Code・Codex・Antigravity。`factory-git init` で 3 ベンダー分のフック（`.claude/settings.local.json` / `.codex/hooks.json` / `.agents/hooks.json`）を一括配線し、`.git/info/exclude` へ除外登録する。実装と独立レビューを別ベンダーに分けるクロスベンダー運用にも対応
+- 任意：`gh` CLI（PR 作成・更新・マージ時）、`orca` CLI（`--mode orca` での worktree 連携や `launch` / `followup` によるセッション自動起動・追指示を行うオーケストレーション基盤。フック検証や `git` 単独の worktree 管理自体は `orca` なしでも動作する）
+- ロール宣言トークン：`urc`（`concierge`）/ `urt`（`task-lead`）/ `urp`（`planner`）/ `ura`（`architect`）/ `urd`（`designer`）/ `urw`（`worker`）/ `urr`（`reviewer`）。セッション冒頭で宣言すると、フックが役割ごとの手引き（`roles/*.md`・`playbooks/**/*.md` 内の `{{FACTORY_ROOT}}` はこのリポジトリの実パスへ自動展開）と権限制約を注入する
+
+## 全体像
+
 ```text
 ユーザー ⇄ [窓口: concierge (urc)] ──(単発: 計画・分解・Issue・議論: urp)──▶ [planner]   ※Read-Only＋decisions/report/draft
                       │            ──(単発: 技術調査: ura)────────────────▶ [architect] ※Read-Only＋report/draft
@@ -36,47 +51,49 @@ Role（人＝独立セッション・責任・権限境界） × Playbook（手�
 ## 使い方
 
 ```bash
+export FACTORY_ROOT=/path/to/software-factory
+
 # 1) 対象リポに factory.json と 3 ベンダー分の hook を配線（常に .git/info/exclude へ除外登録）
-/Users/skbox/orca/software-factory/bin/factory-git init /path/to/repo --check "pytest -q"
+"$FACTORY_ROOT/bin/factory-git" init /path/to/repo --check "pytest -q"
 
 # 2) worktree 作成（Orca 経由なら --mode orca）
-/Users/skbox/orca/software-factory/bin/factory-git start \
+"$FACTORY_ROOT/bin/factory-git" start \
   --repo /path/to/repo --task T-001 --title "Add feature" --mode orca
 
 # 3) Role × Playbook で作業者を起動
-/Users/skbox/orca/software-factory/bin/factory-git launch \
+"$FACTORY_ROOT/bin/factory-git" launch \
   --repo /path/to/repo --role planner --playbook planning/task-breakdown --spec-file /tmp/factory/repo/req.md
-/Users/skbox/orca/software-factory/bin/factory-git launch \
+"$FACTORY_ROOT/bin/factory-git" launch \
   --repo /path/to/repo --role architect --playbook dev/architecture --spec-file /tmp/factory/repo/arch-req.md
-/Users/skbox/orca/software-factory/bin/factory-git launch \
+"$FACTORY_ROOT/bin/factory-git" launch \
   --repo /path/to/repo --role designer --task T-001 --spec-file /tmp/factory/repo/design-req.md
-/Users/skbox/orca/software-factory/bin/factory-git launch \
+"$FACTORY_ROOT/bin/factory-git" launch \
   --repo /path/to/repo --role worker --playbook dev/frontend --task T-001 --spec-file /tmp/factory/repo/spec.md
-/Users/skbox/orca/software-factory/bin/factory-git launch \
+"$FACTORY_ROOT/bin/factory-git" launch \
   --repo /path/to/repo --role reviewer --task T-001 --spec-file /tmp/factory/repo/review-spec.md
 # 3b) 軽微修正や前回指摘の再確認だけコンテキスト継続で追指示（新規でやり直すときは再度 launch）
-/Users/skbox/orca/software-factory/bin/factory-git followup \
+"$FACTORY_ROOT/bin/factory-git" followup \
   --repo /path/to/repo --role worker --task T-001 --spec-file /tmp/factory/repo/fix-spec.md
 
 # 4) 独立レビュー後、チェック通過でブランチへコミットし、必要なら push・PR 作成（worktree は確認用に残す）
-/Users/skbox/orca/software-factory/bin/factory-git finish \
+"$FACTORY_ROOT/bin/factory-git" finish \
   --repo /path/to/repo --task T-001
-/Users/skbox/orca/software-factory/bin/factory-git pr create \
+"$FACTORY_ROOT/bin/factory-git" pr create \
   --repo /path/to/repo --task T-001 --body-file /path/to/draft.md
 # （単独 push は `factory-git push`、worktree 限定の安全 rebase は `factory-git rebase`）
 
 # 5) 人間の OK 後、タスクを閉じて worktree・ブランチ・active/<task>/ を掃除
-/Users/skbox/orca/software-factory/bin/factory-git close \
+"$FACTORY_ROOT/bin/factory-git" close \
   --repo /path/to/repo --task T-001 --outcome merged-local --into main
 # （PR マージ後は --outcome merged-pr --pr <url>、破棄は --outcome discarded）
 
 # 5b) 任意：レビュー・外部 PR 確認用の使い捨てサンドボックス（tasks.json とは独立・即削除）
-/Users/skbox/orca/software-factory/bin/factory-git sandbox create \
+"$FACTORY_ROOT/bin/factory-git" sandbox create \
   --repo /path/to/repo --name repro-1 --task T-001   # または --ref <ref>（Orca 経由なら --mode orca）
-/Users/skbox/orca/software-factory/bin/factory-git launch \
+"$FACTORY_ROOT/bin/factory-git" launch \
   --repo /path/to/repo --role reviewer --task T-001 --sandbox repro-1 --spec-file /tmp/factory/repo/review-spec.md
-/Users/skbox/orca/software-factory/bin/factory-git sandbox rm --repo /path/to/repo --name repro-1
+"$FACTORY_ROOT/bin/factory-git" sandbox rm --repo /path/to/repo --name repro-1
 
 # 6) テスト実行
-python3 -m unittest discover -s /Users/skbox/orca/software-factory/tests -v
+python3 -m unittest discover -s "$FACTORY_ROOT/tests" -v
 ```

@@ -21,7 +21,7 @@ from helpers import (
     run_factory_git,
 )
 
-from factory import launch, tasks
+from factory import launch, layout, tasks
 
 
 class QuotaProfileSelectionTests(unittest.TestCase):
@@ -788,6 +788,16 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         self.assertEqual(fu["targetDispatchId"], "disp_lead_1")
         self.assertEqual(fu["dispatchId"], "disp_lead_2")
         self.assertEqual(Path(fu["specFile"]).read_text(encoding="utf-8"), "urt\nやっぱり色も変えて\n")
+
+    def test_launch_spec_expands_factory_root_in_injected_playbooks(self) -> None:
+        engine_root = str(layout.ENGINE_ROOT)
+        for pb in ("ops/task-lead", "dev/review", "planning/issue", "planning/task-breakdown"):
+            spec = launch._prepare_spec("urt", "Task body", [pb], None)
+            self.assertNotIn(layout.FACTORY_ROOT_TOKEN, spec)
+            self.assertIn(engine_root, spec)
+
+        lead_spec = launch._prepare_spec("urt", "Task body", ["ops/task-lead"], None)
+        self.assertIn(f"{engine_root}/bin/factory-git", lead_spec)
 
 
 if __name__ == "__main__":

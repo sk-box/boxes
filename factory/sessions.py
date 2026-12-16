@@ -292,7 +292,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     shared_guide = layout.ENGINE_ROOT / "roles" / f"{role}.md"
     if shared_guide.is_file():
         try:
-            txt = shared_guide.read_text(encoding="utf-8").strip()
+            txt = layout.render_engine_text(shared_guide.read_text(encoding="utf-8")).strip()
             if txt:
                 parts.append(txt)
         except OSError:
@@ -302,7 +302,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
         concierge_pb = layout.ENGINE_ROOT / "playbooks" / "ops" / "concierge.md"
         if concierge_pb.is_file():
             try:
-                txt = concierge_pb.read_text(encoding="utf-8").strip()
+                txt = layout.render_engine_text(concierge_pb.read_text(encoding="utf-8")).strip()
                 if txt:
                     parts.append(txt)
             except OSError:
@@ -321,7 +321,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     reply = layout.ENGINE_ROOT / "conventions" / "reply.md"
     if parts and reply.is_file():
         try:
-            txt = reply.read_text(encoding="utf-8").strip()
+            txt = layout.render_engine_text(reply.read_text(encoding="utf-8")).strip()
             if txt:
                 parts.append(txt)
         except OSError:

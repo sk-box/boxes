@@ -346,7 +346,7 @@ def _prepare_spec(
         pb_path = avail.get(pb)
         if not pb_path or not pb_path.is_file():
             continue
-        pb_text = pb_path.read_text(encoding="utf-8").strip()
+        pb_text = layout.render_engine_text(pb_path.read_text(encoding="utf-8")).strip()
         if not pb_text:
             continue
         marker = pb_text.splitlines()[0].split("（", 1)[0].strip()

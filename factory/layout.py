@@ -21,6 +21,12 @@ from typing import Any, Iterator, Optional
 ENGINE_ROOT = Path(__file__).resolve().parent.parent
 HOOK_BIN = ENGINE_ROOT / "bin" / "factory-hook"
 GIT_BIN = ENGINE_ROOT / "bin" / "factory-git"
+FACTORY_ROOT_TOKEN = "{{FACTORY_ROOT}}"
+
+
+def render_engine_text(text: str) -> str:
+    """Expand engine-root placeholders in roles/playbooks to this checkout's path."""
+    return text.replace(FACTORY_ROOT_TOKEN, str(ENGINE_ROOT))
 
 # Single source of truth for all factory wiring/config files excluded via `.git/info/exclude`
 # and protected from hand-editing by agent sessions.
