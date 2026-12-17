@@ -28,6 +28,10 @@ blueprint:
         spec には問い・確認対象・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。
         返ってきた research.md の一次ソース数・最低基準・未確認ギャップを確認し、不足があれば差し戻す）
       outputs: active/<タスクまたは主題>/research.md
+      gates:
+        scope_confirm:
+          when: 問い・調査対象・比較の切り口が一意に定まらず複数に割れるとき（対象 PR・文字起こし・元 Issue の完了条件等から対象が一意に決まっているときは省略）
+          prompt: 問い・確認対象・調査パターンの 1 案をユーザーへ確認してから researcher を起動する
       to:
         - stage: discuss
           when: 調査事実をもとに定義・方針を議論する
