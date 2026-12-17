@@ -19,7 +19,7 @@ PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to
 
 @dataclass(frozen=True)
 class PolicyContext:
-    role: Optional[str]  # "concierge" | "task-lead" | "planner" | "architect" | "designer" | "worker" | "reviewer" | None (undeclared)
+    role: Optional[str]  # "concierge" | "task-lead" | "researcher" | "planner" | "architect" | "designer" | "worker" | "reviewer" | None (undeclared)
     main_repo: Path
     worktree_root: Path
     allowed_root: Path
@@ -89,7 +89,7 @@ def check_concierge_read_path(raw_path: str, ctx: PolicyContext) -> Optional[tup
     return (
         "CONTEXT-GUARD",
         f"[CONTEXT-GUARD:{ctx.role}] 調整ロールがプロダクトのソース・テストを直接読むとコンテキストが肥大化します（{resolved}）。"
-        f'Alternative: 専門ロール（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role planner|architect|reviewer ...`）に調査・要約させてください。'
+        f'Alternative: 専門ロール（`{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role researcher|planner|architect|reviewer ...`）に調査・要約させてください。'
         f"作業フォルダ（`{ctx.docs_dir}`）や `.factory/`・`/tmp/factory/` はそのまま読めます。",
     )
 
@@ -163,6 +163,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
             "RBAC",
             f"[RBAC:{label}] 作業フォルダ `{ctx.docs_dir}` への書き込みが許可されていないパスまたは役割です（{resolved}）。"
             f"Alternative: `decisions/<主題>.md` は `concierge`/`planner`、"
+            f"`active/<task>/research.md` は `concierge`/`researcher`、"
             f"`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、"
             f"`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ。"
             f"デザイン成果物は隔離 worktree の `.factory/design/`（`designer` 専用）、一時ファイルは `{ctx.tmp_dir}` に書く。",
@@ -214,11 +215,11 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
     if role in ("reviewer", "architect") and _is_in_sandbox(resolved, ctx):
         return None
 
-    if role in ("task-lead", "planner", "architect", "reviewer", "designer"):
+    if role in ("task-lead", "researcher", "planner", "architect", "reviewer", "designer"):
         return (
             "RBAC",
             f"[RBAC:{role}] Source code editing is prohibited for `{role}` ({resolved}). "
-            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`task-lead`/`planner`/`architect`/`reviewer`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
+            f"Alternative: Write notes/reviews in `{ctx.docs_dir}` (`task-lead`/`researcher`/`planner`/`architect`/`reviewer`), design artifacts in an isolated worktree's `.factory/design/` (`designer`), or temporary files in `{ctx.tmp_dir}`.",
         )
 
     return None

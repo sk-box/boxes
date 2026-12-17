@@ -106,7 +106,7 @@ class ConciergeFilePolicyTests(_SharedPolicyRepoMixin):
                 self.assertFalse(verdict.allow)
                 self.assertEqual(verdict.code, "CONTEXT-GUARD")
                 self.assertIn("[CONTEXT-GUARD:concierge]", verdict.reason)
-                self.assertIn("--role planner|architect|reviewer", verdict.reason)
+                self.assertIn("--role researcher|planner|architect|reviewer", verdict.reason)
 
     def test_concierge_can_read_working_docs_markdown_guides_engine_roles_and_design_artifacts(self) -> None:
         ctx = make_policy_context("concierge", self.repo)
@@ -126,6 +126,7 @@ class ConciergeFilePolicyTests(_SharedPolicyRepoMixin):
 
     def test_specialist_and_worker_roles_can_read_product_source_freely(self) -> None:
         cases = [
+            ("researcher reads main repo", make_policy_context("researcher", self.repo), self.repo / "app.py"),
             ("architect reads main repo", make_policy_context("architect", self.repo), self.repo / "app.py"),
             ("worker reads worktree", make_policy_context("worker", self.repo, worktree_root=self.wt1), self.wt1 / "app.py"),
         ]
@@ -143,6 +144,7 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
         custom_work = (self.repo / "notes" / "work").resolve()
         role_contexts = [
             ("concierge", make_policy_context("concierge", self.repo, docs_dir=custom_work)),
+            ("researcher", make_policy_context("researcher", self.repo, docs_dir=custom_work)),
             ("planner", make_policy_context("planner", self.repo, docs_dir=custom_work)),
             ("architect", make_policy_context("architect", self.repo, docs_dir=custom_work)),
             ("reviewer", make_policy_context("reviewer", self.repo, docs_dir=custom_work)),
@@ -167,6 +169,7 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
         self.assertTrue(concierge_verdict.allow, concierge_verdict.reason)
 
         for role, wt in (
+            ("researcher", self.repo),
             ("planner", self.repo),
             ("architect", self.repo),
             ("reviewer", self.repo),
@@ -188,6 +191,7 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
         self.assertTrue(policy.decide_pre_tool_use(read_tool_event(handover_path), concierge_ctx).allow)
 
         for role, wt in (
+            ("researcher", self.repo),
             ("planner", self.repo),
             ("architect", self.repo),
             ("reviewer", self.repo),
@@ -206,6 +210,7 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
         ctx = make_policy_context("concierge", self.repo, docs_dir=custom_work)
         cases = [
             ("decisions markdown allowed", custom_work / "decisions" / "auth.md", True),
+            ("active research.md allowed", custom_work / "active" / "T-1" / "research.md", True),
             ("active review.md allowed", custom_work / "active" / "T-1" / "review.md", True),
             ("active draft.md allowed", custom_work / "active" / "T-1" / "draft.md", True),
             ("active report.md allowed", custom_work / "active" / "T-1" / "report.md", True),
@@ -227,26 +232,36 @@ class WorkDocumentBoundaryTests(_SharedPolicyRepoMixin):
     def test_specialist_and_worker_working_document_permissions_matrix(self) -> None:
         work = (self.repo / "notes" / "work").resolve()
         matrix = [
+            ("researcher", self.repo, work / "active" / "T-1" / "research.md", True),
+            ("researcher", self.repo, work / "decisions" / "arch.md", False),
+            ("researcher", self.repo, work / "active" / "T-1" / "draft.md", False),
+            ("researcher", self.repo, work / "active" / "T-1" / "report.md", False),
+            ("researcher", self.repo, work / "active" / "T-1" / "review.md", False),
             ("planner", self.repo, work / "decisions" / "arch.md", True),
             ("planner", self.repo, work / "active" / "T-1" / "draft.md", True),
             ("planner", self.repo, work / "active" / "T-1" / "report.md", True),
+            ("planner", self.repo, work / "active" / "T-1" / "research.md", False),
             ("planner", self.repo, work / "active" / "T-1" / "review.md", False),
             ("architect", self.repo, work / "active" / "T-1" / "report.md", True),
             ("architect", self.repo, work / "active" / "T-1" / "draft.md", True),
             ("architect", self.repo, work / "decisions" / "arch.md", False),
+            ("architect", self.repo, work / "active" / "T-1" / "research.md", False),
             ("architect", self.repo, work / "active" / "T-1" / "review.md", False),
             ("reviewer", self.repo, work / "active" / "T-1" / "review.md", True),
             ("reviewer", self.repo, work / "active" / "T-1" / "report.md", True),
             ("reviewer", self.repo, work / "decisions" / "arch.md", False),
+            ("reviewer", self.repo, work / "active" / "T-1" / "research.md", False),
             ("reviewer", self.repo, work / "active" / "T-1" / "draft.md", False),
             ("worker", self.wt1, work / "active" / "T-1" / "report.md", True),
             ("worker", self.wt1, work / "decisions" / "arch.md", False),
+            ("worker", self.wt1, work / "active" / "T-1" / "research.md", False),
             ("worker", self.wt1, work / "active" / "T-1" / "review.md", False),
             ("worker", self.wt1, work / "active" / "T-1" / "spec.html", False),
             ("worker", self.wt1, work / "active" / "T-1" / "probe.json", False),
             ("task-lead", self.repo, work / "active" / "T-1" / "draft.md", True),
             ("task-lead", self.repo, work / "active" / "T-1" / "report.md", True),
             ("task-lead", self.repo, work / "decisions" / "arch.md", False),
+            ("task-lead", self.repo, work / "active" / "T-1" / "research.md", False),
             ("task-lead", self.repo, work / "active" / "T-1" / "review.md", False),
         ]
 
@@ -327,12 +342,21 @@ class DesignerIsolationTests(_SharedPolicyRepoMixin):
     def test_other_roles_cannot_write_into_worktree_design_directory(self) -> None:
         design_html = self.wt1 / ".factory" / "design" / "design.html"
 
-        for role in ("architect", "worker"):
+        for role in ("researcher", "architect", "worker"):
             with self.subTest(role=role):
                 ctx = make_policy_context(role, self.repo, worktree_root=self.wt1)
                 verdict = policy.decide_pre_tool_use(write_tool_event(design_html), ctx)
                 self.assertFalse(verdict.allow)
                 self.assertEqual(verdict.code, "RBAC")
+
+    def test_researcher_cannot_edit_product_source_but_can_write_tmp_dir(self) -> None:
+        ctx = make_policy_context("researcher", self.repo, worktree_root=self.wt1)
+        src_verdict = policy.decide_pre_tool_use(write_tool_event(self.wt1 / "app.py"), ctx)
+        self.assertFalse(src_verdict.allow)
+        self.assertEqual(src_verdict.code, "RBAC")
+
+        tmp_verdict = policy.decide_pre_tool_use(write_tool_event(ctx.tmp_dir / "research-notes.md"), ctx)
+        self.assertTrue(tmp_verdict.allow, tmp_verdict.reason)
 
 
 if __name__ == "__main__":

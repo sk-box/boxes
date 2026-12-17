@@ -13,11 +13,11 @@
 
 ### 意図と範囲の 4 要素で委譲する
 - 専門ロールへ渡す spec には、目的と終着状態、対象範囲と対象外、出力形式と保存先、参照する一次資料パスと外せない制約の 4 要素を揃える。
-- 開発タスク（新規着手も既存タスク・PR への追加修正もすべて）は、1 タスクにつき 1 本の `task-lead` へ預け、内部の工程バトン・技術小質問・リトライ通知を窓口へ流さない（窓口からの `worker` / `designer` / タスク内 `reviewer`・`architect` 直接起動と直接 `followup` はフックで禁止）。既存タスクへの追加修正や方針変更は `factory-git followup --role task-lead --task <id>`（未記録なら `launch --role task-lead --task <id>`）で渡す。
-- 1 往復で終わる単発作業（単発の調査・`discuss` 起動・外部 PR レビュー・連絡文下書き・Issue 下書き）だけを直接 `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）へ委譲する。
+- 開発タスク（新規着手も既存タスク・PR への追加修正もすべて）は、1 タスクにつき 1 本の `task-lead` へ預け、内部の工程バトン・技術小質問・リトライ通知を窓口へ流さない（窓口からの `worker` / `designer` / タスク内 `reviewer`・`architect`・`researcher` 直接起動と直接 `followup` はフックで禁止）。既存タスクへの追加修正や方針変更は `factory-git followup --role task-lead --task <id>`（未記録なら `launch --role task-lead --task <id>`）で渡す。
+- 1 往復で終わる単発作業（単独・上流調査、`discuss` 起動、外部 PR レビュー、連絡文下書き、Issue 下書き）だけを直接 `researcher`（`--task` なし）/ `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）へ委譲する。
 - 人間承認後の統合・後片付け（`gh pr merge`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で窓口の応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
-- コード・DB・環境の単発調査は `architect`（`--task` なし）、要件・一次資料の調査は `planner` に任せ、完了報告と必要な節だけを受け取る。
+- 一次資料・Web 仕様・実例ベンチマーク・コード／DB／実画面の事実調査はすべて `researcher`（`--task` なし）へ一本化する。`researcher` に渡す spec には問い・確認対象・調査パターン・出力先だけ書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` の一次ソース数や未確認ギャップが基準に満たなければ差し戻す。
 - 外部ガイドや一般基準を Web 調査する前に、`{{FACTORY_ROOT}}/references/` を確認する。
 
 ### 結論と一次根拠を保ったまま濾過する
@@ -34,9 +34,10 @@
 
 ## 役割の割り当て
 
-- `task-lead`：1 タスク専属の実行監督（既定：`ops/task-lead`、worktree〜設計・デザイン・実装・レビュー・PR・実画面準備までを配下ヘルパーで完結させ、途中ゲートだけ `ask`、マージ承認待ち到達時は `worker_done` 1 通で窓口へ渡す）
-- `planner`：要件整理・分解（`planning/task-breakdown`）・Issue 本文（`planning/issue`）・議論の席（`planning/discussion`）・一次資料調査・文章下書き
-- `architect`：技術設計（`dev/architecture`）・コード／DB／環境調査・技術下書き
+- `task-lead`：1 タスク専属の実行監督（既定：`ops/task-lead`、worktree〜下調べ・設計・デザイン・実装・レビュー・PR・実画面準備までを配下ヘルパーで完結させ、途中ゲートだけ `ask`、マージ承認待ち到達時は `worker_done` 1 通で窓口へ渡す）
+- `researcher`：事実収集・一次情報調査（既定：`research/investigate`、一次資料全文・Web 外部仕様・実例ベンチマーク・コード／DB／実画面の調査のみ。提案・設計・下書きは行わない）
+- `planner`：要件整理・分解（`planning/task-breakdown`）・Issue 本文（`planning/issue`）・議論の席（`planning/discussion`）・文章下書き
+- `architect`：技術設計（`dev/architecture`）・技術下書き
 - `designer`：UI デザイン（既定：`design/ui-design`、成果物は worktree 内 `.factory/design/`）
 - `worker`：実装（性質に応じて `dev/frontend`・`dev/backend`・`dev/bugfix`）
 - `reviewer`：独立レビュー（既定：`dev/review`、内部実装および外部 PR）
@@ -45,7 +46,7 @@
 
 - 開発タスクの監督起動（新規着手・既存タスクの追加修正）：`{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`
 - 既存 `task-lead` への追指示（方針変更・追加修正）：`{{FACTORY_ROOT}}/bin/factory-git followup --repo <repo> --role task-lead --task <id> --spec-file <path>`（または `orca orchestration send --to dispatch:<task-lead>`）
-- 単発の専門セッション起動（`planner`・`--task` なしの `architect`/`reviewer`）：`{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
+- 単発の専門セッション起動（`planner`・`--task` なしの `researcher`/`architect`/`reviewer`）：`{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role researcher|planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
 - 承認後の統合・後片付け（窓口が直接実行）：
   - PR マージ＋掃除：`gh pr merge <url> ...` のあと `{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome merged-pr --pr <url>`
   - ローカルマージ＋掃除：`{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome merged-local [--into <branch>]`

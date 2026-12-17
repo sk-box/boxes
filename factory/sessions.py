@@ -2,7 +2,7 @@
 
 Hides:
 - `.factory/sessions.json` schema and lookup rules
-- Role token parsing (`urc` / `urt` / `urp` / `ura` / `urd` / `urw` / `urr`, plus legacy `urs`)
+- Role token parsing (`urc` / `urt` / `uri` / `urp` / `ura` / `urd` / `urw` / `urr`, plus legacy `urs`)
 - Automatic retirement of the previous concierge on `urc`
 - Role guide composition (`roles/<role>.md` + `conventions/reply.md` + `.factory/project-rule.md`)
 - External live-state snapshot on concierge takeover (tasks, git worktrees, running Orca sessions)
@@ -27,6 +27,7 @@ HANDOVER_TTL_SECONDS = 72 * 3600
 ROLE_TO_TOKEN: dict[str, str] = {
     "concierge": "urc",
     "task-lead": "urt",
+    "researcher": "uri",
     "planner": "urp",
     "architect": "ura",
     "designer": "urd",
@@ -342,7 +343,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     wdir = layout.docs_dir(main_repo, cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
     note = (
-        f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
+        f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/research.md` は `concierge`/`researcher`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
         f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
         f"一時置き場：`{tdir}`（起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
         f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`・`.factory/{layout.HANDOVER_FILE}`（いずれも `concierge` 専用）以外の書類は置かない。"

@@ -59,9 +59,9 @@ def decide_pre_tool_use(event: Event, ctx: PolicyContext) -> Verdict:
 
     if name in HIDDEN_SUBAGENT_TOOLS and ctx.role is not None:
         if ctx.role == "concierge":
-            alt = f'Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role task-lead|planner|architect|designer|worker|reviewer [--playbook <name>] ...`.'
+            alt = f'Spawn a visible Orca session via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role task-lead|researcher|planner|architect|designer|worker|reviewer [--playbook <name>] ...`.'
         elif ctx.role == "task-lead":
-            alt = f'Spawn a visible Orca helper via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role planner|architect|designer|worker|reviewer [--playbook <name>] ...`.'
+            alt = f'Spawn a visible Orca helper via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role researcher|planner|architect|designer|worker|reviewer [--playbook <name>] ...`.'
         else:
             alt = "Do not spawn hidden subagents; finish your scoped task and report back to your coordinator."
         err = ("VISIBILITY", f"[VISIBILITY:{ctx.role_label}] Hidden subagent tool `{name}` is disabled so all delegated sessions stay visible in Orca. Alternative: {alt}")

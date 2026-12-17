@@ -54,7 +54,7 @@ FINISH_UNSTAGE_PATHS: tuple[str, ...] = (
 REPO_RULES = "project-rule.md"
 HANDOVER_FILE = "handover.md"
 DEFAULT_WORK_DIR = ".factory/work"
-WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md"})
+WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md", "research.md"})
 WORKTREE_DESIGN_DIR = ".factory/design"
 WORKTREE_DESIGN_FILES = frozenset({"design.html", "design.md"})
 
@@ -248,6 +248,8 @@ def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[st
         fname = parts[2]
         if fname == "review.md":
             return role in (None, "concierge", "reviewer")
+        if fname == "research.md":
+            return role in (None, "concierge", "researcher")
         if fname == "draft.md":
             return role in (None, "concierge", "task-lead", "planner", "architect")
         return role in (None, "concierge", "task-lead", "planner", "architect", "reviewer", "worker")

@@ -1,6 +1,6 @@
 # タスク実行監督（`ops/task-lead.md`）
 
-1 タスクの設計・デザイン・実装・独立レビュー・`finish`・PR 作成・完了掃除までを、窓口（`concierge`）へ中間ノイズを漏らさずに完遂するための手順書。工程遷移とゲート条件は `blueprint.yaml`、伝え方は `conventions/reply.md` に従う。
+1 タスクの下調べ・設計・デザイン・実装・独立レビュー・`finish`・PR 作成・完了掃除までを、窓口（`concierge`）へ中間ノイズを漏らさずに完遂するための手順書。工程遷移とゲート条件は `blueprint.yaml`、伝え方は `conventions/reply.md` に従う。
 
 工場 CLI：`{{FACTORY_ROOT}}/bin/factory-git`
 
@@ -15,7 +15,8 @@
   3. 3 回失敗や権限不足など、配下で自力回復できない異常が起きたとき
 
 ### 一次根拠を落とさずに 4 要素で配下へ委譲する（伝言ゲームの防止）
-- 配下ヘルパーへ渡す spec には、目的と完了条件、対象範囲と対象外（Non-Goals）、一次資料のパス（元 Issue URL・`decisions/`・`.factory/design/`・`active/<task>/report.md`）、出力先と返却してほしい要点の 4 要素を揃える。
+- 配下ヘルパーへ渡す spec には、目的と完了条件、対象範囲と対象外（Non-Goals）、一次資料のパス（元 Issue URL・`decisions/`・`active/<task>/research.md`・`.factory/design/`・`active/<task>/report.md`）、出力先と返却してほしい要点の 4 要素を揃える。
+- 新規設計・UI 変更・外部仕様・過去経緯・既存コードや実画面の確認が要るタスクでは、先に配下で `researcher`（`--task <id>`）を起動して `active/<task>/research.md` を作らせてから `designer` / `architect` / `worker` へ渡す（既存規約内で閉じた局所変更や文言修正はスキップ）。`researcher` への spec には問い・確認対象・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` の一次ソース数や未確認ギャップが基準に満たなければ差し戻す。
 - 元 Issue の完了条件・制約・エッジケースは `task-lead` が勝手に要約し直したり削ったりせず、一次資料の原文またはパスをそのまま引き継ぐ。
 - 独立 `reviewer` には元仕様・確定デザイン・技術設計・実差分だけを渡し、`worker` の完了報告や前回周回の `review.md` 全文を持ち込まない（文脈汚染の防止）。
 
@@ -38,7 +39,7 @@
 ## 主なコマンド
 
 - ヘルパー起動：
-  `{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role architect|designer|worker|reviewer|planner [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`
+  `{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role researcher|architect|designer|worker|reviewer|planner [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`
 - タスク限定 Git / PR 操作（`task-lead` が直接実行）：
   - worktree 作成：`{{FACTORY_ROOT}}/bin/factory-git start --repo <repo> --task <id> --title "<title>" --mode orca`
   - チェック＆ブランチコミット：`{{FACTORY_ROOT}}/bin/factory-git finish --repo <repo> --task <id>`

@@ -604,7 +604,7 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                             f"[RBAC:concierge] Direct launch of `{target_role}` from concierge is blocked to keep intermediate notifications out of the chat. "
                             f'Alternative: delegate the task via `{layout.GIT_BIN} launch --repo "{ctx.main_repo}" --role task-lead [--task <id>] --title "<title>" --spec-file <path>` (or `followup --role task-lead`).',
                         )
-                    if target_role in ("reviewer", "architect") and has_task:
+                    if target_role in ("reviewer", "architect", "researcher") and has_task:
                         return (
                             "RBAC",
                             f"[RBAC:concierge] Task-scoped `{target_role}` (`--task ...`) must run under `task-lead` so internal loops do not interrupt concierge. "
@@ -624,7 +624,7 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                         return (
                             "RBAC",
                             "[RBAC:task-lead] Nested `task-lead` launch is prohibited to keep orchestration strictly two-tiered. "
-                            "Alternative: launch leaf roles (`planner`, `architect`, `designer`, `worker`, `reviewer`).",
+                            "Alternative: launch leaf roles (`researcher`, `planner`, `architect`, `designer`, `worker`, `reviewer`).",
                         )
                 if role == "task-lead" and fgit_sub == "followup":
                     target_role, _, _ = _launch_flags(toks)
@@ -670,7 +670,7 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                     return (
                         "LAUNCH-GATE",
                         f"[LAUNCH-GATE:{label}] Do not invoke raw `orca orchestration worker-start` directly. "
-                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role task-lead|planner|architect|designer|worker|reviewer [--playbook <name>] ...` "
+                        f"Alternative: use `{layout.GIT_BIN} launch --repo \"{ctx.main_repo}\" --role task-lead|researcher|planner|architect|designer|worker|reviewer [--playbook <name>] ...` "
                         "so the role token, playbook, opposite-vendor reviewer, and discussion context are wired deterministically.",
                     )
 

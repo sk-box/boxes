@@ -367,6 +367,7 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
     def test_raw_orca_worker_start_is_blocked_and_planner_cannot_create_worktrees(self) -> None:
         concierge = make_policy_context("concierge", self.repo)
         worker = make_policy_context("worker", self.repo, worktree_root=self.wt)
+        researcher = make_policy_context("researcher", self.repo)
         planner = make_policy_context("planner", self.repo)
 
         concierge_raw = policy.decide_pre_tool_use(
@@ -421,6 +422,7 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
 
     def test_factory_git_subcommands_are_gated_by_role(self) -> None:
         worker = make_policy_context("worker", self.repo, worktree_root=self.wt)
+        researcher = make_policy_context("researcher", self.repo)
         planner = make_policy_context("planner", self.repo)
         reviewer = make_policy_context("reviewer", self.repo)
         concierge = make_policy_context("concierge", self.repo)
@@ -434,6 +436,13 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
             (worker, f"{FGIT_BIN} pr create --repo {self.repo} --task T-SH", False),
             (worker, f"{FGIT_BIN} close --repo {self.repo} --task T-SH --outcome merged-pr", False),
             (worker, f"{FGIT_BIN} status --repo {self.repo}", True),
+            (researcher, f"{FGIT_BIN} launch --repo {self.repo} --role planner --spec hi --dry-run", False),
+            (researcher, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
+            (researcher, f"{FGIT_BIN} status --repo {self.repo}", True),
+            (researcher, "git status && git log -n 5", True),
+            (researcher, "git commit -m ok", False),
+            (researcher, 'gh issue create --title "x" --body-file /tmp/b.md', False),
+            (researcher, "gh issue view 123", True),
             (planner, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", False),
             (planner, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", False),
             (planner, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", False),
@@ -444,10 +453,12 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role side --spec hi --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role reviewer --title PR1 --spec hi --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role architect --title inv --spec hi --dry-run", True),
+            (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role researcher --title inv --spec hi --dry-run", True),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role worker --task T-SH --spec hi --dry-run", False),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role designer --task T-SH --spec hi --dry-run", False),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role reviewer --task T-SH --spec hi --dry-run", False),
             (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role architect --task T-SH --spec hi --dry-run", False),
+            (concierge, f"{FGIT_BIN} launch --repo {self.repo} --role researcher --task T-SH --spec hi --dry-run", False),
             (concierge, f"{FGIT_BIN} followup --repo {self.repo} --role task-lead --task T-SH --spec fix --dry-run", True),
             (concierge, f"{FGIT_BIN} followup --repo {self.repo} --role worker --task T-SH --spec fix --dry-run", False),
             (concierge, f"{FGIT_BIN} followup --repo {self.repo} --role reviewer --task T-SH --spec check --dry-run", False),
@@ -459,6 +470,7 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
             (concierge, f"{FGIT_BIN} rebase --repo {self.repo} --task T-SH", False),
             (concierge, f"{FGIT_BIN} pr create --repo {self.repo} --task T-SH", False),
             (concierge, f"{FGIT_BIN} pr edit --repo {self.repo} --task T-SH --title x", False),
+            (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role researcher --task T-SH --spec hi --dry-run", True),
             (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role worker --task T-SH --spec hi --dry-run", True),
             (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role designer --task T-SH --spec hi --dry-run", True),
             (task_lead, f"{FGIT_BIN} launch --repo {self.repo} --role reviewer --task T-SH --spec hi --dry-run", True),

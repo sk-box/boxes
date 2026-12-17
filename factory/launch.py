@@ -1,9 +1,9 @@
 """Model/quota selection and unified Orca session launching (`factory-git launch` / `followup`).
 
 Hides:
-- Orthogonal Role (`task-lead` / `planner` / `architect` / `designer` / `worker` / `reviewer`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
+- Orthogonal Role (`task-lead` / `researcher` / `planner` / `architect` / `designer` / `worker` / `reviewer`) × Playbook (`playbooks/<category>/<name>.md`) dispatch
 - Two-layer model selection: `deep` / `light` tier presets across hook-supported agents (`claude` / `codex` / `antigravity`) and role-to-tier mapping, with quota fallback and opposite-vendor reviewer selection
-- Prepending role tokens (`urt` / `urp` / `ura` / `urd` / `urw` / `urr`) and playbooks to launch specs
+- Prepending role tokens (`urt` / `uri` / `urp` / `ura` / `urd` / `urw` / `urr`) and playbooks to launch specs
 - Enforcing non-empty discussion context for `discussion` playbook seats
 - Tracking per-task `task-lead` / `worker` / `reviewer` dispatch IDs for same-context follow-ups (`factory-git followup`) vs fresh launches
 - Assembling `orca orchestration worker-start` / `send` / `worker-release` arguments
@@ -39,6 +39,7 @@ MODEL_TIERS: dict[str, dict[str, dict[str, str]]] = {
 ROLE_TIERS: dict[str, str] = {
     "worker": "deep",
     "reviewer": "deep",
+    "researcher": "deep",
     "architect": "deep",
     "planner": "deep",
     "designer": "deep",
@@ -48,6 +49,7 @@ QUOTA_SWITCH_THRESHOLD = 85
 
 LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
     "task-lead": "urt",
+    "researcher": "uri",
     "planner": "urp",
     "architect": "ura",
     "designer": "urd",
@@ -57,6 +59,7 @@ LAUNCH_ROLE_TO_TOKEN: dict[str, str] = {
 FOLLOWUP_ROLES = frozenset({"task-lead", "worker", "reviewer"})
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
     "task-lead": ("ops/task-lead",),
+    "researcher": ("research/investigate",),
     "designer": ("design/ui-design",),
     "reviewer": ("dev/review",),
 }
@@ -449,6 +452,10 @@ def launch_session(
     elif role == "worker":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "実装"))
         effective_title = base_title if base_title.startswith(("実装：", "実装:")) else f"実装：{base_title}"
+        effective_keep_open = keep_open
+    elif role == "researcher":
+        base_title = title or (task_rec["title"] if task_rec else (task_id or "調査"))
+        effective_title = base_title if base_title.startswith(("調査：", "調査:")) else f"調査：{base_title}"
         effective_keep_open = keep_open
     elif role == "architect":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "設計"))

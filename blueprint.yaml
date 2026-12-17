@@ -2,6 +2,8 @@ version: 1
 blueprint:
   start:
     to:
+      - stage: research
+        when: 新規設計・UI 変更・対外文書・外部仕様・過去経緯が絡む案件の前段下調べ、または単独の一次情報・Web・実例・コード調査（既存規約内で閉じた局所変更・文言修正・仕様と実例が一意に確定している案件はスキップ）
       - stage: discuss
         when: 定義・方針の相談、同じ論点で 2 往復、Issue の完了条件や「やらないこと」が曖昧なまま着手しようとしているとき、またはユーザーが議論の席を希望
       - stage: breakdown
@@ -9,13 +11,40 @@ blueprint:
       - stage: issue
         when: Issue の新規起票または更新
       - stage: deliver
-        when: 開発タスクの着手および既存タスク・PR への追加修正すべて（UI デザイン・技術設計・実装・軽微修正・独立レビュー・finish・PR 作成・close を task-lead 1 本へ預ける。窓口からの worker / designer / タスク内 reviewer・architect 直接起動はフックで禁止）
+        when: 開発タスクの着手および既存タスク・PR への追加修正すべて（タスク内下調べ・UI デザイン・技術設計・実装・軽微修正・独立レビュー・finish・PR 作成・close を task-lead 1 本へ預ける。窓口からの worker / designer / タスク内 reviewer・architect・researcher 直接起動はフックで禁止）
       - stage: external_review
         when: 外部 PR のレビュー（--task なし）
       - stage: external_message
         when: 顧客への返信や開発メンバーへの方針・承認・粒度フィードバックの作成
 
   stages:
+    research:
+      role: researcher
+      playbook: research/investigate
+      invoke: >-
+        factory-git launch --repo <repo> --role researcher --title "<主題>" [--task <id>] --spec-file <path>
+        （単独調査および discuss / issue / external_message 前段は concierge が --task なしで起動し、
+        開発タスク内の design / architecture / implement 前段は task-lead が --task <id> 付きで起動する。
+        spec には問い・確認対象・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。
+        返ってきた research.md の一次ソース数・最低基準・未確認ギャップを確認し、不足があれば差し戻す）
+      outputs: active/<タスクまたは主題>/research.md
+      to:
+        - stage: discuss
+          when: 調査事実をもとに定義・方針を議論する
+        - stage: issue
+          when: 調査事実をもとに Issue を起票・更新する
+        - stage: external_message
+          when: 調査事実をもとに顧客返信やフィードバックを下書きする
+        - stage: deliver
+          when: 上流調査が終わり開発タスクを task-lead へ渡す
+        - stage: design
+          when: タスク内調査が終わり配下で UI デザインへ進む
+        - stage: architecture
+          when: タスク内調査が終わり配下で技術設計へ進む
+        - stage: implement
+          when: タスク内調査が終わり配下で実装へ進む
+        - stage: end
+          when: 単独調査のみで後続タスクがない
     discuss:
       role: planner
       playbook: planning/discussion
@@ -76,11 +105,13 @@ blueprint:
         factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>
         （元 Issue の完了条件・Non-Goals・対象範囲・参照する一次資料・期待する開始工程を渡す。
         task-lead は担当タスク限定の factory-git（start / finish / push / rebase / pr create|edit / sandbox）を直接実行しつつ、
-        配下ヘルパーで design / architecture / implement / review / bugfix を進めて PR 作成・実画面準備までを完結させる。
+        配下ヘルパーで research / design / architecture / implement / review / bugfix を進めて PR 作成・実画面準備までを完結させる。
         途中の人間ゲート（lofi_confirm / hifi_confirm / 本物の設計分岐）だけ orca orchestration ask（--wait なし・先行進行なし）で窓口へ上げ、
         delivery_confirm 到達時は ask 待機せず worker_done の 1 通で完了して窓口へ渡す。承認後のマージ・close は窓口が直接実行する）
       outputs: PR URL・実画面確認可能状態・成果物サマリ
       to:
+        - stage: research
+          when: 配下で design / architecture / implement の前に一次資料・外部仕様・実例・既存コードや実画面の下調べが必要なとき
         - stage: design
           when: 配下で UI デザインから着手する
         - stage: architecture

@@ -6,7 +6,7 @@ Orca 上で動く多エージェント開発ハーネス。役割ごとの権限
 
 ## 特徴
 
-- 役割分離と隔離：7 つの役割に責務を分け、実装は必ずタスクごとの `git worktree` に閉じ込める
+- 役割分離と隔離：8 つの役割に責務を分け、実装は必ずタスクごとの `git worktree` に閉じ込める
 - 決定論的ガードレール：`bin/factory-hook` が役割外のファイル編集や生の `git` / `gh` 書き込みを実行前に遮断し、完了前にテスト通過を強制する
 - 3 ベンダー横断：Claude Code・Codex・Antigravity に同じフックを一括配線し、実装とレビューを別ベンダーへ振り分ける
 - 外部依存なし：Python 3.11+ の標準ライブラリのみで動作し、配線ファイルは `.git/info/exclude` へ自動除外する
@@ -17,11 +17,11 @@ Orca 上で動く多エージェント開発ハーネス。役割ごとの権限
 flowchart TB
     user["ユーザー"] <--> concierge["concierge (窓口)"]
 
-    concierge --> single["planner / architect / reviewer (単発)"]
+    concierge --> single["researcher / planner / architect / reviewer (単発)"]
     concierge --> lead["task-lead (1タスク専属)"]
 
     subgraph task["隔離 worktree"]
-        design["architect / designer"]
+        design["researcher / architect / designer"]
         worker["worker (実装)"]
         reviewer["reviewer (別ベンダー)"]
     end
@@ -69,8 +69,9 @@ Issue #42 を進めて。設計から実装・別ベンダーレビュー・PR �
 |---|---|---|
 | [concierge](./roles/concierge.md) | 窓口・委譲・承認後のマージと Issue 操作 | 作業メモ・承認後の統合 |
 | [task-lead](./roles/task-lead.md) | 1 タスク専属の実行監督 | 担当タスクの `factory-git` のみ |
+| [researcher](./roles/researcher.md) | 一次情報・Web・実例・コード・実画面の調査 | Read-Only + `research.md` |
 | [planner](./roles/planner.md) | 要件整理・タスク分解・Issue 下書き・議論 | Read-Only + `decisions/`・下書き |
-| [architect](./roles/architect.md) | コード調査・技術設計 | Read-Only + レポート |
+| [architect](./roles/architect.md) | 技術設計 | Read-Only + レポート |
 | [designer](./roles/designer.md) | UI デザイン（Lo-Fi → Hi-Fi） | worktree 内 `.factory/design/` のみ |
 | [worker](./roles/worker.md) | 実装・テスト | 担当 worktree のソースのみ（Git 禁止） |
 | [reviewer](./roles/reviewer.md) | 別ベンダーでの独立レビュー | Read-Only + レビュー結果 |

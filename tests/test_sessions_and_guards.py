@@ -102,6 +102,10 @@ class SessionDeclarationTests(_IsolatedFactoryRepoTestCase):
         self.assertIn("# デザイナー（designer）", designer_ctx)
         self.assertIn("# 伝え方（全役割共通）", designer_ctx)
 
+        researcher_ctx = declare_role(self.repo, "uri", "tab-researcher")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("# リサーチャー（researcher）", researcher_ctx)
+        self.assertIn("# 伝え方（全役割共通）", researcher_ctx)
+
     def test_mid_sentence_token_does_not_declare_role_and_antigravity_parses_user_request_transcript(self) -> None:
         self.assertEqual(declare_role(self.repo, "please check the urc value in ours", "tab-plain"), {})
 
@@ -477,7 +481,7 @@ class RoleGuideTemplateExpansionTests(_IsolatedFactoryRepoTestCase):
 
     def test_build_role_guide_expands_factory_root_for_every_role(self) -> None:
         engine_root = str(layout.ENGINE_ROOT)
-        for role in ("concierge", "task-lead", "planner", "architect", "designer", "worker", "reviewer"):
+        for role in ("concierge", "task-lead", "researcher", "planner", "architect", "designer", "worker", "reviewer"):
             guide = sessions.build_role_guide(self.repo, role)
             self.assertTrue(guide, f"missing role guide for {role}")
             self.assertNotIn(layout.FACTORY_ROOT_TOKEN, guide)

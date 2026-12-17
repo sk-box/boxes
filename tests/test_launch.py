@@ -413,9 +413,16 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
 
         with clean_factory_env():
             w = launch.launch_session(self.repo, role="worker", task_id="T-L1", spec_text="実装", dry_run=True)
-            a = launch.launch_session(self.repo, role="architect", title="DB設計", spec_text="調査", dry_run=True)
+            r = launch.launch_session(self.repo, role="researcher", title="外部API仕様", spec_text="問い：仕様確認", dry_run=True)
+            r_prefixed = launch.launch_session(self.repo, role="researcher", title="調査：既存", spec_text="問い", dry_run=True)
+            a = launch.launch_session(self.repo, role="architect", title="DB設計", spec_text="設計", dry_run=True)
             p = launch.launch_session(self.repo, role="planner", title="切り分け", spec_text="整理", dry_run=True)
         self.assertEqual(w["title"], "実装：Add search")
+        self.assertEqual(r["token"], "uri")
+        self.assertEqual(r["playbooks"], ["research/investigate"])
+        self.assertEqual(r["title"], "調査：外部API仕様")
+        self.assertTrue(r["spec"].startswith('uri\n<playbook name="research/investigate">\n# 下調べ・一次情報調査'))
+        self.assertEqual(r_prefixed["title"], "調査：既存")
         self.assertEqual(a["title"], "設計：DB設計")
         self.assertEqual(p["title"], "計画：切り分け")
 
@@ -516,6 +523,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
             lead_override = launch.launch_session(self.repo, role="task-lead", effort="high", spec_text="進行", dry_run=True)
             lead_unknown = launch.launch_session(self.repo, role="task-lead", agent="opencode", spec_text="進行", dry_run=True)
             deep_launches = [
+                ("researcher", launch.launch_session(self.repo, role="researcher", spec_text="調査", dry_run=True)),
                 ("planner", launch.launch_session(self.repo, role="planner", spec_text="起票", dry_run=True)),
                 ("architect", launch.launch_session(self.repo, role="architect", spec_text="設計", dry_run=True)),
                 ("designer", launch.launch_session(self.repo, role="designer", task_id="T-L1", spec_text="画面", dry_run=True)),
