@@ -467,6 +467,60 @@ class StopGateTests(_IsolatedFactoryRepoTestCase):
         )
         self.assertEqual(res_other, {})
 
+    def test_optional_external_reply_style_checker_blocks_once_and_fails_open(self) -> None:
+        declare_role(self.repo, "urc", "concierge-ext")
+        checker = self.base / "ext_checker.py"
+        checker.write_text(
+            "import json, sys\n"
+            "text = sys.stdin.read()\n"
+            "if 'OVERLOAD' in text:\n"
+            "    print(json.dumps({'ok': False, 'reason': 'エンティティ過多です'}, ensure_ascii=False))\n"
+            "    raise SystemExit(1)\n"
+            "print(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+        cfg_path = self.repo / "factory.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["replyStyleChecker"] = [sys.executable, str(checker)]
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        blocked = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "session_id": "concierge-ext",
+                "hook_event_name": "Stop",
+                "last_assistant_message": "OVERLOAD を含む通常文です。",
+            },
+        )
+        self.assertEqual(blocked["decision"], "block")
+        self.assertIn("エンティティ過多です", blocked["reason"])
+
+        passed = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "session_id": "concierge-ext",
+                "hook_event_name": "Stop",
+                "last_assistant_message": "簡潔な報告です。",
+            },
+        )
+        self.assertEqual(passed, {})
+
+        # Missing external binary fails open without blocking the conversation
+        cfg["replyStyleChecker"] = ["/nonexistent/reply-checker-bin"]
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        fail_open = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "session_id": "concierge-ext",
+                "hook_event_name": "Stop",
+                "last_assistant_message": "OVERLOAD でも欠損バイナリ時は素通しします。",
+            },
+        )
+        self.assertEqual(fail_open, {})
+
 
 class ContextGuardTests(_IsolatedFactoryRepoTestCase):
     """Context Guard monitors concierge context size by actual tokens (falling back to bytes) with cooldown."""

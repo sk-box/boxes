@@ -267,6 +267,45 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
     return Inject(tuple(messages))
 
 
+def _run_external_reply_checker(text: str, cfg: dict[str, Any]) -> list[str]:
+    """Optional external reply checker configured via `factory.json` (`replyStyleChecker`); always fail-open."""
+    raw_cmd = cfg.get("replyStyleChecker")
+    if not raw_cmd:
+        return []
+    if isinstance(raw_cmd, list):
+        cmd: Any = [str(x) for x in raw_cmd if str(x)]
+        if not cmd:
+            return []
+        use_shell = False
+    elif isinstance(raw_cmd, str) and raw_cmd.strip():
+        cmd = raw_cmd.strip()
+        use_shell = True
+    else:
+        return []
+    try:
+        res = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=5, shell=use_shell)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode == 0:
+        return []
+    out = (res.stdout or "").strip()
+    if out:
+        try:
+            payload = json.loads(out)
+            if isinstance(payload, dict):
+                if payload.get("ok") is True:
+                    return []
+                reasons = payload.get("reasons")
+                if isinstance(reasons, list):
+                    return [str(r) for r in reasons if str(r).strip()]
+                reason = str(payload.get("reason") or "").strip()
+                if reason:
+                    return [reason]
+        except json.JSONDecodeError:
+            return [out.splitlines()[0][:200]]
+    return []
+
+
 def _handle_reply_style_stop(event: Event, ctx: HookContext) -> StopDecision:
     if event.stop_hook_active or event.continuation_active or event.stop_attempt >= MAX_STYLE_STOP_RETRIES:
         return StopDecision(continue_work=False)
@@ -278,6 +317,7 @@ def _handle_reply_style_stop(event: Event, ctx: HookContext) -> StopDecision:
         return StopDecision(continue_work=False)
 
     violations = policy.check_reply_style(text)
+    violations.extend(_run_external_reply_checker(text, ctx.cfg))
     if not violations:
         return StopDecision(continue_work=False)
 
