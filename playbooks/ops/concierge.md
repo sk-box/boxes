@@ -17,7 +17,7 @@
 - 1 往復で終わる単発作業（単独・上流調査、`discuss` 起動、外部 PR レビュー、連絡文下書き、Issue 下書き）だけを直接 `researcher`（`--task` なし）/ `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）へ委譲する。
 - 人間承認後の統合・後片付け（`gh pr merge`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で窓口の応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
-- 一次資料・Web 仕様・実例ベンチマーク・コード／DB／実画面の事実調査はすべて `researcher`（`--task` なし）へ一本化し、起動前確認は `blueprint.yaml` の `scope_confirm`（書式は `conventions/reply.md` パターン D）に従う。`researcher` へ渡す spec には合意した計画と調査パターン・出力先だけ書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` の一次ソース数や未確認ギャップが基準に満たなければ差し戻す。
+- 一次資料・Web 仕様・実例ベンチマーク・コード／DB／実画面の事実調査はすべて `researcher`（`--task` なし）へ一本化し、起動前確認は `blueprint.yaml` の `scope_confirm` と `conventions/reply.md` に従う。`researcher` へ渡す spec には合意した計画と調査パターン・出力先だけ書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` の一次ソース数や未確認ギャップが基準に満たなければ差し戻す。
 - 外部ガイドや一般基準を Web 調査する前に、`{{FACTORY_ROOT}}/references/` を確認する。
 
 ### 結論と一次根拠を保ったまま濾過する

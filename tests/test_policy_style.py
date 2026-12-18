@@ -245,10 +245,10 @@ class ReplyStylePolicyTests(unittest.TestCase):
 
         pattern_d = (
             "調査計画: 残タスク優先度判断マップ\n\n"
-            "- 目的: 残タスクを「今すぐ着手・方針や外部待ち・クローズ候補」に切り分け、優先順を決める\n"
-            "- 対象: オープンIssue 68件、PR 2件、直近MTG・Discord・decisions（対象外: クローズ済み網羅調査・詳細設計）\n"
-            "- 軸: 着手可否、期限・約束、依存関係\n"
-            "- 出力: 構造化一覧と優先度マップ（management/work/active/task-map/research.md、必要に応じHTML化）\n\n"
+            "オープンIssue・PRと直近のMTGやDiscordの未起票事項を突き合わせ、「今すぐ着手できるもの・方針や外部待ち・クローズ候補」に切り分けて優先順を判断できる全体マップを作ります。\n\n"
+            "- 対象: オープンIssue 68件、オープンPR 2件、直近のMTG議事録・Discord・decisions（クローズ済みの網羅調査や個別詳細設計は除く）\n"
+            "- 判断軸: すぐ自走できるか（着手可否）、Tplusとの約束や運用リスク（期限・影響度）、先行タスクやまとまり（依存関係）の 3 軸で分類する\n"
+            "- 出力: 領域・状態別の見取り図と全件一覧を management/work/active/task-map/research.md にまとめ、必要に応じてHTMLマップへ展開する\n\n"
             "承認対象: 上記計画での researcher 起動"
         )
 
@@ -276,7 +276,11 @@ class ReplyStylePolicyTests(unittest.TestCase):
             ("trailing でしょうか", "この方針で進めてよいでしょうか。", "末尾が疑問文"),
             ("trailing vague prompt", "違和感はありませんか。", "末尾が疑問文"),
             ("trailing 感じるところは", "一番重いと感じるところはどこですか", "末尾が疑問文"),
-            ("multi sentence bullet", "確認結果です。\n\n- 修正を終えた。テストも通った。", "句点「。」が 2 個以上"),
+            (
+                "overlong single sentence",
+                "- AIO店舗ID入力時の案内追記（未起票）: 最優先の総合集客レポートで12/14週〜翌週初めの見通しを共有済みであり、別店舗の有効なIDを誤登録してもAIO側で検知できないため12/18のDiscordでAzamさんから依頼され川村さんが対応を明言した案件で、案内追記は今すぐ着手でき実店舗での保存〜表示確認は未確認である。",
+                "120 文字を超える長い 1 文",
+            ),
             (
                 "bullet only wall 6 lines",
                 "### 確認結果\n- 項目1\n- 項目2\n- 項目3\n- 項目4\n- 項目5\n- 項目6",
@@ -293,68 +297,30 @@ class ReplyStylePolicyTests(unittest.TestCase):
                     f"expected {expected_snippet!r} in {violations!r}",
                 )
 
-    def test_bullet_exceptions_for_quotes_inline_code_and_short_lists(self) -> None:
-        ok_quoted_bullet = (
-            "確認結果です。\n\n"
-            "- ログに「対応済み。次へ進む。」と記録されていた。\n"
-            "- 戻り値は `a。b。c` をそのまま返している。"
+    def test_short_two_sentence_bullets_and_urls_pass(self) -> None:
+        ok_short_two_sentence_bullet = (
+            "優先度の高い案件は次の 2 件です。\n\n"
+            "- AIO 店舗ID 入力の案内追記（未起票・#726 関連）: 誤登録対策を 12/18 に引受済み。実店舗での表示確認は未完了。\n"
+            "- 管理者画面へのボイスメモ質問 3 点表示（未起票）: 12/15 MTG で引受済み。オーナー側に既存実装あり。"
+        )
+        ok_long_url_and_code = (
+            "全 70 件の分類と一次出典は "
+            "[research.md](file:///Users/skbox/orca/plusone/management/work/active/task-priority-map/research.md) "
+            "と `python3 -m unittest discover -s /Users/skbox/orca/software-factory/tests -v` で確認済みです。"
         )
         ok_five_bullets = "### 項目\n- 項目1\n- 項目2\n- 項目3\n- 項目4\n- 項目5"
         ok_placeholder_tag = "起動コマンドは `factory-git launch` で <task> と <repo> を指定します。"
         ok_quoted_tail_example = "末尾に感想聞き（「違和感はありますか」「どれがいいでしょうか」等）を置かず、平叙文で閉じる。"
 
         for label, text in (
-            ("quoted periods in bullet", ok_quoted_bullet),
+            ("short two-sentence bullets", ok_short_two_sentence_bullet),
+            ("long url and inline code", ok_long_url_and_code),
             ("five bullets without prose", ok_five_bullets),
             ("angle bracket placeholders", ok_placeholder_tag),
             ("quoted vague prompt example in declarative tail", ok_quoted_tail_example),
         ):
             with self.subTest(case=label):
                 self.assertEqual(policy.check_reply_style(text), [])
-
-    def test_pattern_d_blocks_bloated_research_plan_and_avoids_pr_approval_false_positive(self) -> None:
-        bloated_plan = (
-            "全残タスクを優先度判断できる地図にまとめるため、以下の調査計画で`researcher`を起動する。\n\n"
-            "### 決めること（Why）\n"
-            "残タスクの全体像を整理する。\n\n"
-            "### 対象と対象外\n"
-            "- 対象: オープンIssue全68件\n"
-            "- 対象外: 詳細設計\n\n"
-            "承認対象: 上記の調査計画での`researcher`起動"
-        )
-        nested_plan = (
-            "調査計画: 残タスク整理\n\n"
-            "- 目的: 優先順を決める\n"
-            "- 対象: オープンIssue 68件\n"
-            "  - 補足: PR 2件も含む\n"
-            "- 軸: 着手可否、期限\n"
-            "- 出力: research.md\n\n"
-            "承認対象: 上記計画での researcher 起動"
-        )
-        missing_key_plan = (
-            "調査計画: 残タスク整理\n\n"
-            "- 目的: 優先順を決める\n"
-            "- 対象: オープンIssue 68件\n"
-            "- 出力: research.md\n\n"
-            "承認対象: 上記計画での researcher 起動"
-        )
-        pr_merge_with_research_word = (
-            "#800 調査ツールの出力修正（PR作成済み）\n\n"
-            "- 出力整形を修正した\n"
-            "- PR: https://github.com/example/repo/pull/801\n\n"
-            "承認対象: 調査ツール PR #801 の dev マージ"
-        )
-
-        for label, text, expected in (
-            ("bloated headings and prose", bloated_plan, "パターン D"),
-            ("nested bullet", nested_plan, "入れ子箇条書き"),
-            ("missing key", missing_key_plan, "必須項目不足（軸）"),
-        ):
-            with self.subTest(case=label):
-                violations = policy.check_reply_style(text)
-                self.assertTrue(any(expected in v for v in violations), f"expected {expected!r} in {violations!r}")
-
-        self.assertEqual(policy.check_reply_style(pr_merge_with_research_word), [])
 
 
 if __name__ == "__main__":
