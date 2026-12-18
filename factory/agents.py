@@ -55,6 +55,9 @@ class Event:
     artifact_dir: str = ""
     stop_attempt: int = 0
     stop_hook_active: bool = False
+    last_assistant_message: str = ""
+    termination_reason: str = ""
+    continuation_active: bool = False
 
     @property
     def probe_path(self) -> str:
@@ -128,6 +131,9 @@ def parse_event(raw: dict[str, Any], event_override: Optional[str] = None) -> Ev
     transcript_path = str(raw.get("transcriptPath") or raw.get("transcript_path") or "")
     artifact_dir = str(raw.get("artifactDirectoryPath") or "")
     stop_hook_active = bool(raw.get("stop_hook_active"))
+    last_assistant_message = str(raw.get("last_assistant_message") or raw.get("lastAssistantMessage") or "")
+    termination_reason = str(raw.get("terminationReason") or raw.get("termination_reason") or "")
+    continuation_active = bool(raw.get("continuationActive") or raw.get("continuation_active"))
     try:
         stop_attempt = int(raw.get("executionNum") or 0)
     except (TypeError, ValueError):
@@ -146,6 +152,9 @@ def parse_event(raw: dict[str, Any], event_override: Optional[str] = None) -> Ev
         artifact_dir=artifact_dir,
         stop_attempt=stop_attempt,
         stop_hook_active=stop_hook_active,
+        last_assistant_message=last_assistant_message,
+        termination_reason=termination_reason,
+        continuation_active=continuation_active,
     )
 
 
@@ -218,6 +227,120 @@ def first_prompts(event: Event) -> str:
             except OSError:
                 pass
             return "\n".join(out)
+    return ""
+
+
+def _extract_transcript_assistant_text(obj: Any) -> Optional[str]:
+    """Extract assistant response text from a single JSONL transcript record (AG / Claude / Codex)."""
+    if not isinstance(obj, dict):
+        return None
+
+    # Antigravity: PLANNER_RESPONSE carries `content`
+    if obj.get("type") == "PLANNER_RESPONSE":
+        content = obj.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        return None
+
+    # Claude Code: assistant record with `message.content`
+    msg = obj.get("message")
+    if isinstance(msg, dict) and (obj.get("type") == "assistant" or msg.get("role") == "assistant"):
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            chunks = [
+                str(b.get("text") or "")
+                for b in content
+                if isinstance(b, dict) and b.get("type") in ("text", "output_text") and b.get("text")
+            ]
+            joined = "\n".join(chunks).strip()
+            if joined:
+                return joined
+        return None
+
+    # Codex: response_item assistant message or event_msg agent_message
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        if obj.get("type") == "response_item" and payload.get("role") == "assistant":
+            content = payload.get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+            if isinstance(content, list):
+                chunks = [
+                    str(b.get("text") or "")
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") in ("output_text", "text") and b.get("text")
+                ]
+                joined = "\n".join(chunks).strip()
+                if joined:
+                    return joined
+        elif obj.get("type") == "event_msg" and payload.get("type") == "agent_message":
+            message = payload.get("message")
+            if isinstance(message, str) and message.strip():
+                return message
+
+    return None
+
+
+def _is_transcript_user_turn(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("type") == "USER_INPUT":
+        return True
+    if obj.get("type") == "user":
+        msg = obj.get("message")
+        # Ignore Claude tool_result user records; only stop at a real user turn boundary
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in msg["content"]):
+                return False
+        return True
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        if obj.get("type") == "response_item" and payload.get("role") == "user":
+            return True
+        if obj.get("type") == "event_msg" and payload.get("type") == "user_message":
+            return True
+    return False
+
+
+def last_assistant_text(event: Event) -> str:
+    """Return the current turn's final assistant text from Stop payload or transcript tail."""
+    if event.last_assistant_message.strip():
+        return event.last_assistant_message
+
+    tp = event.transcript_path
+    if not tp:
+        return ""
+    full = tp.replace("transcript.jsonl", "transcript_full.jsonl") if "transcript.jsonl" in tp else ""
+    tail_bytes = 1_048_576
+    for path in (full, tp):
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                if size > tail_bytes:
+                    f.seek(size - tail_bytes)
+                    f.readline()
+                chunk = f.read().decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        for ln in reversed(chunk.splitlines()):
+            ln = ln.strip()
+            if not ln or not ln.startswith("{"):
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if _is_transcript_user_turn(obj):
+                return ""
+            text = _extract_transcript_assistant_text(obj)
+            if text:
+                return text
+        return ""
     return ""
 
 

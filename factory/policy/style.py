@@ -1,4 +1,4 @@
-"""Output style checks (Markdown bold prohibition across writes, patches, heredocs, and gh bodies)."""
+"""Output style checks (Markdown bold prohibition and Stop-hook reply style checks)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,26 @@ MD_BOLD_UNDER_RE = re.compile(
 MD_DUNDER_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 HEREDOC_DELIM_RE = re.compile(r"(-?)\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([^\s;&|()<>]+)|([A-Za-z_][A-Za-z0-9_.-]*))")
 ASSIGN_RE = re.compile(r"(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+
+REPLY_ORCA_VISUAL_RE = re.compile(r"::orca-visual\{")
+REPLY_HTML_TAG_RE = re.compile(
+    r"<\s*(?:table|div|style|script|iframe|svg|html|body|head|section|article|header|footer|nav|form|ul|ol|tr|td|th|img|canvas|pre|br|hr|details|summary|h[1-6]|p|span|a)(?=[\s>/])",
+    re.I,
+)
+REPLY_FORBIDDEN_HEADING_RE = re.compile(
+    r"^[ \t]*#{1,4}[ \t]*(残った論点|次の一手|まとめ|おわりに|次のステップ)(?:[\s（(：:].*)?$"
+)
+REPLY_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+")
+REPLY_BULLET_RE = re.compile(r"^[ \t]*[-*][ \t]+(.+)$")
+REPLY_ORDERED_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+")
+REPLY_QUOTED_JP_RE = re.compile(r"「[^」\n]*」|『[^』\n]*』")
+REPLY_TRAILING_QUESTION_RE = re.compile(
+    r"(?:[?？]|(?:でしょうか|いかがですか|どうしますか|どうでしょうか|どうですか|ありませんか|よろしいですか|よいですか|いいですか|ましょうか)[。.]?)\s*$"
+)
+REPLY_TRAILING_VAGUE_PROMPT_RE = re.compile(
+    r"(?:感じるところは|違和感はありますか|引っかかっているのは|どちらがいい|どれがいい)"
+)
+REPLY_BULLET_ONLY_MIN_LINES = 6
 
 
 def is_markdown_path(raw_path: str) -> bool:
@@ -301,3 +321,104 @@ def check_gh_markdown_bold(toks: list[str], cmd: str, ctx: PolicyContext) -> Opt
                         if hits:
                             return markdown_bold_error(hits, f"gh {pair} --body-file {p}", ctx)
     return None
+
+
+def _non_fenced_lines(text: str) -> list[str]:
+    """Return lines outside fenced code blocks (` ``` ` / `~~~`)."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for raw_line in text.splitlines():
+        m_fence = MD_FENCE_RE.match(raw_line)
+        if m_fence:
+            marker = m_fence.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not raw_line[m_fence.end() :].strip():
+                fence_char, fence_len = "", 0
+            continue
+        if fence_char:
+            continue
+        out.append(raw_line)
+    return out
+
+
+def check_reply_style(text: str) -> list[str]:
+    """Return reply style violations for final assistant responses (empty list when compliant)."""
+    if not text or not text.strip():
+        return []
+
+    violations: list[str] = []
+
+    # 1. Markdown bold (reuse existing code-aware detector)
+    bold_hits = find_markdown_bold(text)
+    if bold_hits:
+        preview = ", ".join(repr(s[:30]) for s in bold_hits[:3])
+        violations.append(f"Markdown 太字が含まれています（{preview}）。太字を外して見出し・箇条書き・コードスパンで示してください")
+
+    lines = _non_fenced_lines(text)
+    has_html_or_visual = False
+    forbidden_headings: list[str] = []
+    multi_sentence_bullets = 0
+    bullet_lines = 0
+    prose_lines = 0
+    last_nonempty = ""
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        last_nonempty = stripped
+        cleaned = MD_INLINE_CODE_RE.sub(" ", raw_line)
+
+        if not has_html_or_visual and (REPLY_ORCA_VISUAL_RE.search(cleaned) or REPLY_HTML_TAG_RE.search(cleaned)):
+            has_html_or_visual = True
+
+        m_forb = REPLY_FORBIDDEN_HEADING_RE.match(cleaned)
+        if m_forb:
+            h = m_forb.group(1)
+            if h not in forbidden_headings:
+                forbidden_headings.append(h)
+
+        if MD_HR_RE.match(raw_line) or REPLY_HEADING_RE.match(raw_line):
+            continue
+
+        m_bul = REPLY_BULLET_RE.match(raw_line)
+        if m_bul:
+            bullet_lines += 1
+            body = REPLY_QUOTED_JP_RE.sub(" ", MD_INLINE_CODE_RE.sub(" ", m_bul.group(1)))
+            if body.count("。") >= 2:
+                multi_sentence_bullets += 1
+            continue
+
+        if REPLY_ORDERED_RE.match(raw_line):
+            continue
+
+        prose_lines += 1
+
+    # 2. Inline HTML / ::orca-visual{
+    if has_html_or_visual:
+        violations.append("チャット内 HTML または `::orca-visual{` が含まれています。ファイルへ保存して URL またはパスだけ載せてください")
+
+    # 3. Forbidden headings
+    if forbidden_headings:
+        joined = "・".join(f"「{h}」" for h in forbidden_headings)
+        violations.append(f"禁止見出し（{joined}）が含まれています。削除してください")
+
+    # 4. Trailing question / vague feedback prompt (only on final non-empty non-fenced line)
+    if last_nonempty:
+        tail = MD_INLINE_CODE_RE.sub(" ", last_nonempty).strip()
+        if REPLY_TRAILING_QUESTION_RE.search(tail) or REPLY_TRAILING_VAGUE_PROMPT_RE.search(tail):
+            violations.append("末尾が疑問文・感想聞き・丸投げになっています。平叙文で閉じてください")
+
+    # 5. Multiple sentences inside a single bullet item
+    if multi_sentence_bullets > 0:
+        violations.append("箇条書きの 1 項目内に句点「。」が 2 個以上含まれています。1 項目 1 文にするか地の文へ書き換えてください")
+
+    # 6. Bullet-only wall (6+ bullet lines with zero prose lines; report frame has non-bullet header/footer lines)
+    if prose_lines == 0 and bullet_lines >= REPLY_BULLET_ONLY_MIN_LINES:
+        violations.append(
+            f"地の文がなく箇条書き行だけが {bullet_lines} 行続いています。説明や因果は地の文で書き、並列要素だけ箇条書きにしてください"
+        )
+
+    return violations

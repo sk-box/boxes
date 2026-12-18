@@ -23,6 +23,7 @@ from factory.policy.paths import (
 from factory.policy.shell import check_shell
 from factory.policy.style import (
     check_patch_markdown_bold,
+    check_reply_style,
     check_write_markdown_bold,
     find_markdown_bold,
 )
@@ -47,6 +48,7 @@ HIDDEN_SUBAGENT_TOOLS = frozenset({"invoke_subagent", "run_workflow", "swarm", "
 __all__ = [
     "PolicyContext",
     "check_concierge_read_path",
+    "check_reply_style",
     "check_write_path",
     "decide_pre_tool_use",
     "find_markdown_bold",

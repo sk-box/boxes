@@ -332,6 +332,141 @@ class StopGateTests(_IsolatedFactoryRepoTestCase):
         stop_res = dispatch_hook("Stop", {"cwd": str(wt), "session_id": "worker-tab", "executionNum": 0})
         self.assertEqual(stop_res["decision"], "")
 
+    def test_concierge_and_planner_reply_style_stop_blocks_once_across_vendors(self) -> None:
+        declare_role(self.repo, "urc", "concierge-style")
+        declare_role(self.repo, "urp", "planner-style")
+        declare_role(self.repo, "uri", "researcher-style")
+
+        # Claude/Codex concierge: blocks once via `last_assistant_message`, then passes when `stop_hook_active=True`
+        cc_block = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "session_id": "concierge-style",
+                "hook_event_name": "Stop",
+                "last_assistant_message": "### まとめ\n**完了**しました。いかがですか？",
+            },
+        )
+        self.assertEqual(cc_block["decision"], "block")
+        self.assertIn("[STOP-STYLE:concierge]", cc_block["reason"])
+        self.assertIn("Markdown 太字", cc_block["reason"])
+        self.assertIn("禁止見出し", cc_block["reason"])
+        self.assertIn("末尾が疑問文", cc_block["reason"])
+
+        cc_second = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "session_id": "concierge-style",
+                "hook_event_name": "Stop",
+                "stop_hook_active": True,
+                "last_assistant_message": "### まとめ\n**完了**しました。いかがですか？",
+            },
+        )
+        self.assertEqual(cc_second, {})
+
+        cc_clean = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "session_id": "concierge-style",
+                "hook_event_name": "Stop",
+                "last_assistant_message": "実装とテストを完了しました。",
+            },
+        )
+        self.assertEqual(cc_clean, {})
+
+        # Antigravity planner: reads `transcript_full.jsonl` PLANNER_RESPONSE.content, blocks once, skips errors/cancels
+        ag_dir = self.base / "ag-logs"
+        ag_dir.mkdir(parents=True, exist_ok=True)
+        tp = ag_dir / "transcript.jsonl"
+        tp_full = ag_dir / "transcript_full.jsonl"
+        tp.write_text(json.dumps({"type": "USER_INPUT", "content": "整理して"}) + "\n", encoding="utf-8")
+        tp_full.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "USER_INPUT", "content": "整理して"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "content": "整理しました。どれがいいでしょうか？"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        ag_block = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "conversationId": "planner-style",
+                "transcriptPath": str(tp),
+                "executionNum": 0,
+                "terminationReason": "NO_TOOL_CALL",
+            },
+        )
+        self.assertEqual(ag_block["decision"], "continue")
+        self.assertIn("[STOP-STYLE:planner]", ag_block["reason"])
+
+        ag_second = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "conversationId": "planner-style",
+                "transcriptPath": str(tp),
+                "executionNum": 1,
+                "continuationActive": True,
+                "terminationReason": "NO_TOOL_CALL",
+            },
+        )
+        self.assertEqual(ag_second["decision"], "")
+
+        ag_canceled = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "conversationId": "planner-style",
+                "transcriptPath": str(tp),
+                "executionNum": 0,
+                "terminationReason": "USER_CANCELED",
+            },
+        )
+        self.assertEqual(ag_canceled["decision"], "")
+
+        # Do not inspect prior turn's response if the latest USER_INPUT has no assistant reply yet
+        tp_full.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "USER_INPUT", "content": "前の質問"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "content": "**古い違反**ですか？"}),
+                    json.dumps({"type": "USER_INPUT", "content": "新しい質問"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ag_no_reply = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "conversationId": "planner-style",
+                "transcriptPath": str(tp),
+                "executionNum": 0,
+                "terminationReason": "NO_TOOL_CALL",
+            },
+        )
+        self.assertEqual(ag_no_reply["decision"], "")
+
+        # Non-user-facing roles (e.g. researcher) are unaffected by Stop reply style checks
+        res_other = dispatch_hook(
+            "Stop",
+            {
+                "cwd": str(self.repo),
+                "session_id": "researcher-style",
+                "hook_event_name": "Stop",
+                "last_assistant_message": "### まとめ\n**調査**しましたか？",
+            },
+        )
+        self.assertEqual(res_other, {})
+
 
 class ContextGuardTests(_IsolatedFactoryRepoTestCase):
     """Context Guard monitors concierge context size by actual tokens (falling back to bytes) with cooldown."""

@@ -212,5 +212,90 @@ class InlineVisualPolicyTests(_SharedStyleRepoMixin):
         self.assertTrue(verdict.allow, verdict.reason)
 
 
+class ReplyStylePolicyTests(unittest.TestCase):
+    """Stop-hook reply style checks enforce the 6 deterministic rules while avoiding code and report-frame false positives."""
+
+    def test_three_standard_reply_frames_and_code_blocks_pass(self) -> None:
+        pattern_a = (
+            "#742 連携設定画面の2カラム化（PR作成・実画面準備済み）\n\n"
+            "- 連携設定画面を2カラム化した\n"
+            "- フォントサイズを管理画面基準へ統一した\n"
+            "- 自動テスト通過済み\n"
+            "- 独立レビュー通過済み（P0/P1 0件）\n"
+            "- PR: https://github.com/example/repo/pull/745\n"
+            "- 確認画面: http://localhost:3329/admin/integrations\n\n"
+            "承認対象: PR #745 の dev マージ"
+        )
+        pattern_b = (
+            "判断対象: 連携IDの登録場所（#726 外部ツール連携）\n\n"
+            "- 案A（推奨）: 自社側の連携設定画面に外部IDを登録する（他連携と導線が揃う一方、初回のみ手動登録が要る）\n"
+            "- 案B: 外部ツール側に自社店舗IDを登録する（外部側で完結する一方、設定箇所が2画面に分かれる）\n\n"
+            "推奨理由: 既存の他連携と同じ設定画面に統一できるため。"
+        )
+        pattern_c = (
+            "### 結論\n"
+            "画面表示は `<div>` ではなく既存のカード部品へ統一済みです。\n\n"
+            "```html\n"
+            "<div class=\"card\">**example**</div>\n"
+            "### まとめ\n"
+            "どうでしょうか？\n"
+            "```\n\n"
+            "確認結果は以上です。"
+        )
+
+        for label, text in (("pattern A", pattern_a), ("pattern B", pattern_b), ("pattern C with code", pattern_c)):
+            with self.subTest(case=label):
+                self.assertEqual(policy.check_reply_style(text), [])
+
+    def test_blocks_all_six_reply_style_violations(self) -> None:
+        cases = [
+            ("bold", "結論は **修正済み** です。", "Markdown 太字"),
+            ("inline html div", "画面は <div class='x'>表示</div> です。", "チャット内 HTML"),
+            ("inline html table", "<table><tr><td>1</td></tr></table>", "チャット内 HTML"),
+            ("orca visual", "図はこちらです。\n::orca-visual{path=/tmp/a.html}", "チャット内 HTML"),
+            ("forbidden heading 残った論点", "### 結論\n対応済みです。\n\n### 残った論点\n- なし", "禁止見出し"),
+            ("forbidden heading まとめ", "### まとめ\n作業は終わりました。", "禁止見出し"),
+            ("forbidden heading 次の一手", "## 次の一手\n進めます。", "禁止見出し"),
+            ("forbidden heading おわりに", "### おわりに\n完了です。", "禁止見出し"),
+            ("forbidden heading 次のステップ", "### 次のステップ（参考）\n確認します。", "禁止見出し"),
+            ("trailing question mark", "実装を終えました。確認しますか？", "末尾が疑問文"),
+            ("trailing でしょうか", "この方針で進めてよいでしょうか。", "末尾が疑問文"),
+            ("trailing vague prompt", "違和感はありませんか。", "末尾が疑問文"),
+            ("trailing 感じるところは", "一番重いと感じるところはどこですか", "末尾が疑問文"),
+            ("multi sentence bullet", "確認結果です。\n\n- 修正を終えた。テストも通った。", "句点「。」が 2 個以上"),
+            (
+                "bullet only wall 6 lines",
+                "### 確認結果\n- 項目1\n- 項目2\n- 項目3\n- 項目4\n- 項目5\n- 項目6",
+                "地の文がなく箇条書き行だけが 6 行",
+            ),
+        ]
+
+        for label, text, expected_snippet in cases:
+            with self.subTest(case=label):
+                violations = policy.check_reply_style(text)
+                self.assertTrue(violations, f"expected violation for {label}")
+                self.assertTrue(
+                    any(expected_snippet in v for v in violations),
+                    f"expected {expected_snippet!r} in {violations!r}",
+                )
+
+    def test_bullet_exceptions_for_quotes_inline_code_and_short_lists(self) -> None:
+        ok_quoted_bullet = (
+            "確認結果です。\n\n"
+            "- ログに「対応済み。次へ進む。」と記録されていた。\n"
+            "- 戻り値は `a。b。c` をそのまま返している。"
+        )
+        ok_five_bullets = "### 項目\n- 項目1\n- 項目2\n- 項目3\n- 項目4\n- 項目5"
+        ok_placeholder_tag = "起動コマンドは `factory-git launch` で <task> と <repo> を指定します。"
+
+        for label, text in (
+            ("quoted periods in bullet", ok_quoted_bullet),
+            ("five bullets without prose", ok_five_bullets),
+            ("angle bracket placeholders", ok_placeholder_tag),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(policy.check_reply_style(text), [])
+
+
 if __name__ == "__main__":
     unittest.main()

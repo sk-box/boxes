@@ -28,6 +28,8 @@ CTX_WARN_LINES, CTX_HANDOFF_LINES = 400, 650
 CTX_COOLDOWN_DELTA_BYTES = 250_000
 CTX_TAIL_READ_BYTES = 1_048_576
 MAX_STOP_RETRIES = 2
+MAX_STYLE_STOP_RETRIES = 1
+REPLY_STYLE_ROLES = frozenset({"concierge", "planner"})
 
 
 @dataclass(frozen=True)
@@ -265,7 +267,30 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
     return Inject(tuple(messages))
 
 
+def _handle_reply_style_stop(event: Event, ctx: HookContext) -> StopDecision:
+    if event.stop_hook_active or event.continuation_active or event.stop_attempt >= MAX_STYLE_STOP_RETRIES:
+        return StopDecision(continue_work=False)
+    if event.termination_reason and event.termination_reason.upper() != "NO_TOOL_CALL":
+        return StopDecision(continue_work=False)
+
+    text = agents.last_assistant_text(event)
+    if not text:
+        return StopDecision(continue_work=False)
+
+    violations = policy.check_reply_style(text)
+    if not violations:
+        return StopDecision(continue_work=False)
+
+    body = "\n".join(f"- {v}" for v in violations)
+    return StopDecision(
+        continue_work=True,
+        reason=f"[STOP-STYLE:{ctx.role}] 応答ルール違反のため書き直してください。\n{body}",
+    )
+
+
 def _handle_stop(event: Event, ctx: HookContext) -> StopDecision:
+    if ctx.role in REPLY_STYLE_ROLES:
+        return _handle_reply_style_stop(event, ctx)
     if ctx.role != "worker" or not ctx.checks:
         return StopDecision(continue_work=False)
 
