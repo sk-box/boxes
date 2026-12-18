@@ -43,6 +43,15 @@ REPLY_TRAILING_VAGUE_PROMPT_RE = re.compile(
     r"(?:感じるところは|違和感はありますか|引っかかっているのは|どちらがいい|どれがいい)"
 )
 REPLY_BULLET_ONLY_MIN_LINES = 6
+REPLY_PLAN_HEADER_RE = re.compile(r"^調査計画[:：]\s*\S")
+REPLY_PLAN_APPROVAL_RE = re.compile(
+    r"^承認対象[:：].*(?:researcher|調査計画|調査(?:の)?(?:起動|開始|着手|実施))",
+    re.I,
+)
+REPLY_APPROVAL_PREFIX_RE = re.compile(r"^承認対象[:：]\s*\S")
+REPLY_NESTED_BULLET_RE = re.compile(r"^(?:[ ]{2,}|\t+)[-*][ \t]+")
+REPLY_PLAN_REQUIRED_KEYS = ("目的", "対象", "軸", "出力")
+REPLY_PLAN_KEY_RE = re.compile(r"^(目的|対象|軸|出力)[:：]\s*\S")
 
 
 def is_markdown_path(raw_path: str) -> bool:
@@ -343,6 +352,66 @@ def _non_fenced_lines(text: str) -> list[str]:
     return out
 
 
+def _check_research_plan_frame(lines: list[str]) -> Optional[str]:
+    """Enforce Pattern D fixed frame when the reply is a research-plan confirmation (`scope_confirm`)."""
+    nonempty = [line for line in lines if line.strip()]
+    if not nonempty:
+        return None
+    first = nonempty[0].strip()
+    last = nonempty[-1].strip()
+    if not (REPLY_PLAN_HEADER_RE.match(first) or REPLY_PLAN_APPROVAL_RE.match(last)):
+        return None
+
+    issues: list[str] = []
+    has_header = bool(REPLY_PLAN_HEADER_RE.match(first))
+    has_approval = bool(REPLY_APPROVAL_PREFIX_RE.match(last))
+    if not has_header:
+        issues.append("先頭行が「調査計画: <主題>」ではない")
+    if not has_approval:
+        issues.append("最終行が「承認対象: <内容>」ではない")
+    if any(REPLY_HEADING_RE.match(line) for line in nonempty):
+        issues.append("見出し（#）が含まれている")
+    if any(REPLY_NESTED_BULLET_RE.match(line) for line in nonempty):
+        issues.append("入れ子箇条書きが含まれている")
+
+    start_idx = 1 if has_header else 0
+    end_idx = len(nonempty) - 1 if has_approval else len(nonempty)
+    middle = nonempty[start_idx:end_idx] if start_idx <= end_idx else []
+
+    seen_keys: list[str] = []
+    unknown_bullet = False
+    extra_prose = False
+    for line in middle:
+        if REPLY_HEADING_RE.match(line) or REPLY_NESTED_BULLET_RE.match(line):
+            continue
+        m_bul = REPLY_BULLET_RE.match(line)
+        if m_bul:
+            m_key = REPLY_PLAN_KEY_RE.match(m_bul.group(1).strip())
+            if m_key:
+                seen_keys.append(m_key.group(1))
+            else:
+                unknown_bullet = True
+        else:
+            extra_prose = True
+
+    if extra_prose:
+        issues.append("前置きや補足行が含まれている")
+    missing = [k for k in REPLY_PLAN_REQUIRED_KEYS if k not in seen_keys]
+    if missing:
+        issues.append(f"必須項目不足（{'・'.join(missing)}）")
+    if unknown_bullet or len(seen_keys) != len(REPLY_PLAN_REQUIRED_KEYS):
+        if not missing:
+            issues.append("箇条書きが規定の 4 行（目的・対象・軸・出力）と一致しない")
+
+    if not issues:
+        return None
+    return (
+        f"調査計画の確認（パターン D）が固定枠から外れています（{'、'.join(issues)}）。"
+        "見出し・前置き・入れ子箇条書きを省き、1 行目「調査計画: <主題>」、箇条書き 4 行（目的 / 対象 / 軸 / 出力）、"
+        "最終行「承認対象: <内容>」だけで書き直してください"
+    )
+
+
 def check_reply_style(text: str) -> list[str]:
     """Return reply style violations for final assistant responses (empty list when compliant)."""
     if not text or not text.strip():
@@ -407,7 +476,7 @@ def check_reply_style(text: str) -> list[str]:
 
     # 4. Trailing question / vague feedback prompt (only on final non-empty non-fenced line)
     if last_nonempty:
-        tail = MD_INLINE_CODE_RE.sub(" ", last_nonempty).strip()
+        tail = REPLY_QUOTED_JP_RE.sub(" ", MD_INLINE_CODE_RE.sub(" ", last_nonempty)).strip()
         if REPLY_TRAILING_QUESTION_RE.search(tail) or REPLY_TRAILING_VAGUE_PROMPT_RE.search(tail):
             violations.append("末尾が疑問文・感想聞き・丸投げになっています。平叙文で閉じてください")
 
@@ -420,5 +489,10 @@ def check_reply_style(text: str) -> list[str]:
         violations.append(
             f"地の文がなく箇条書き行だけが {bullet_lines} 行続いています。説明や因果は地の文で書き、並列要素だけ箇条書きにしてください"
         )
+
+    # 7. Pattern D fixed frame check for research-plan confirmation (`scope_confirm`)
+    plan_err = _check_research_plan_frame(lines)
+    if plan_err:
+        violations.append(plan_err)
 
     return violations

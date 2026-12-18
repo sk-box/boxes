@@ -25,13 +25,13 @@ blueprint:
         factory-git launch --repo <repo> --role researcher --title "<主題>" [--task <id>] --spec-file <path>
         （単独調査および discuss / issue / external_message 前段は concierge が --task なしで起動し、
         開発タスク内の design / architecture / implement 前段は task-lead が --task <id> 付きで起動する。
-        spec には問い・確認対象・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。
+        spec には合意した調査計画（`conventions/reply.md` パターン D の項目）・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。
         返ってきた research.md の一次ソース数・最低基準・未確認ギャップを確認し、不足があれば差し戻す）
       outputs: active/<タスクまたは主題>/research.md
       gates:
         scope_confirm:
-          when: 問い・調査対象・比較の切り口が一意に定まらず複数に割れるとき（対象 PR・文字起こし・元 Issue の完了条件等から対象が一意に決まっているときは省略）
-          prompt: 問い・確認対象・調査パターンの 1 案をユーザーへ確認してから researcher を起動する
+          when: concierge から単発・上流調査を起動するとき（依頼文で目的・対象・軸まで明示して直接指示された場合と、task-lead 配下で元 Issue の完了条件が確定している場合は省略）
+          prompt: conventions/reply.md のパターン D で調査計画 1 案を提示して同意を得てから researcher を起動する
       to:
         - stage: discuss
           when: 調査事実をもとに定義・方針を議論する

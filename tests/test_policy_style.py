@@ -243,7 +243,21 @@ class ReplyStylePolicyTests(unittest.TestCase):
             "確認結果は以上です。"
         )
 
-        for label, text in (("pattern A", pattern_a), ("pattern B", pattern_b), ("pattern C with code", pattern_c)):
+        pattern_d = (
+            "調査計画: 残タスク優先度判断マップ\n\n"
+            "- 目的: 残タスクを「今すぐ着手・方針や外部待ち・クローズ候補」に切り分け、優先順を決める\n"
+            "- 対象: オープンIssue 68件、PR 2件、直近MTG・Discord・decisions（対象外: クローズ済み網羅調査・詳細設計）\n"
+            "- 軸: 着手可否、期限・約束、依存関係\n"
+            "- 出力: 構造化一覧と優先度マップ（management/work/active/task-map/research.md、必要に応じHTML化）\n\n"
+            "承認対象: 上記計画での researcher 起動"
+        )
+
+        for label, text in (
+            ("pattern A", pattern_a),
+            ("pattern B", pattern_b),
+            ("pattern C with code", pattern_c),
+            ("pattern D", pattern_d),
+        ):
             with self.subTest(case=label):
                 self.assertEqual(policy.check_reply_style(text), [])
 
@@ -287,14 +301,60 @@ class ReplyStylePolicyTests(unittest.TestCase):
         )
         ok_five_bullets = "### 項目\n- 項目1\n- 項目2\n- 項目3\n- 項目4\n- 項目5"
         ok_placeholder_tag = "起動コマンドは `factory-git launch` で <task> と <repo> を指定します。"
+        ok_quoted_tail_example = "末尾に感想聞き（「違和感はありますか」「どれがいいでしょうか」等）を置かず、平叙文で閉じる。"
 
         for label, text in (
             ("quoted periods in bullet", ok_quoted_bullet),
             ("five bullets without prose", ok_five_bullets),
             ("angle bracket placeholders", ok_placeholder_tag),
+            ("quoted vague prompt example in declarative tail", ok_quoted_tail_example),
         ):
             with self.subTest(case=label):
                 self.assertEqual(policy.check_reply_style(text), [])
+
+    def test_pattern_d_blocks_bloated_research_plan_and_avoids_pr_approval_false_positive(self) -> None:
+        bloated_plan = (
+            "全残タスクを優先度判断できる地図にまとめるため、以下の調査計画で`researcher`を起動する。\n\n"
+            "### 決めること（Why）\n"
+            "残タスクの全体像を整理する。\n\n"
+            "### 対象と対象外\n"
+            "- 対象: オープンIssue全68件\n"
+            "- 対象外: 詳細設計\n\n"
+            "承認対象: 上記の調査計画での`researcher`起動"
+        )
+        nested_plan = (
+            "調査計画: 残タスク整理\n\n"
+            "- 目的: 優先順を決める\n"
+            "- 対象: オープンIssue 68件\n"
+            "  - 補足: PR 2件も含む\n"
+            "- 軸: 着手可否、期限\n"
+            "- 出力: research.md\n\n"
+            "承認対象: 上記計画での researcher 起動"
+        )
+        missing_key_plan = (
+            "調査計画: 残タスク整理\n\n"
+            "- 目的: 優先順を決める\n"
+            "- 対象: オープンIssue 68件\n"
+            "- 出力: research.md\n\n"
+            "承認対象: 上記計画での researcher 起動"
+        )
+        pr_merge_with_research_word = (
+            "#800 調査ツールの出力修正（PR作成済み）\n\n"
+            "- 出力整形を修正した\n"
+            "- PR: https://github.com/example/repo/pull/801\n\n"
+            "承認対象: 調査ツール PR #801 の dev マージ"
+        )
+
+        for label, text, expected in (
+            ("bloated headings and prose", bloated_plan, "パターン D"),
+            ("nested bullet", nested_plan, "入れ子箇条書き"),
+            ("missing key", missing_key_plan, "必須項目不足（軸）"),
+        ):
+            with self.subTest(case=label):
+                violations = policy.check_reply_style(text)
+                self.assertTrue(any(expected in v for v in violations), f"expected {expected!r} in {violations!r}")
+
+        self.assertEqual(policy.check_reply_style(pr_merge_with_research_word), [])
 
 
 if __name__ == "__main__":
