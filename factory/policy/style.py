@@ -1,4 +1,4 @@
-"""Output style checks (Markdown bold prohibition and Stop-hook reply style checks)."""
+"""Output style checks (Markdown bold prohibition and reply style checks)."""
 
 from __future__ import annotations
 
@@ -434,7 +434,7 @@ def check_reply_style(text: str) -> list[str]:
     if overlong:
         violations.append(
             f"{REPLY_OVERLONG_SENTENCE_CHARS} 文字を超える長い 1 文が含まれています。"
-            "接続詞や読点で 1 文に詰め込まず、1 文 1 義（40〜60 文字目安）で分割するか不要な経緯を削ってください"
+            "言葉を端折って丸括弧や記号・体言止めへ圧縮せず、主語と述語を保ったまま 1 事実 1 文の自然な文へ分割してください"
         )
 
     # 6. Bullet-only wall (6+ bullet lines with zero prose lines; report frame has non-bullet header/footer lines)

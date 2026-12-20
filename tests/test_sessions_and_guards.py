@@ -332,194 +332,39 @@ class StopGateTests(_IsolatedFactoryRepoTestCase):
         stop_res = dispatch_hook("Stop", {"cwd": str(wt), "session_id": "worker-tab", "executionNum": 0})
         self.assertEqual(stop_res["decision"], "")
 
-    def test_concierge_and_planner_reply_style_stop_blocks_once_across_vendors(self) -> None:
+    def test_non_worker_stop_never_blocks_for_reply_style(self) -> None:
         declare_role(self.repo, "urc", "concierge-style")
         declare_role(self.repo, "urp", "planner-style")
         declare_role(self.repo, "uri", "researcher-style")
 
-        # Claude/Codex concierge: blocks once via `last_assistant_message`, then passes when `stop_hook_active=True`
-        cc_block = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "session_id": "concierge-style",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "### まとめ\n**完了**しました。いかがですか？",
-            },
-        )
-        self.assertEqual(cc_block["decision"], "block")
-        self.assertIn("[STOP-STYLE:concierge]", cc_block["reason"])
-        self.assertIn("Markdown 太字", cc_block["reason"])
-        self.assertIn("禁止見出し", cc_block["reason"])
-        self.assertIn("末尾が疑問文", cc_block["reason"])
-
-        cc_second = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "session_id": "concierge-style",
-                "hook_event_name": "Stop",
-                "stop_hook_active": True,
-                "last_assistant_message": "### まとめ\n**完了**しました。いかがですか？",
-            },
-        )
-        self.assertEqual(cc_second, {})
-
-        cc_clean = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "session_id": "concierge-style",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "実装とテストを完了しました。",
-            },
-        )
-        self.assertEqual(cc_clean, {})
-
-        # Antigravity planner: reads `transcript_full.jsonl` PLANNER_RESPONSE.content, blocks once, skips errors/cancels
-        ag_dir = self.base / "ag-logs"
-        ag_dir.mkdir(parents=True, exist_ok=True)
-        tp = ag_dir / "transcript.jsonl"
-        tp_full = ag_dir / "transcript_full.jsonl"
-        tp.write_text(json.dumps({"type": "USER_INPUT", "content": "整理して"}) + "\n", encoding="utf-8")
-        tp_full.write_text(
-            "\n".join(
-                [
-                    json.dumps({"type": "USER_INPUT", "content": "整理して"}),
-                    json.dumps({"type": "PLANNER_RESPONSE", "content": "整理しました。どれがいいでしょうか？"}),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-
-        ag_block = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "conversationId": "planner-style",
-                "transcriptPath": str(tp),
-                "executionNum": 0,
-                "terminationReason": "NO_TOOL_CALL",
-            },
-        )
-        self.assertEqual(ag_block["decision"], "continue")
-        self.assertIn("[STOP-STYLE:planner]", ag_block["reason"])
-
-        ag_second = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "conversationId": "planner-style",
-                "transcriptPath": str(tp),
-                "executionNum": 1,
-                "continuationActive": True,
-                "terminationReason": "NO_TOOL_CALL",
-            },
-        )
-        self.assertEqual(ag_second["decision"], "")
-
-        ag_canceled = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "conversationId": "planner-style",
-                "transcriptPath": str(tp),
-                "executionNum": 0,
-                "terminationReason": "USER_CANCELED",
-            },
-        )
-        self.assertEqual(ag_canceled["decision"], "")
-
-        # Do not inspect prior turn's response if the latest USER_INPUT has no assistant reply yet
-        tp_full.write_text(
-            "\n".join(
-                [
-                    json.dumps({"type": "USER_INPUT", "content": "前の質問"}),
-                    json.dumps({"type": "PLANNER_RESPONSE", "content": "**古い違反**ですか？"}),
-                    json.dumps({"type": "USER_INPUT", "content": "新しい質問"}),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        ag_no_reply = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "conversationId": "planner-style",
-                "transcriptPath": str(tp),
-                "executionNum": 0,
-                "terminationReason": "NO_TOOL_CALL",
-            },
-        )
-        self.assertEqual(ag_no_reply["decision"], "")
-
-        # Non-user-facing roles (e.g. researcher) are unaffected by Stop reply style checks
-        res_other = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "session_id": "researcher-style",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "### まとめ\n**調査**しましたか？",
-            },
-        )
-        self.assertEqual(res_other, {})
-
-    def test_optional_external_reply_style_checker_blocks_once_and_fails_open(self) -> None:
-        declare_role(self.repo, "urc", "concierge-ext")
-        checker = self.base / "ext_checker.py"
-        checker.write_text(
-            "import json, sys\n"
-            "text = sys.stdin.read()\n"
-            "if 'OVERLOAD' in text:\n"
-            "    print(json.dumps({'ok': False, 'reason': 'エンティティ過多です'}, ensure_ascii=False))\n"
-            "    raise SystemExit(1)\n"
-            "print(json.dumps({'ok': True}))\n",
-            encoding="utf-8",
-        )
         cfg_path = self.repo / "factory.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cfg["replyStyleChecker"] = [sys.executable, str(checker)]
+        cfg["replyStyleChecker"] = [sys.executable, "-c", "import sys; sys.exit(1)"]
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
-        blocked = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "session_id": "concierge-ext",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "OVERLOAD を含む通常文です。",
-            },
-        )
-        self.assertEqual(blocked["decision"], "block")
-        self.assertIn("エンティティ過多です", blocked["reason"])
+        for sid in ("concierge-style", "planner-style", "researcher-style"):
+            with self.subTest(vendor="claude", session=sid):
+                res = dispatch_hook(
+                    "Stop",
+                    {
+                        "cwd": str(self.repo),
+                        "session_id": sid,
+                        "hook_event_name": "Stop",
+                        "last_assistant_message": "### まとめ\n**完了**しました。いかがですか？",
+                    },
+                )
+                self.assertEqual(res, {})
 
-        passed = dispatch_hook(
+        ag_res = dispatch_hook(
             "Stop",
             {
                 "cwd": str(self.repo),
-                "session_id": "concierge-ext",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "簡潔な報告です。",
+                "conversationId": "planner-style",
+                "executionNum": 0,
+                "terminationReason": "NO_TOOL_CALL",
             },
         )
-        self.assertEqual(passed, {})
-
-        # Missing external binary fails open without blocking the conversation
-        cfg["replyStyleChecker"] = ["/nonexistent/reply-checker-bin"]
-        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        fail_open = dispatch_hook(
-            "Stop",
-            {
-                "cwd": str(self.repo),
-                "session_id": "concierge-ext",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "OVERLOAD でも欠損バイナリ時は素通しします。",
-            },
-        )
-        self.assertEqual(fail_open, {})
+        self.assertEqual(ag_res["decision"], "")
 
 
 class ContextGuardTests(_IsolatedFactoryRepoTestCase):
