@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import stat
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -169,6 +171,65 @@ class TaskLifecycleAndFinishTests(_IsolatedGitOpsTestCase):
         (wt / "ready.flag").write_text("ok\n", encoding="utf-8")
         passed = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-PM"]).stdout)
         self.assertEqual(passed["status"], "ready_for_merge")
+
+    def test_finish_serializes_concurrent_pre_merge_checks_without_blocking_repo_lock(self) -> None:
+        trace_file = self.base / "premerge-trace.log"
+        entered_flag = self.base / "premerge-entered.flag"
+        probe_script = self.base / "premerge_probe.py"
+        probe_script.write_text(
+            "import os, pathlib, sys, time\n"
+            "trace = pathlib.Path(sys.argv[1])\n"
+            "flag = pathlib.Path(sys.argv[2])\n"
+            "tag = pathlib.Path.cwd().name\n"
+            "with trace.open('a', encoding='utf-8') as f:\n"
+            "    f.write(f'enter:{tag}\\n')\n"
+            "    f.flush()\n"
+            "flag.write_text(tag, encoding='utf-8')\n"
+            "time.sleep(0.35)\n"
+            "with trace.open('a', encoding='utf-8') as f:\n"
+            "    f.write(f'exit:{tag}\\n')\n"
+            "    f.flush()\n",
+            encoding="utf-8",
+        )
+
+        cfg_path = self.repo / "factory.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["preMergeChecks"] = [f'{sys.executable} "{probe_script}" "{trace_file}" "{entered_flag}"']
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        t1 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-SER-1", "--title", "one"]).stdout)
+        t2 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-SER-2", "--title", "two"]).stdout)
+        (Path(t1["worktreePath"]) / "app.py").write_text("def add(a, b):\n    return a + b\n# one\n", encoding="utf-8")
+        (Path(t2["worktreePath"]) / "app.py").write_text("def add(a, b):\n    return a + b\n# two\n", encoding="utf-8")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(run_factory_git, ["finish", "--repo", str(self.repo), "--task", "T-SER-1"])
+            f2 = pool.submit(run_factory_git, ["finish", "--repo", str(self.repo), "--task", "T-SER-2"])
+
+            deadline = time.monotonic() + 5.0
+            while not entered_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(entered_flag.exists(), "first preMergeChecks did not start in time")
+
+            # While premerge.lock is held, repo_lock operations (e.g. `start`) must still proceed without deadlocking.
+            t3 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-SER-3", "--title", "three"]).stdout)
+            self.assertEqual(t3["status"], "open")
+
+            r1 = json.loads(f1.result().stdout)
+            r2 = json.loads(f2.result().stdout)
+
+        self.assertEqual(r1["status"], "ready_for_merge")
+        self.assertEqual(r2["status"], "ready_for_merge")
+
+        lines = trace_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 4, f"unexpected trace: {lines}")
+        self.assertTrue(lines[0].startswith("enter:"))
+        first_tag = lines[0].split(":", 1)[1]
+        self.assertEqual(lines[1], f"exit:{first_tag}", f"preMergeChecks overlapped: {lines}")
+        self.assertTrue(lines[2].startswith("enter:"))
+        second_tag = lines[2].split(":", 1)[1]
+        self.assertNotEqual(first_tag, second_tag)
+        self.assertEqual(lines[3], f"exit:{second_tag}", f"preMergeChecks overlapped: {lines}")
 
     def test_finish_refuses_detached_head_and_start_refuses_reusing_ready_task_id(self) -> None:
         t_det = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-DET", "--title", "det"]).stdout)

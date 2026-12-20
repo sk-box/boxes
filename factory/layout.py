@@ -90,9 +90,8 @@ def save_json(path: Path, data: Any) -> None:
 
 
 @contextmanager
-def repo_lock(main_repo: Path) -> Iterator[None]:
-    """Serialize repo-level state/git mutations across concurrent concierge / task-lead sessions."""
-    lock_path = state_file(main_repo, "git.lock")
+def _state_lock(main_repo: Path, name: str) -> Iterator[None]:
+    lock_path = state_file(main_repo, name)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -100,6 +99,20 @@ def repo_lock(main_repo: Path) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def repo_lock(main_repo: Path) -> Iterator[None]:
+    """Serialize repo-level state/git mutations across concurrent concierge / task-lead sessions."""
+    with _state_lock(main_repo, "git.lock"):
+        yield
+
+
+@contextmanager
+def premerge_lock(main_repo: Path) -> Iterator[None]:
+    """Serialize heavy preMergeChecks (shared test DB, builds) without blocking repo_lock."""
+    with _state_lock(main_repo, "premerge.lock"):
+        yield
 
 
 def is_within(child: str | Path, parent: str | Path) -> bool:

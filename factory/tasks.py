@@ -266,14 +266,20 @@ def finish_task(
     pre_merge_checks = [] if checks_override else [c for c in (task.get("preMergeChecks") or cfg.get("preMergeChecks") or []) if c not in checks]
 
     run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    for cmd, limit, label in [
-        *((c, 120, "Check") for c in checks),
-        *((c, 600, "Pre-merge check") for c in pre_merge_checks),
-    ]:
+
+    def _run_check(cmd: str, limit: int, label: str) -> None:
         res = subprocess.run(cmd, shell=True, cwd=str(wt_path), env=run_env, capture_output=True, text=True, timeout=limit)
         if res.returncode != 0:
             out = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-1000:]
             raise SystemExit(f"{label} failed (`{cmd}`):\n{out}")
+
+    for cmd in checks:
+        _run_check(cmd, 120, "Check")
+
+    if pre_merge_checks:
+        with layout.premerge_lock(repo):
+            for cmd in pre_merge_checks:
+                _run_check(cmd, 600, "Pre-merge check")
 
     _run(["git", "add", "-A"], cwd=wt_path)
     _run(["git", "reset", "-q", "HEAD", "--", *layout.FINISH_UNSTAGE_PATHS], cwd=wt_path, check=False)
