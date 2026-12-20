@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from factory import layout, sessions, tasks
+from factory import layout, preview, sessions, tasks
 
 DEFAULT_TIER = "deep"
 VENDOR_PRIORITY: tuple[str, ...] = ("claude", "codex", "antigravity")
@@ -320,6 +320,7 @@ def _prepare_spec(
     raw_spec: str,
     playbooks: list[str],
     discussion_context: Optional[str],
+    preview_section: Optional[str] = None,
 ) -> str:
     lines = raw_spec.strip().splitlines()
     # Validate any leading role token BEFORE inserting playbooks/headings so mismatches cannot slip through.
@@ -367,6 +368,9 @@ def _prepare_spec(
     if pb_blocks:
         prefix = "\n\n".join(pb_blocks)
         body = f"{prefix}\n\n{body}" if body else prefix
+
+    if preview_section:
+        body = preview.inject_or_replace_preview_section(body, preview_section)
 
     return f"{token}\n{body}\n" if body else f"{token}\n"
 
@@ -422,7 +426,8 @@ def launch_session(
     else:
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `--role {role}`.")
 
-    final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context)
+    preview_section = preview.format_launch_preview_section(task_rec)
+    final_spec = _prepare_spec(token, raw_spec, effective_playbooks, discussion_context, preview_section=preview_section)
     tier, prof = _resolve_profile(role, is_review, agent, model, effort, task_rec)
 
     if role == "task-lead":
@@ -525,6 +530,7 @@ def launch_session(
         "keepOpen": effective_keep_open,
         "specFile": str(out_spec),
         "command": cmd,
+        **({"preview": task_rec["preview"]} if isinstance(task_rec, dict) and isinstance(task_rec.get("preview"), dict) else {}),
     }
     if dry_run:
         info["spec"] = final_spec
@@ -591,7 +597,7 @@ def _release_worker(orca_bin: str, dispatch_id: str, cwd: Path) -> dict[str, Any
     return {"dispatchId": dispatch_id, "released": res.returncode == 0, "detail": detail}
 
 
-def _prepare_followup_spec(token: str, raw_spec: str) -> str:
+def _prepare_followup_spec(token: str, raw_spec: str, preview_section: Optional[str] = None) -> str:
     lines = raw_spec.strip().splitlines()
     first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
     if first_idx is None:
@@ -605,6 +611,8 @@ def _prepare_followup_spec(token: str, raw_spec: str) -> str:
     body = "\n".join(lines).strip()
     if not body:
         raise SystemExit("Follow-up spec body must not be empty.")
+    if preview_section:
+        body = preview.inject_or_replace_preview_section(body, preview_section)
     # Leading role token is a no-op on already-declared sessions and preserves RBAC if Orca falls back to a fresh session.
     return f"{token}\n{body}\n"
 
@@ -648,7 +656,8 @@ def followup_session(
         raise SystemExit(f"Provide `--spec-file` or `--spec` for `followup --role {role}`.")
 
     token = LAUNCH_ROLE_TO_TOKEN[role]
-    final_spec = _prepare_followup_spec(token, raw_spec)
+    preview_section = preview.format_launch_preview_section(task_rec)
+    final_spec = _prepare_followup_spec(token, raw_spec, preview_section=preview_section)
     role_label = {"task-lead": "タスクリード", "worker": "ワーカー", "reviewer": "レビュアー"}.get(role, role)
     effective_subject = (subject or "").strip() or f"追指示（{role_label}）：{task_rec.get('title') or task_id}"
 
@@ -678,6 +687,7 @@ def followup_session(
         "subject": effective_subject,
         "specFile": str(out_spec),
         "command": cmd,
+        **({"preview": task_rec["preview"]} if isinstance(task_rec, dict) and isinstance(task_rec.get("preview"), dict) else {}),
     }
     if dry_run:
         info["spec"] = final_spec

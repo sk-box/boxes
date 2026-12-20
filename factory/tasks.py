@@ -16,11 +16,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from factory import agents, layout
+from factory import agents, layout, preview
 from factory.policy.style import find_markdown_bold
 
 CLOSED_STATUSES = frozenset({"merged", "discarded"})
@@ -189,6 +190,8 @@ def start_task(
         if task_id in tasks and tasks[task_id].get("status") not in CLOSED_STATUSES:
             raise SystemExit(f"Task already active (`{tasks[task_id].get('status')}`): {task_id}")
 
+        preview_plan = preview.plan_task_preview(repo, task_id, cfg, tasks)
+
         prefix = str(cfg.get("branchPrefix", "factory/"))
         base = base_branch or cfg.get("defaultBranch") or "HEAD"
         br = branch or f"{prefix}{task_id}-{_slug(title)}"
@@ -230,8 +233,24 @@ def start_task(
             "checks": task_checks,
             "startedAt": _now(),
         }
-        tasks[task_id] = rec
-        save_tasks(repo, tasks)
+        try:
+            preview_rec, preview_warning = preview.activate_task_preview(repo, task_id, wt_path, preview_plan)
+            if preview_rec is not None:
+                rec["preview"] = preview_rec
+            tasks[task_id] = rec
+            save_tasks(repo, tasks)
+        except BaseException:
+            if isinstance(rec.get("preview"), dict):
+                try:
+                    preview.teardown_task_preview(repo, cfg, rec)
+                except Exception:
+                    pass
+            _remove_worktree(repo, rec)
+            if br and br != base and br not in set(cfg.get("protectedBranches") or []):
+                _run(["git", "branch", "-D", br], cwd=repo, check=False)
+            raise
+        if preview_warning:
+            sys.stderr.write(f"[preview] {preview_warning}\n")
 
     # Display-only launch hint (not persisted in tasks.json)
     return {
@@ -699,11 +718,25 @@ def _close_task_locked(
                 branch_deleted = _run(["git", "branch", "-d", branch], cwd=repo, check=False).returncode == 0
             docs_cleaned = layout.cleanup_task_docs(repo, task_id, cfg)
 
+        preview_env_removed = preview.remove_preview_env(wt_path, task.get("preview"))
+        preview_cleanup = preview.teardown_task_preview(repo, cfg, task)
+        if preview_cleanup is not None and preview_env_removed:
+            preview_cleanup["envRemoved"] = True
+        if preview_cleanup and preview_cleanup.get("warning"):
+            sys.stderr.write(f"[preview] {preview_cleanup['warning']}\n")
+
         task["status"] = "merged"
         task["mergedInto"] = target
         task["mergedAt"] = _now()
         save_tasks(repo, tasks)
-        return 0, {**task, "outcome": outcome, "worktreeRemoved": worktree_removed, "branchDeleted": branch_deleted, "docsCleaned": docs_cleaned}
+        return 0, {
+            **task,
+            "outcome": outcome,
+            "worktreeRemoved": worktree_removed,
+            "branchDeleted": branch_deleted,
+            "docsCleaned": docs_cleaned,
+            **({"previewCleanup": preview_cleanup} if preview_cleanup is not None else {}),
+        }
 
     # `merged-pr` or `discarded`: verify nothing is unexpectedly lost BEFORE touching worktree/branch
     check_base = target
@@ -735,6 +768,12 @@ def _close_task_locked(
             branch_deleted = True
 
     docs_cleaned = layout.cleanup_task_docs(repo, task_id, cfg)
+    preview_env_removed = preview.remove_preview_env(wt_path, task.get("preview"))
+    preview_cleanup = preview.teardown_task_preview(repo, cfg, task)
+    if preview_cleanup is not None and preview_env_removed:
+        preview_cleanup["envRemoved"] = True
+    if preview_cleanup and preview_cleanup.get("warning"):
+        sys.stderr.write(f"[preview] {preview_cleanup['warning']}\n")
 
     task["status"] = "discarded" if outcome == "discarded" else "merged"
     if outcome == "merged-pr":
@@ -755,6 +794,7 @@ def _close_task_locked(
         "branchDeleted": branch_deleted,
         "branchDeleteReason": safe_reason or "forced on request",
         "docsCleaned": docs_cleaned,
+        **({"previewCleanup": preview_cleanup} if preview_cleanup is not None else {}),
         **({"targetSynced": target_synced} if outcome == "merged-pr" else {}),
         **({"discarded": would_lose} if would_lose else {}),
     }
@@ -1046,3 +1086,72 @@ def prune_sandboxes(repo: Path) -> dict[str, Any]:
     removed = [remove_sandbox(repo, name) for name in names]
     _run(["git", "worktree", "prune"], cwd=repo, check=False)
     return {"repo": str(repo), "removed": removed, "count": len(removed)}
+
+
+def sync_previews(repo: Path) -> dict[str, Any]:
+    """Idempotently resync Caddy routes for all active tasks in `repo` under `repo_lock`."""
+    repo = repo.resolve()
+    with layout.repo_lock(repo):
+        cfg = layout.load_config(repo)
+        tasks = load_tasks(repo)
+        result = preview.sync_repo_previews(repo, cfg, tasks, save_checkpoint=lambda t: save_tasks(repo, t))
+        if result.get("enabled"):
+            save_tasks(repo, tasks)
+        if result.get("warning"):
+            sys.stderr.write(f"[preview] {result['warning']}\n")
+        return result
+
+
+def get_task_preview_url(repo: Path, task_id: str, service: Optional[str] = None) -> dict[str, Any]:
+    """Return allocated Preview URLs for an active `task_id` (optionally filtered to one `service`)."""
+    repo = repo.resolve()
+    task = load_tasks(repo).get(task_id)
+    if not task:
+        raise SystemExit(f"Unknown task: {task_id}")
+    if task.get("status") in CLOSED_STATUSES:
+        raise SystemExit(f"Task `{task_id}` is already `{task.get('status')}`; its preview ports have been released.")
+    prev = task.get("preview")
+    if not isinstance(prev, dict) or not isinstance(prev.get("services"), dict):
+        raise SystemExit(f"Task `{task_id}` has no preview configuration recorded.")
+    svcs = prev["services"]
+    urls = {name: svc.get("url") for name, svc in svcs.items() if isinstance(svc, dict)}
+    if service:
+        svc_rec = svcs.get(service)
+        if not isinstance(svc_rec, dict):
+            raise SystemExit(f"Unknown preview service `{service}` for task `{task_id}` (available: {', '.join(svcs)}).")
+        selected_url = svc_rec.get("url")
+        selected_fallback = svc_rec.get("fallbackUrl")
+    else:
+        selected_url = prev.get("url")
+        selected_fallback = prev.get("fallbackUrl")
+    return {
+        "taskId": task_id,
+        "service": service,
+        "url": selected_url,
+        "fallbackUrl": selected_fallback,
+        "urls": urls,
+        "ports": prev.get("ports", {}),
+        "proxyStatus": prev.get("proxyStatus"),
+        "envFile": prev.get("envFile"),
+    }
+
+
+def get_task_preview_env(repo: Path, task_id: str) -> dict[str, Any]:
+    """Return allocated preview environment variables and dotenv representation for an active `task_id`."""
+    repo = repo.resolve()
+    task = load_tasks(repo).get(task_id)
+    if not task:
+        raise SystemExit(f"Unknown task: {task_id}")
+    if task.get("status") in CLOSED_STATUSES:
+        raise SystemExit(f"Task `{task_id}` is already `{task.get('status')}`; its preview ports have been released.")
+    prev = task.get("preview")
+    if not isinstance(prev, dict):
+        raise SystemExit(f"Task `{task_id}` has no preview configuration recorded.")
+    env_map = preview.build_preview_env_map(task_id, prev)
+    return {
+        "taskId": task_id,
+        "envFile": prev.get("envFile"),
+        "proxyStatus": prev.get("proxyStatus"),
+        "env": env_map,
+        "dotenv": preview.format_dotenv(task_id, env_map),
+    }

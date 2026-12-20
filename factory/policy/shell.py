@@ -96,12 +96,12 @@ ORCA_TASK_UPDATE_NOTE_VAL_FLAGS = frozenset(
 )
 ORCA_TASK_UPDATE_NOTE_BOOL_FLAGS = frozenset({"--json", "--full", "--help"})
 
-FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "sandbox list"})
+FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "sandbox list", "preview url", "preview env"})
 FGIT_ORCH_SUBCMDS = frozenset({"launch", "followup", "close-session"})
 FGIT_TASK_LEAD_WRITE_SUBCMDS = frozenset(
-    {"start", "finish", "push", "rebase", "pr create", "pr edit", "sandbox create", "sandbox rm", "sandbox prune"}
+    {"start", "finish", "push", "rebase", "pr create", "pr edit", "sandbox create", "sandbox rm", "sandbox prune", "preview sync"}
 )
-FGIT_CONCIERGE_WRITE_SUBCMDS = frozenset({"init", "close", "sandbox create", "sandbox rm", "sandbox prune"})
+FGIT_CONCIERGE_WRITE_SUBCMDS = frozenset({"init", "close", "sandbox create", "sandbox rm", "sandbox prune", "preview sync"})
 FGIT_GIT_WRITE_SUBCMDS = FGIT_TASK_LEAD_WRITE_SUBCMDS | FGIT_CONCIERGE_WRITE_SUBCMDS
 
 SUBSHELL_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
@@ -462,7 +462,7 @@ def _factory_git_subcmd(toks: list[str]) -> Optional[str]:
     if idx is None:
         return None
     sub = toks[idx] if len(toks) > idx else ""
-    if sub in ("sandbox", "pr") and len(toks) > idx + 1:
+    if sub in ("sandbox", "pr", "preview") and len(toks) > idx + 1:
         return f"{sub} {toks[idx + 1]}"
     return sub
 

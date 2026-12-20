@@ -78,6 +78,26 @@ Issue #42 を進めて。設計から実装・別ベンダーレビュー・PR �
 
 詳しい工程遷移は [blueprint.yaml](./blueprint.yaml)、領域別の手順書は [playbooks/](./playbooks)、共通規約は [conventions/reply.md](./conventions/reply.md)、参考資料は [references/](./references) に定義しています。
 
+## Preview 連携（自動ポート採番＋Caddy 動的プロキシ）
+
+複数 worktree を並行稼働させるときにポート衝突や `localhost` 上の Cookie 混在を防ぐため、`factory.json` に任意の `preview` 設定を追加できます（未設定のリポジトリでは無効のまま従来どおり動作します）。
+
+```json
+{
+  "preview": {
+    "domain": "myapp.localhost",
+    "services": {
+      "web": { "env": "PORT", "portRange": [3100, 3199] }
+    }
+  }
+}
+```
+
+- `factory-git start` 時に空きポートを自動採番して `.factory/tasks.json` と worktree 内 `.factory/preview.env` へ記録し、ホスト常駐の共有 Caddy Admin API（既定 `http://127.0.0.1:2019`）へ `<task>.<domain>` のルートを登録します。
+- `factory-git launch` でタスク付きセッションを起動すると、割り当て済みポート・Preview URL・`.factory/preview.env` パスが自動で引き継がれます。
+- `factory-git close` 時にルートを削除し、Caddy 再起動後も `factory-git preview sync --repo <repo>` で稼働中タスク分のルートを冪等に再同期できます（確認用コマンド：`factory-git preview url` / `factory-git preview env`）。
+- Caddy 未起動時は既定で警告を出して `http://127.0.0.1:<port>` へ自動フォールバックします（`requireProxy: true` 指定時のみエラーで停止）。
+
 ## テスト
 
 ```bash

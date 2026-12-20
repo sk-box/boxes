@@ -175,7 +175,15 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
 
     # 4. `.factory/` is reserved for factory state files (except `.factory/project-rule.md` and `.factory/handover.md`
     #    for `concierge`, and isolated worktree `.factory/design/` artifacts for `designer`)
-    for root in {ctx.worktree_root, ctx.main_repo, *ctx.sandbox_roots}:
+    protected_roots: set[Path] = {ctx.worktree_root, ctx.main_repo, ctx.allowed_root, *ctx.sandbox_roots}
+    target_wt, target_main = layout.resolve_repo(os.path.dirname(resolved))
+    if target_wt and target_main and (
+        os.path.realpath(str(target_main)) == os.path.realpath(str(ctx.main_repo))
+        or layout.config_path(target_main).is_file()
+    ):
+        protected_roots.add(target_wt)
+        protected_roots.add(target_main)
+    for root in protected_roots:
         fdir = os.path.realpath(os.path.join(str(root), ".factory"))
         if layout.is_within(resolved, fdir):
             if role == "concierge" and resolved in {

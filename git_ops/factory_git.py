@@ -3,6 +3,7 @@
 
 Commands:
 - init, start, finish, push, rebase, pr create|edit, close, status : deterministic repo & task lifecycle (`factory.tasks`)
+- preview sync|url|env                                             : per-task port allocation & Caddy dynamic routing (`factory.preview`)
 - sandbox create|list|rm|prune                                     : disposable verification sandbox worktrees (`factory.tasks`)
 - launch, followup, quota                                          : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
 - close-session                                                    : close a kept-open Orca session tab
@@ -160,6 +161,29 @@ def cmd_sandbox_rm(args: argparse.Namespace) -> int:
 
 def cmd_sandbox_prune(args: argparse.Namespace) -> int:
     _dump(tasks.prune_sandboxes(Path(args.repo)))
+    return 0
+
+
+def cmd_preview_sync(args: argparse.Namespace) -> int:
+    _dump(tasks.sync_previews(Path(args.repo)))
+    return 0
+
+
+def cmd_preview_url(args: argparse.Namespace) -> int:
+    res = tasks.get_task_preview_url(Path(args.repo), task_id=args.task, service=args.service)
+    if args.raw:
+        print(res.get("url") or "")
+    else:
+        _dump(res)
+    return 0
+
+
+def cmd_preview_env(args: argparse.Namespace) -> int:
+    res = tasks.get_task_preview_env(Path(args.repo), task_id=args.task)
+    if args.dotenv:
+        sys.stdout.write(str(res.get("dotenv") or ""))
+    else:
+        _dump(res)
     return 0
 
 
@@ -354,6 +378,26 @@ def main() -> int:
     p_sb_prune = sb_sub.add_parser("prune", help="Remove all registered sandbox worktrees")
     p_sb_prune.add_argument("--repo", required=True)
     p_sb_prune.set_defaults(func=cmd_sandbox_prune)
+
+    p_pv = sub.add_parser("preview", help="Manage per-task preview ports and Caddy dynamic routes")
+    pv_sub = p_pv.add_subparsers(dest="preview_command", required=True)
+
+    p_pv_sync = pv_sub.add_parser("sync", help="Idempotently resync active task routes with the host Caddy Admin API")
+    p_pv_sync.add_argument("--repo", required=True)
+    p_pv_sync.set_defaults(func=cmd_preview_sync)
+
+    p_pv_url = pv_sub.add_parser("url", help="Show allocated Preview URL(s) for a task")
+    p_pv_url.add_argument("--repo", required=True)
+    p_pv_url.add_argument("--task", required=True)
+    p_pv_url.add_argument("--service", default=None)
+    p_pv_url.add_argument("--raw", action="store_true", help="Print only the selected URL string")
+    p_pv_url.set_defaults(func=cmd_preview_url)
+
+    p_pv_env = pv_sub.add_parser("env", help="Show allocated preview environment variables for a task")
+    p_pv_env.add_argument("--repo", required=True)
+    p_pv_env.add_argument("--task", required=True)
+    p_pv_env.add_argument("--dotenv", action="store_true", help="Print in .env KEY=VALUE format")
+    p_pv_env.set_defaults(func=cmd_preview_env)
 
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
     p_la.add_argument("--repo", required=True)

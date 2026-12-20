@@ -358,6 +358,25 @@ class DesignerIsolationTests(_SharedPolicyRepoMixin):
         tmp_verdict = policy.decide_pre_tool_use(write_tool_event(ctx.tmp_dir / "research-notes.md"), ctx)
         self.assertTrue(tmp_verdict.allow, tmp_verdict.reason)
 
+    def test_preview_env_in_isolated_worktree_cannot_be_written_by_concierge_or_workers(self) -> None:
+        preview_env = self.wt1 / ".factory" / "preview.env"
+        # Concierge operating from main repo must not edit an isolated worktree's `.factory/preview.env`
+        concierge_ctx = make_policy_context("concierge", self.repo, worktree_root=self.repo, cwd=self.repo)
+        c_verdict = policy.decide_pre_tool_use(write_tool_event(preview_env), concierge_ctx)
+        self.assertFalse(c_verdict.allow)
+        self.assertEqual(c_verdict.code, "RBAC")
+
+        # Worker whose cwd is main repo (or another worktree) while assigned to wt1 must still be blocked from `.factory/preview.env`
+        worker_main_cwd = make_policy_context("worker", self.repo, worktree_root=self.repo, allowed_root=self.wt1, cwd=self.repo)
+        w1_verdict = policy.decide_pre_tool_use(write_tool_event(preview_env), worker_main_cwd)
+        self.assertFalse(w1_verdict.allow)
+        self.assertEqual(w1_verdict.code, "RBAC")
+
+        worker_other_wt = make_policy_context("worker", self.repo, worktree_root=self.wt2, allowed_root=self.wt2, cwd=self.wt2)
+        w2_verdict = policy.decide_pre_tool_use(write_tool_event(preview_env), worker_other_wt)
+        self.assertFalse(w2_verdict.allow)
+        self.assertEqual(w2_verdict.code, "RBAC")
+
 
 if __name__ == "__main__":
     unittest.main()
