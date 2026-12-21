@@ -54,6 +54,8 @@ FINISH_UNSTAGE_PATHS: tuple[str, ...] = (
 REPO_RULES = "project-rule.md"
 HANDOVER_FILE = "handover.md"
 DEFAULT_WORK_DIR = ".factory/work"
+AUTONOMY_MODES = frozenset({"standard", "auto"})
+DEFAULT_AUTONOMY = "standard"
 WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md", "research.md"})
 WORKTREE_DESIGN_DIR = ".factory/design"
 WORKTREE_DESIGN_FILES = frozenset({"design.html", "design.md"})
@@ -208,6 +210,25 @@ def load_config(main_repo: Optional[Path]) -> dict[str, Any]:
     if not main_repo:
         return {}
     return load_dict(config_path(main_repo))
+
+
+def autonomy_mode(cfg: Optional[dict[str, Any]] = None) -> str:
+    """Return effective autonomy mode (`standard` | `auto`), failing closed to `standard`."""
+    if not isinstance(cfg, dict):
+        return DEFAULT_AUTONOMY
+    raw = cfg.get("autonomy")
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return "auto"
+    return DEFAULT_AUTONOMY
+
+
+def normalize_autonomy(raw: Optional[str]) -> str:
+    if raw is None:
+        return DEFAULT_AUTONOMY
+    val = str(raw).strip().lower()
+    if val not in AUTONOMY_MODES:
+        raise SystemExit(f"Unsupported autonomy mode: {raw} (expected one of: {', '.join(sorted(AUTONOMY_MODES))})")
+    return val
 
 
 def state_file(main_repo: Path, name: str) -> Path:

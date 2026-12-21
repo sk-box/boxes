@@ -414,6 +414,7 @@ def launch_session(
         raise SystemExit(f"Unsupported launch role: {role}")
 
     repo = repo.resolve()
+    autonomy = layout.autonomy_mode(layout.load_config(repo))
     token = LAUNCH_ROLE_TO_TOKEN[role]
     effective_playbooks = _resolve_playbooks(role, playbooks)
     is_review = role == "reviewer" or "dev/review" in effective_playbooks
@@ -458,7 +459,7 @@ def launch_session(
     elif role == "designer":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "デザイン"))
         effective_title = base_title if base_title.startswith(("デザイン：", "デザイン:")) else f"デザイン：{base_title}"
-        effective_keep_open = True
+        effective_keep_open = keep_open if autonomy == "auto" else True
     elif is_discussion:
         base_title = title or "議論"
         effective_title = base_title if base_title.startswith(("議論：", "議論:")) else f"議論：{base_title}"

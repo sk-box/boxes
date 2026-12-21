@@ -846,6 +846,34 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         lead_spec = launch._prepare_spec("urt", "Task body", ["ops/task-lead"], None)
         self.assertIn(f"{engine_root}/bin/factory-git", lead_spec)
 
+    def test_designer_launch_disables_default_keep_open_in_autonomy_auto_unless_requested(self) -> None:
+        run_factory_git(["start", "--repo", str(self.repo), "--task", "T-DES", "--title", "Auto UI"])
+        cfg = layout.load_config(self.repo)
+        cfg["autonomy"] = "auto"
+        layout.save_json(layout.config_path(self.repo), cfg)
+
+        with clean_factory_env():
+            auto_default = launch.launch_session(
+                self.repo,
+                role="designer",
+                task_id="T-DES",
+                spec_text="画面設計",
+                dry_run=True,
+            )
+            auto_keep = launch.launch_session(
+                self.repo,
+                role="designer",
+                task_id="T-DES",
+                spec_text="画面設計",
+                keep_open=True,
+                dry_run=True,
+            )
+
+        self.assertFalse(auto_default["keepOpen"])
+        self.assertNotIn("--keep-open", auto_default["command"])
+        self.assertTrue(auto_keep["keepOpen"])
+        self.assertIn("--keep-open", auto_keep["command"])
+
 
 if __name__ == "__main__":
     unittest.main()

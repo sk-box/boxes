@@ -532,5 +532,137 @@ class RoleGuideTemplateExpansionTests(_IsolatedFactoryRepoTestCase):
                 self.assertNotIn("/Users/", text, f"hardcoded home path in {md}")
 
 
+class AutonomyModeAndGuardParityTests(_IsolatedFactoryRepoTestCase):
+    """`autonomy: "auto"` injects mode & SSOT hard gates without weakening any deterministic Hook guard."""
+
+    def test_autonomy_defaults_to_standard_and_invalid_values_fail_closed(self) -> None:
+        self.assertEqual(layout.autonomy_mode({}), "standard")
+        self.assertEqual(layout.autonomy_mode({"autonomy": "standard"}), "standard")
+        self.assertEqual(layout.autonomy_mode({"autonomy": "auto"}), "auto")
+        self.assertEqual(layout.autonomy_mode({"autonomy": "AUTO"}), "auto")
+        self.assertEqual(layout.autonomy_mode({"autonomy": "full"}), "standard")
+        self.assertEqual(layout.autonomy_mode({"autonomy": True}), "standard")
+
+        for bad_val in (None, "standard", "full"):
+            cfg = layout.load_config(self.repo)
+            if bad_val is None:
+                cfg.pop("autonomy", None)
+            else:
+                cfg["autonomy"] = bad_val
+            layout.save_json(layout.config_path(self.repo), cfg)
+
+            for role in ("concierge", "task-lead", "designer"):
+                guide = sessions.build_role_guide(self.repo, role)
+                self.assertNotIn("## 自律モード（`factory.json`: `autonomy: auto`）", guide)
+
+    def test_autonomy_auto_injects_mode_and_ssot_hard_gates_across_roles(self) -> None:
+        cfg = layout.load_config(self.repo)
+        cfg["autonomy"] = "auto"
+        cfg["protectedBranches"] = ["main"]
+        layout.save_json(layout.config_path(self.repo), cfg)
+
+        hard_gates = sessions._blueprint_hard_gates()
+        self.assertGreaterEqual(len(hard_gates), 6)
+
+        concierge_ctx = declare_role(self.repo, "urc", "auto-concierge")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("autonomy: auto", concierge_ctx)
+        self.assertIn("実状態スナップショット（自動取得）", concierge_ctx)
+        self.assertIn("保護ブランチ：`main`", concierge_ctx)
+        self.assertIn("`goal_confirm`", concierge_ctx)
+        # Must stay within Claude Code's 2KB additionalContext preview window so it is never hidden behind <persisted-output>.
+        preview_2kb = concierge_ctx.encode("utf-8")[:2048].decode("utf-8", errors="ignore")
+        self.assertIn("## 自律モード（`factory.json`: `autonomy: auto`）", preview_2kb)
+        self.assertIn("`goal_confirm`", preview_2kb)
+        self.assertIn("goal-<主題>.html", preview_2kb)
+        for gate in hard_gates:
+            self.assertIn(gate, preview_2kb)
+
+        lead_ctx = declare_role(self.repo, "urt", "auto-lead")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("autonomy: auto", lead_ctx)
+        self.assertIn("`lofi_confirm`・`hifi_confirm`", lead_ctx)
+
+        with clean_factory_env():
+            t = tasks.start_task(self.repo, task_id="T-AUT", title="Auto Design")
+        wt = Path(t["worktreePath"])
+        designer_ctx = declare_role(wt, "urd", "auto-designer")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("autonomy: auto", designer_ctx)
+        self.assertIn("Step 1（Lo-Fi）で待機せず", designer_ctx)
+        self.assertIn("課金・従量課金 API", designer_ctx)
+
+        worker_ctx = declare_role(wt, "urw", "auto-worker")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("autonomy: auto", worker_ctx)
+        self.assertIn("ハードゲート", worker_ctx)
+
+    def test_autonomy_auto_never_weakens_safety_protected_branches_or_rbac_hooks(self) -> None:
+        cfg = layout.load_config(self.repo)
+        cfg["autonomy"] = "auto"
+        cfg["protectedBranches"] = ["main"]
+        layout.save_json(layout.config_path(self.repo), cfg)
+
+        with clean_factory_env():
+            t = tasks.start_task(self.repo, task_id="T-SAFE", title="Guard Parity")
+        wt = Path(t["worktreePath"])
+        (wt / "feature.py").write_text("X = 1\n", encoding="utf-8")
+        with clean_factory_env():
+            tasks.finish_task(self.repo, task_id="T-SAFE")
+
+        declare_role(self.repo, "urc", "auto-c")
+        declare_role(self.repo, "urt", "auto-t")
+        declare_role(wt, "urw", "auto-w")
+        declare_role(wt, "urd", "auto-d")
+        declare_role(wt, "urr", "auto-r")
+
+        def pre_tool(cwd: Path, sid: str, tool_name: str, tool_input: dict[str, str]) -> dict[str, object]:
+            return dispatch_hook(
+                "PreToolUse",
+                {
+                    "cwd": str(cwd),
+                    "session_id": sid,
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": tool_name,
+                    "tool_input": tool_input,
+                },
+            )
+
+        denied_cases = [
+            # SAFETY & protectedBranches
+            (self.repo, "auto-c", "Bash", {"command": "rm -rf /"}),
+            (self.repo, "auto-c", "Bash", {"command": f"git -C {self.repo} reset --hard HEAD"}),
+            (self.repo, "auto-c", "Bash", {"command": "git push origin main"}),
+            (self.repo, "auto-t", "Bash", {"command": "git push --force origin feat"}),
+            # Concierge RBAC
+            (self.repo, "auto-c", "Write", {"file_path": str(self.repo / "app.py")}),
+            (
+                self.repo,
+                "auto-c",
+                "Bash",
+                {"command": f'{layout.GIT_BIN} launch --repo "{self.repo}" --role worker --task T-SAFE --spec "x"'},
+            ),
+            # Task-lead RBAC
+            (self.repo, "auto-t", "Write", {"file_path": str(self.repo / "app.py")}),
+            (
+                self.repo,
+                "auto-t",
+                "Bash",
+                {"command": f'{layout.GIT_BIN} close --repo "{self.repo}" --task T-SAFE --outcome merged-local'},
+            ),
+            (self.repo, "auto-t", "Bash", {"command": "gh pr merge 1 --squash"}),
+            # Worker / Designer / Reviewer RBAC
+            (wt, "auto-w", "Bash", {"command": "git commit -m direct"}),
+            (wt, "auto-w", "Write", {"file_path": str(self.repo / "app.py")}),
+            (wt, "auto-d", "Write", {"file_path": str(wt / "app.py")}),
+            (wt, "auto-r", "Edit", {"file_path": str(wt / "app.py")}),
+        ]
+        for cwd, sid, tool_name, tool_input in denied_cases:
+            with self.subTest(sid=sid, tool_name=tool_name, tool_input=tool_input):
+                res = pre_tool(cwd, sid, tool_name, tool_input)
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", res)
+
+        # Protected branch merge via `factory-git close --outcome merged-local` stays blocked under autonomy: auto
+        with self.assertRaises(SystemExit) as protected_merge:
+            tasks.close_task(self.repo, task_id="T-SAFE", outcome="merged-local", into="main")
+        self.assertIn("protected branch", str(protected_merge.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -56,6 +56,24 @@ class InitAndCleanlinessTests(_IsolatedGitOpsTestCase):
         for ephemeral in ("nextStep", "reviewNextStep", "specFirstLine", "quota", "cleanedUp", "workCleanedUp"):
             self.assertNotIn(ephemeral, stored)
 
+    def test_init_autonomy_option_defaults_to_standard_and_persists_auto_when_opted_in(self) -> None:
+        default_status = json.loads(run_factory_git(["status", "--repo", str(self.repo)]).stdout)
+        self.assertEqual(default_status["autonomy"], "standard")
+        self.assertNotIn("autonomy", default_status["config"])
+
+        auto_repo = init_git_repo(self.base / f"auto-{self.base.name}", files={"README.md": "# poc\n"})
+        self.addCleanup(cleanup_factory_tmp, auto_repo)
+        init_out = json.loads(run_factory_git(["init", str(auto_repo), "--autonomy", "auto"]).stdout)
+        self.assertEqual(init_out["autonomy"], "auto")
+
+        auto_status = json.loads(run_factory_git(["status", "--repo", str(auto_repo)]).stdout)
+        self.assertEqual(auto_status["autonomy"], "auto")
+        self.assertEqual(auto_status["config"].get("autonomy"), "auto")
+
+        bad_repo = init_git_repo(self.base / f"bad-{self.base.name}", files={"README.md": "# bad\n"})
+        bad_res = run_factory_git(["init", str(bad_repo), "--autonomy", "yolo"], check=False)
+        self.assertNotEqual(bad_res.returncode, 0)
+
 
 class TaskLifecycleAndFinishTests(_IsolatedGitOpsTestCase):
     """`start`, `finish`, and `close --outcome merged-local` enforce branch policy, checks, and wiring exclusions."""

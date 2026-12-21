@@ -37,6 +37,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             protected_branches=args.protected_branch,
             checks=args.check,
             work_dir=args.work_dir,
+            autonomy=args.autonomy,
         )
     )
     return 0
@@ -228,11 +229,13 @@ def cmd_followup(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
+    cfg = layout.load_config(repo)
     _dump(
         {
             "repo": str(repo),
-            "config": layout.load_config(repo),
-            "docsDir": str(layout.docs_dir(repo)),
+            "autonomy": layout.autonomy_mode(cfg),
+            "config": cfg,
+            "docsDir": str(layout.docs_dir(repo, cfg)),
             "tasks": list(tasks.load_tasks(repo).values()),
         }
     )
@@ -289,6 +292,7 @@ def main() -> int:
     p_init.add_argument("--protected-branch", action="append", default=[])
     p_init.add_argument("--check", action="append", default=[])
     p_init.add_argument("--work-dir", default=None, help="Document folder relative to repo or absolute (default: .factory/work)")
+    p_init.add_argument("--autonomy", choices=tuple(sorted(layout.AUTONOMY_MODES)), default=None, help="Autonomy mode (`standard` default or `auto`)")
     p_init.set_defaults(func=cmd_init)
 
     p_start = sub.add_parser("start", help="Create isolated worktree for a task")

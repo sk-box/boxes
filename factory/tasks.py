@@ -143,11 +143,13 @@ def init_repo(
     protected_branches: Optional[list[str]] = None,
     checks: Optional[list[str]] = None,
     work_dir: Optional[str] = None,
+    autonomy: Optional[str] = None,
 ) -> dict[str, Any]:
     repo = repo.resolve()
     if not (repo / ".git").exists():
         raise SystemExit(f"Not a git repository: {repo}")
 
+    resolved_autonomy = layout.normalize_autonomy(autonomy) if autonomy is not None else None
     cfg_path = layout.config_path(repo)
     if not cfg_path.exists():
         cfg: dict[str, Any] = {
@@ -158,15 +160,19 @@ def init_repo(
         }
         if work_dir:
             cfg["workDir"] = work_dir
+        if resolved_autonomy is not None:
+            cfg["autonomy"] = resolved_autonomy
         layout.save_json(cfg_path, cfg)
 
     agents.wire_hooks(repo)
     layout.exclude_wiring(repo)
 
+    effective_cfg = layout.load_config(repo)
     return {
         "status": "initialized",
         "repo": str(repo),
         "config": str(cfg_path),
+        "autonomy": layout.autonomy_mode(effective_cfg),
         "docsDir": str(layout.docs_dir(repo)),
         "codexTrust": agents.trust_codex_hooks(repo),
     }

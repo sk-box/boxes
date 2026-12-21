@@ -287,8 +287,78 @@ def parse_role_token(text: str) -> Optional[str]:
     return None
 
 
+def _blueprint_hard_gates() -> list[str]:
+    """Read `blueprint.autonomy.hard_gates` from `blueprint.yaml` (SSOT) without external YAML deps."""
+    bp = layout.ENGINE_ROOT / "blueprint.yaml"
+    if not bp.is_file():
+        return []
+    try:
+        lines = bp.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+    items: list[str] = []
+    in_section = False
+    section_indent = -1
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not in_section:
+            if stripped == "hard_gates:":
+                in_section = True
+                section_indent = indent
+            continue
+        if indent <= section_indent:
+            break
+        if stripped.startswith("- "):
+            items.append(stripped[2:].strip())
+    return items
+
+
+def _format_autonomy_guide(role: str, cfg: dict[str, Any]) -> str:
+    if layout.autonomy_mode(cfg) != "auto":
+        return ""
+    if role == "concierge":
+        role_hint = (
+            "新規テーマの初回は依頼が具体的でも必ず 1 回、ゴール・完了条件・禁止事項を提示して合意を取る（`goal_confirm`、着手・`task-lead` 起動はまだ行わない）。"
+            "画面・UI を伴うテーマや 0→1 プロダクトは `/tmp/factory/<repo>/goal-<主題>.html`（ゴール・完了条件・禁止事項＋主要画面イメージ／導線の単一 HTML）を作ってブラウザで開いて確認し、合意後 `task-lead` へ一次資料として渡す（画面のない純粋な CLI・API はテキスト可）。"
+            "合意後はソフトゲート自動通過・非保護タスク自動統合（`merged-local` / 非公開 PR は `gh pr merge` + `merged-pr`）・`decisions/<主題>.md` 記録・完了時一括報告を行う。"
+        )
+    elif role == "task-lead":
+        role_hint = (
+            "`lofi_confirm`・`hifi_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、"
+            "自律判断した要点を `worker_done` に含めて `concierge` へ返す（詳細は `blueprint.yaml`）。"
+        )
+    elif role == "designer":
+        role_hint = (
+            "Step 1（Lo-Fi）で待機せず最も素直な 1 案の選定理由を `design.md` に記録し、"
+            "同じセッション内で Step 2（Hi-Fi）・ブラウザー目視確認・自己点検まで完了して報告する。"
+        )
+    else:
+        role_hint = (
+            "可逆な小判断はゴールと一次根拠に照らして最も素直な 1 案を自律選択し、選定理由を成果物へ簡潔に残す。"
+        )
+
+    lines = [
+        "## 自律モード（`factory.json`: `autonomy: auto`）",
+        f"- 必須ルール（`{role}`）：{role_hint}",
+    ]
+    protected = [str(b).strip() for b in (cfg.get("protectedBranches") or []) if str(b).strip()]
+    if protected:
+        lines.append(f"- 保護ブランチ：{', '.join(f'`{b}`' for b in protected)}（直接 push・自動マージ禁止）")
+    hard_gates = _blueprint_hard_gates()
+    if hard_gates:
+        lines.append("- ハードゲート（`autonomy: auto` でも必ず停止してユーザー承認を得る）：")
+        for g in hard_gates:
+            lines.append(f"  - {g}")
+    return "\n".join(lines)
+
+
 def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] = None) -> str:
     """Compose shared role guide + reply principles + repo-specific rules + folder guidance."""
+    effective_cfg = cfg if cfg is not None else layout.load_config(main_repo)
     parts: list[str] = []
     shared_guide = layout.ENGINE_ROOT / "roles" / f"{role}.md"
     if shared_guide.is_file():
@@ -298,6 +368,14 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
                 parts.append(txt)
         except OSError:
             pass
+
+    if not parts:
+        return ""
+
+    # Put active autonomy policy at the very front so it stays inside Claude Code's 2KB preview window.
+    autonomy_guide = _format_autonomy_guide(role, effective_cfg)
+    if autonomy_guide:
+        parts.insert(0, autonomy_guide)
 
     if parts and role == "concierge":
         concierge_pb = layout.ENGINE_ROOT / "playbooks" / "ops" / "concierge.md"
@@ -340,7 +418,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     if not parts:
         return ""
 
-    wdir = layout.docs_dir(main_repo, cfg)
+    wdir = layout.docs_dir(main_repo, effective_cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
     note = (
         f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/research.md` は `concierge`/`researcher`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
@@ -405,7 +483,10 @@ def format_takeover_summary(
     cfg: Optional[dict[str, Any]] = None,
 ) -> str:
     """Short factual live-state snapshot injected when a new concierge declares `urc`."""
+    effective_cfg = cfg if cfg is not None else layout.load_config(main_repo)
     lines: list[str] = []
+    if layout.autonomy_mode(effective_cfg) == "auto":
+        lines.append("- 自律モード（`factory.json`）：`autonomy: auto`（初回ゴール合意後はソフトゲート自動通過、ハードゲートは常に停止）")
     if retired:
         tabs = ", ".join(f"{sid} ({r})" for sid, r in retired.items())
         lines.append(f"- 引退させた旧セッション（ユーザーへ1行で閉じてよいと伝える）：{tabs}")

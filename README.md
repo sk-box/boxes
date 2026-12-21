@@ -98,6 +98,14 @@ Issue #42 を進めて。設計から実装・別ベンダーレビュー・PR �
 - `factory-git close` 時にルートを削除し、Caddy 再起動後も `factory-git preview sync --repo <repo>` で稼働中タスク分のルートを冪等に再同期できます（確認用コマンド：`factory-git preview url` / `factory-git preview env`）。
 - Caddy 未起動時は既定で警告を出して `http://127.0.0.1:<port>` へ自動フォールバックします（`requireProxy: true` 指定時のみエラーで停止）。
 
+## 自律進行モード（`autonomy: "auto"`）
+
+新規 PoC や検証プロダクト向けに、`factory.json` へ任意の `"autonomy": "auto"`（または `factory-git init --autonomy auto`）を設定すると、初回にゴール・完了条件・禁止事項（画面・UI を伴う場合は画面イメージ込みの単一 HTML `/tmp/factory/<repo>/goal-<主題>.html` をブラウザ表示）を 1 回だけ合意したあと、途中のソフトゲート（調査計画・切り分け・デザイン確認・非保護タスク統合）を自律通過してゴール完了時に実画面・成果物・判断ログ（`decisions/<主題>.md`）を一括報告できます。
+
+- 未指定時および `"standard"` 指定時は従来どおり全ゲートで人間確認を行います。
+- `"auto"` でも、課金／有料 API の実呼び出し・破壊的データ削除・外部公開／本番デプロイ・対外連絡・保護ブランチ操作・サーキットブレーカー到達（同一論点 3 周目）はハードゲートとして必ず停止します。
+- 別ベンダー独立レビュー、テスト通過（`checks` / `preMergeChecks`）、Hook の決定論的ガードレール（`SAFETY`・`protectedBranches`・RBAC）は `"auto"` でもそのまま維持されます。
+
 ## テスト
 
 ```bash
