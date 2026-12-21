@@ -125,8 +125,8 @@ class QuotaProfileSelectionTests(unittest.TestCase):
         self.assertEqual(result["recommended"]["agent"], "codex")
         self.assertEqual(result["reviewer"]["agent"], "antigravity")
 
-    def test_extra_usage_keeps_vendor_healthy_and_exhausted_without_extra_falls_back_to_antigravity(self) -> None:
-        with_extra = launch.pick_worker_profile(
+    def test_extra_usage_is_never_treated_as_healthy_and_falls_back_to_other_vendors(self) -> None:
+        with_codex_extra = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "session": {"usedPercent": 100}, "weekly": {"usedPercent": 26}, "extraUsage": None},
                 "codex": {
@@ -137,21 +137,12 @@ class QuotaProfileSelectionTests(unittest.TestCase):
                 },
             }
         )
-        self.assertEqual(with_extra["recommended"]["agent"], "codex")
-        self.assertEqual(with_extra["reviewer"]["agent"], "antigravity")
-        self.assertFalse(with_extra["askUser"])
+        self.assertEqual(with_codex_extra["recommended"]["agent"], "antigravity")
+        self.assertEqual(with_codex_extra["reviewer"]["agent"], "antigravity")
+        self.assertFalse(with_codex_extra["askUser"])
+        self.assertTrue(with_codex_extra["usage"]["codexExtraUsage"])
 
-        both_constrained = launch.pick_worker_profile(
-            {
-                "claude": {"status": "ok", "session": {"usedPercent": 100}, "extraUsage": None},
-                "codex": {"status": "ok", "session": {"usedPercent": 90}, "extraUsage": None},
-            }
-        )
-        self.assertEqual(both_constrained["recommended"]["agent"], "antigravity")
-        self.assertEqual(both_constrained["reviewer"]["agent"], "antigravity")
-        self.assertFalse(both_constrained["askUser"])
-
-        opposite_with_extra = launch.pick_worker_profile(
+        opposite_with_codex_extra = launch.pick_worker_profile(
             {
                 "claude": {"status": "ok", "session": {"usedPercent": 20}},
                 "codex": {
@@ -159,11 +150,28 @@ class QuotaProfileSelectionTests(unittest.TestCase):
                     "session": {"usedPercent": 100},
                     "extraUsage": {"enabled": True, "balance": 500, "unlimited": False},
                 },
+                "antigravity": {"status": "ok", "weekly": {"usedPercent": 13}},
             }
         )
-        self.assertEqual(opposite_with_extra["recommended"]["agent"], "claude")
-        self.assertEqual(opposite_with_extra["reviewer"]["agent"], "codex")
-        self.assertFalse(opposite_with_extra["askUser"])
+        self.assertEqual(opposite_with_codex_extra["recommended"]["agent"], "claude")
+        self.assertEqual(opposite_with_codex_extra["reviewer"]["agent"], "antigravity")
+        self.assertFalse(opposite_with_codex_extra["askUser"])
+
+        all_exhausted_avoids_extra_vendor = launch.pick_worker_profile(
+            {
+                "claude": {"status": "error"},
+                "codex": {
+                    "status": "ok",
+                    "session": {"usedPercent": 100},
+                    "extraUsage": {"enabled": True, "balance": 500, "unlimited": False},
+                },
+                "antigravity": {"status": "ok", "session": {"usedPercent": 100}, "extraUsage": None},
+            },
+            prefer_opposite_of="codex",
+        )
+        self.assertTrue(all_exhausted_avoids_extra_vendor["askUser"])
+        self.assertEqual(all_exhausted_avoids_extra_vendor["recommended"]["agent"], "antigravity")
+        self.assertEqual(all_exhausted_avoids_extra_vendor["reviewer"]["agent"], "antigravity")
 
     def test_opposite_vendor_for_antigravity_worker_picks_first_healthy_vendor_and_unknown_tier_fails(self) -> None:
         from_agy = launch.pick_worker_profile(
@@ -622,6 +630,37 @@ class LaunchCliIntegrationTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(removed_role.returncode, 0)
+
+    def test_auto_launch_refuses_to_spend_extra_usage_unless_explicitly_overridden(self) -> None:
+        mock_env = create_mock_orca(
+            self.base / "mock_bin_extra_guard",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if sys.argv[1:3] == ['account', 'list']:\n"
+            "    print(json.dumps({'result': {'rateLimits': {\n"
+            "        'claude': {'status': 'error'},\n"
+            "        'codex': {'status': 'ok', 'session': {'usedPercent': 100}, 'extraUsage': {'enabled': True, 'balance': 500, 'unlimited': False}},\n"
+            "        'antigravity': {'status': 'error'},\n"
+            "    }}}))\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True}))\n",
+        )
+
+        blocked = run_factory_git(
+            ["launch", "--repo", str(self.repo), "--role", "researcher", "--spec", "調査", "--dry-run"],
+            env_extra=mock_env,
+            check=False,
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("extraUsage", blocked.stderr)
+
+        overridden = json.loads(
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "researcher", "--agent", "codex", "--spec", "調査", "--dry-run"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(overridden["profile"]["agent"], "codex")
 
     def test_worker_and_reviewer_followup_reuses_and_advances_dispatch_and_fresh_launch_releases_previous(self) -> None:
         run_factory_git(["start", "--repo", str(self.repo), "--task", "T-FU", "--title", "Polish release notes"])

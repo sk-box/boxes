@@ -131,8 +131,17 @@ def _provider_errored(rl: dict[str, Any]) -> bool:
     return isinstance(rl, dict) and bool(rl) and rl.get("status") not in (None, "ok")
 
 
-def _provider_healthy(pct: Optional[int], has_extra: bool) -> bool:
-    return pct is not None and (pct < QUOTA_SWITCH_THRESHOLD or has_extra)
+def _provider_healthy(pct: Optional[int]) -> bool:
+    """Only standard subscription quota (< threshold) counts as healthy; never auto-spend extraUsage."""
+    return pct is not None and pct < QUOTA_SWITCH_THRESHOLD
+
+
+def _would_spend_extra_usage(quota: dict[str, Any], vendor: str) -> bool:
+    usage = quota.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    pct = usage.get(f"{vendor}UsedPercent")
+    return bool(usage.get(f"{vendor}ExtraUsage")) and isinstance(pct, int) and pct >= 100
 
 
 def _profile_flags(prof: dict[str, str]) -> str:
@@ -192,13 +201,13 @@ def pick_worker_profile(
     claude_extra = _provider_has_extra_usage(claude_rl)
     codex_extra = _provider_has_extra_usage(codex_rl)
     agy_extra = _provider_has_extra_usage(agy_rl)
-    claude_healthy = _provider_healthy(claude_pct, claude_extra)
-    codex_healthy = _provider_healthy(codex_pct, codex_extra)
+    claude_healthy = _provider_healthy(claude_pct)
+    codex_healthy = _provider_healthy(codex_pct)
     claude_err = _provider_errored(claude_rl)
     codex_err = _provider_errored(codex_rl)
     agy_err = _provider_errored(agy_rl)
     # Antigravity may not report quota percentages in every environment; treat absent non-error data as usable fallback.
-    agy_healthy = _provider_healthy(agy_pct, agy_extra) if agy_pct is not None else not agy_err
+    agy_healthy = _provider_healthy(agy_pct) if agy_pct is not None else not agy_err
     no_quota_data = (
         claude_pct is None
         and codex_pct is None
@@ -215,8 +224,7 @@ def pick_worker_profile(
     elif codex_healthy:
         chosen = "codex"
         if claude_pct is not None:
-            extra_note = " with extraUsage" if codex_extra and codex_pct is not None and codex_pct >= QUOTA_SWITCH_THRESHOLD else ""
-            reason = f"claude at {claude_pct}% (>= {QUOTA_SWITCH_THRESHOLD}%), falling back to codex ({codex_pct}%{extra_note})"
+            reason = f"claude at {claude_pct}% (>= {QUOTA_SWITCH_THRESHOLD}%), falling back to codex ({codex_pct}%)"
         else:
             reason = "claude quota unavailable, using codex"
     elif agy_healthy:
@@ -233,9 +241,13 @@ def pick_worker_profile(
         ask_user = True
         pct_by_vendor = {"claude": claude_pct, "codex": codex_pct, "antigravity": agy_pct}
         err_by_vendor = {"claude": claude_err, "codex": codex_err, "antigravity": agy_err}
+        extra_by_vendor = {"claude": claude_extra, "codex": codex_extra, "antigravity": agy_extra}
         chosen = next(
             (v for v in VENDOR_PRIORITY if not err_by_vendor[v] and pct_by_vendor[v] is not None and pct_by_vendor[v] < 100),
-            next((v for v in VENDOR_PRIORITY if not err_by_vendor[v]), "claude"),
+            next(
+                (v for v in VENDOR_PRIORITY if not err_by_vendor[v] and not extra_by_vendor[v]),
+                next((v for v in VENDOR_PRIORITY if not err_by_vendor[v]), "claude"),
+            ),
         )
         reason = (
             f"all vendors are unavailable or near limit (>= {QUOTA_SWITCH_THRESHOLD}%): "
@@ -256,7 +268,7 @@ def pick_worker_profile(
     base_for_review = prefer_opposite_of if prefer_opposite_of in profiles else chosen
     rev_key = next(
         (v for v in VENDOR_PRIORITY if v in profiles and v != base_for_review and _vendor_available_for_review(v)),
-        base_for_review,
+        base_for_review if _vendor_available_for_review(base_for_review) else chosen,
     )
     rev = dict(profiles[rev_key])
 
@@ -298,6 +310,11 @@ def _resolve_profile(
         worker_agent = str(task_rec.get("workerAgent") or "") if isinstance(task_rec, dict) else ""
         q = pick_worker_profile(prefer_opposite_of=worker_agent or None, tier=tier)
         prof = dict(q["reviewer"] if prefer_reviewer else q["recommended"])
+        if _would_spend_extra_usage(q, prof["agent"]):
+            raise SystemExit(
+                f"Refusing to auto-launch `{prof['agent']}` because its standard quota is at 100% and would spend extraUsage "
+                f"(pass `--agent {prof['agent']}` explicitly to override)."
+            )
 
     if model_override:
         prof["model"] = model_override
