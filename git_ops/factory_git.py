@@ -2,11 +2,11 @@
 """Software Factory CLI (`factory-git`).
 
 Commands:
-- init, start, finish, push, rebase, pr create|edit, close, status : deterministic repo & task lifecycle (`factory.tasks`)
-- preview sync|url|env                                             : per-task port allocation & Caddy dynamic routing (`factory.preview`)
-- sandbox create|list|rm|prune                                     : disposable verification sandbox worktrees (`factory.tasks`)
-- launch, followup, quota                                          : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
-- close-session                                                    : close a kept-open Orca session tab
+- init, config show|set, start, finish, push, rebase, pr create|edit, close, status : deterministic repo & task lifecycle (`factory.tasks`)
+- preview sync|url|env                                                              : per-task port allocation & Caddy dynamic routing (`factory.preview`)
+- sandbox create|list|rm|prune                                                      : disposable verification sandbox worktrees (`factory.tasks`)
+- launch, followup, quota                                                           : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
+- close-session                                                                     : close a kept-open Orca session tab
 """
 
 from __future__ import annotations
@@ -28,10 +28,23 @@ def _dump(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _resolve_repo(args: argparse.Namespace) -> Path:
+    return layout.resolve_cli_repo(getattr(args, "repo", None))
+
+
+def _add_repo_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--repo",
+        default=None,
+        metavar="REPO_PATH",
+        help="Git repository path (optional when running inside the repository)",
+    )
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     _dump(
         tasks.init_repo(
-            Path(args.repo),
+            layout.resolve_cli_repo(args.repo),
             default_branch=args.default_branch,
             branch_prefix=args.branch_prefix,
             protected_branches=args.protected_branch,
@@ -43,10 +56,38 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_config_show(args: argparse.Namespace) -> int:
+    _dump(tasks.show_config(_resolve_repo(args)))
+    return 0
+
+
+def cmd_config_set(args: argparse.Namespace) -> int:
+    _dump(
+        tasks.update_config(
+            _resolve_repo(args),
+            add_checks=args.add_check,
+            remove_checks=args.remove_check,
+            clear_checks=args.clear_checks,
+            add_pre_merge_checks=args.add_pre_merge_check,
+            remove_pre_merge_checks=args.remove_pre_merge_check,
+            clear_pre_merge_checks=args.clear_pre_merge_checks,
+            add_protected_branches=args.add_protected_branch,
+            remove_protected_branches=args.remove_protected_branch,
+            branch_prefix=args.branch_prefix,
+            default_branch=args.default_branch,
+            work_dir=args.work_dir,
+            autonomy=args.autonomy,
+            preview_json=args.preview_json,
+            clear_preview=args.clear_preview,
+        )
+    )
+    return 0
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     _dump(
         tasks.start_task(
-            Path(args.repo),
+            _resolve_repo(args),
             task_id=args.task,
             title=args.title,
             branch=args.branch,
@@ -61,7 +102,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 def cmd_finish(args: argparse.Namespace) -> int:
     _dump(
         tasks.finish_task(
-            Path(args.repo),
+            _resolve_repo(args),
             task_id=args.task,
             message=args.message,
             checks_override=args.check,
@@ -73,7 +114,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
 def cmd_push(args: argparse.Namespace) -> int:
     _dump(
         tasks.push_task(
-            Path(args.repo),
+            _resolve_repo(args),
             task_id=args.task,
             remote=args.remote,
         )
@@ -84,7 +125,7 @@ def cmd_push(args: argparse.Namespace) -> int:
 def cmd_rebase(args: argparse.Namespace) -> int:
     _dump(
         tasks.rebase_task(
-            Path(args.repo),
+            _resolve_repo(args),
             task_id=args.task,
             onto=args.onto,
             remote=args.remote,
@@ -97,7 +138,7 @@ def cmd_rebase(args: argparse.Namespace) -> int:
 def cmd_pr_create(args: argparse.Namespace) -> int:
     _dump(
         tasks.create_pr_task(
-            Path(args.repo),
+            _resolve_repo(args),
             task_id=args.task,
             title=args.title,
             body_file=args.body_file,
@@ -113,7 +154,7 @@ def cmd_pr_create(args: argparse.Namespace) -> int:
 def cmd_pr_edit(args: argparse.Namespace) -> int:
     _dump(
         tasks.edit_pr_task(
-            Path(args.repo),
+            _resolve_repo(args),
             task_id=args.task,
             title=args.title,
             body_file=args.body_file,
@@ -124,7 +165,7 @@ def cmd_pr_edit(args: argparse.Namespace) -> int:
 
 def cmd_close(args: argparse.Namespace) -> int:
     code, result = tasks.close_task(
-        Path(args.repo),
+        _resolve_repo(args),
         task_id=args.task,
         outcome=args.outcome,
         into=args.into,
@@ -140,7 +181,7 @@ def cmd_close(args: argparse.Namespace) -> int:
 def cmd_sandbox_create(args: argparse.Namespace) -> int:
     _dump(
         tasks.create_sandbox(
-            Path(args.repo),
+            _resolve_repo(args),
             name=args.name,
             task_id=args.task,
             ref=args.ref,
@@ -151,27 +192,27 @@ def cmd_sandbox_create(args: argparse.Namespace) -> int:
 
 
 def cmd_sandbox_list(args: argparse.Namespace) -> int:
-    _dump(tasks.list_sandboxes(Path(args.repo)))
+    _dump(tasks.list_sandboxes(_resolve_repo(args)))
     return 0
 
 
 def cmd_sandbox_rm(args: argparse.Namespace) -> int:
-    _dump(tasks.remove_sandbox(Path(args.repo), name=args.name))
+    _dump(tasks.remove_sandbox(_resolve_repo(args), name=args.name))
     return 0
 
 
 def cmd_sandbox_prune(args: argparse.Namespace) -> int:
-    _dump(tasks.prune_sandboxes(Path(args.repo)))
+    _dump(tasks.prune_sandboxes(_resolve_repo(args)))
     return 0
 
 
 def cmd_preview_sync(args: argparse.Namespace) -> int:
-    _dump(tasks.sync_previews(Path(args.repo)))
+    _dump(tasks.sync_previews(_resolve_repo(args)))
     return 0
 
 
 def cmd_preview_url(args: argparse.Namespace) -> int:
-    res = tasks.get_task_preview_url(Path(args.repo), task_id=args.task, service=args.service)
+    res = tasks.get_task_preview_url(_resolve_repo(args), task_id=args.task, service=args.service)
     if args.raw:
         print(res.get("url") or "")
     else:
@@ -180,7 +221,7 @@ def cmd_preview_url(args: argparse.Namespace) -> int:
 
 
 def cmd_preview_env(args: argparse.Namespace) -> int:
-    res = tasks.get_task_preview_env(Path(args.repo), task_id=args.task)
+    res = tasks.get_task_preview_env(_resolve_repo(args), task_id=args.task)
     if args.dotenv:
         sys.stdout.write(str(res.get("dotenv") or ""))
     else:
@@ -191,7 +232,7 @@ def cmd_preview_env(args: argparse.Namespace) -> int:
 def cmd_launch(args: argparse.Namespace) -> int:
     _dump(
         launch.launch_session(
-            Path(args.repo),
+            _resolve_repo(args),
             role=args.role,
             playbooks=args.playbook,
             task_id=args.task,
@@ -214,7 +255,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
 def cmd_followup(args: argparse.Namespace) -> int:
     _dump(
         launch.followup_session(
-            Path(args.repo),
+            _resolve_repo(args),
             role=args.role,
             task_id=args.task,
             spec_text=args.spec,
@@ -228,7 +269,7 @@ def cmd_followup(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    repo = Path(args.repo).resolve()
+    repo = _resolve_repo(args)
     cfg = layout.load_config(repo)
     _dump(
         {
@@ -286,7 +327,7 @@ def main() -> int:
     sub = p.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Wire hooks and exclude factory files via .git/info/exclude")
-    p_init.add_argument("repo")
+    p_init.add_argument("repo", nargs="?", default=None, metavar="REPO_PATH", help="Git repository path (default: current repository)")
     p_init.add_argument("--default-branch", default="main")
     p_init.add_argument("--branch-prefix", default="factory/")
     p_init.add_argument("--protected-branch", action="append", default=[])
@@ -295,8 +336,33 @@ def main() -> int:
     p_init.add_argument("--autonomy", choices=tuple(sorted(layout.AUTONOMY_MODES)), default=None, help="Autonomy mode (`standard` default or `auto`)")
     p_init.set_defaults(func=cmd_init)
 
+    p_cfg = sub.add_parser("config", help="Inspect or safely update factory.json under repo_lock")
+    cfg_sub = p_cfg.add_subparsers(dest="config_command", required=True)
+
+    p_cfg_show = cfg_sub.add_parser("show", help="Show current factory.json configuration")
+    _add_repo_arg(p_cfg_show)
+    p_cfg_show.set_defaults(func=cmd_config_show)
+
+    p_cfg_set = cfg_sub.add_parser("set", help="Validate and update factory.json settings")
+    _add_repo_arg(p_cfg_set)
+    p_cfg_set.add_argument("--add-check", action="append", default=[])
+    p_cfg_set.add_argument("--remove-check", action="append", default=[])
+    p_cfg_set.add_argument("--clear-checks", action="store_true")
+    p_cfg_set.add_argument("--add-pre-merge-check", action="append", default=[])
+    p_cfg_set.add_argument("--remove-pre-merge-check", action="append", default=[])
+    p_cfg_set.add_argument("--clear-pre-merge-checks", action="store_true")
+    p_cfg_set.add_argument("--add-protected-branch", action="append", default=[])
+    p_cfg_set.add_argument("--remove-protected-branch", action="append", default=[])
+    p_cfg_set.add_argument("--branch-prefix", default=None)
+    p_cfg_set.add_argument("--default-branch", default=None)
+    p_cfg_set.add_argument("--work-dir", default=None)
+    p_cfg_set.add_argument("--autonomy", choices=tuple(sorted(layout.AUTONOMY_MODES)), default=None)
+    p_cfg_set.add_argument("--preview-json", default=None, help="JSON object or path to JSON file for `preview` config")
+    p_cfg_set.add_argument("--clear-preview", action="store_true")
+    p_cfg_set.set_defaults(func=cmd_config_set)
+
     p_start = sub.add_parser("start", help="Create isolated worktree for a task")
-    p_start.add_argument("--repo", required=True)
+    _add_repo_arg(p_start)
     p_start.add_argument("--task", required=True)
     p_start.add_argument("--title", required=True)
     p_start.add_argument("--branch", default=None)
@@ -306,20 +372,20 @@ def main() -> int:
     p_start.set_defaults(func=cmd_start)
 
     p_fin = sub.add_parser("finish", help="Run checks and commit on task branch (keeps worktree open for review)")
-    p_fin.add_argument("--repo", required=True)
+    _add_repo_arg(p_fin)
     p_fin.add_argument("--task", required=True)
     p_fin.add_argument("--message", default=None)
     p_fin.add_argument("--check", action="append", default=[])
     p_fin.set_defaults(func=cmd_finish)
 
     p_push = sub.add_parser("push", help="Push a task's feature branch from its isolated worktree under repo_lock")
-    p_push.add_argument("--repo", required=True)
+    _add_repo_arg(p_push)
     p_push.add_argument("--task", required=True)
     p_push.add_argument("--remote", default="origin")
     p_push.set_defaults(func=cmd_push)
 
     p_reb = sub.add_parser("rebase", help="Rebase a task's branch inside its isolated worktree (auto-aborts on conflict)")
-    p_reb.add_argument("--repo", required=True)
+    _add_repo_arg(p_reb)
     p_reb.add_argument("--task", required=True)
     p_reb.add_argument("--onto", default=None)
     p_reb.add_argument("--remote", default="origin")
@@ -330,7 +396,7 @@ def main() -> int:
     pr_sub = p_pr.add_subparsers(dest="pr_command", required=True)
 
     p_pr_create = pr_sub.add_parser("create", help="Push the task branch (unless --no-push) and open a PR")
-    p_pr_create.add_argument("--repo", required=True)
+    _add_repo_arg(p_pr_create)
     p_pr_create.add_argument("--task", required=True)
     p_pr_create.add_argument("--title", default=None)
     p_pr_create.add_argument("--body-file", default=None)
@@ -341,14 +407,14 @@ def main() -> int:
     p_pr_create.set_defaults(func=cmd_pr_create)
 
     p_pr_edit = pr_sub.add_parser("edit", help="Edit title/body of a task's PR")
-    p_pr_edit.add_argument("--repo", required=True)
+    _add_repo_arg(p_pr_edit)
     p_pr_edit.add_argument("--task", required=True)
     p_pr_edit.add_argument("--title", default=None)
     p_pr_edit.add_argument("--body-file", default=None)
     p_pr_edit.set_defaults(func=cmd_pr_edit)
 
     p_cl = sub.add_parser("close", help="Close a task (merged-local, merged-pr, or discarded) and clean up worktree, branch, and active docs")
-    p_cl.add_argument("--repo", required=True)
+    _add_repo_arg(p_cl)
     p_cl.add_argument("--task", required=True)
     p_cl.add_argument("--outcome", choices=("merged-local", "merged-pr", "discarded"), required=True)
     p_cl.add_argument("--into", default=None)
@@ -362,7 +428,7 @@ def main() -> int:
     sb_sub = p_sb.add_subparsers(dest="sandbox_command", required=True)
 
     p_sb_create = sb_sub.add_parser("create", help="Create a disposable sandbox worktree")
-    p_sb_create.add_argument("--repo", required=True)
+    _add_repo_arg(p_sb_create)
     p_sb_create.add_argument("--name", default=None)
     sb_src = p_sb_create.add_mutually_exclusive_group()
     sb_src.add_argument("--task", default=None)
@@ -371,40 +437,40 @@ def main() -> int:
     p_sb_create.set_defaults(func=cmd_sandbox_create)
 
     p_sb_list = sb_sub.add_parser("list", help="List registered sandbox worktrees")
-    p_sb_list.add_argument("--repo", required=True)
+    _add_repo_arg(p_sb_list)
     p_sb_list.set_defaults(func=cmd_sandbox_list)
 
     p_sb_rm = sb_sub.add_parser("rm", help="Immediately remove a sandbox worktree without safety prompts")
-    p_sb_rm.add_argument("--repo", required=True)
+    _add_repo_arg(p_sb_rm)
     p_sb_rm.add_argument("--name", required=True)
     p_sb_rm.set_defaults(func=cmd_sandbox_rm)
 
     p_sb_prune = sb_sub.add_parser("prune", help="Remove all registered sandbox worktrees")
-    p_sb_prune.add_argument("--repo", required=True)
+    _add_repo_arg(p_sb_prune)
     p_sb_prune.set_defaults(func=cmd_sandbox_prune)
 
     p_pv = sub.add_parser("preview", help="Manage per-task preview ports and Caddy dynamic routes")
     pv_sub = p_pv.add_subparsers(dest="preview_command", required=True)
 
     p_pv_sync = pv_sub.add_parser("sync", help="Idempotently resync active task routes with the host Caddy Admin API")
-    p_pv_sync.add_argument("--repo", required=True)
+    _add_repo_arg(p_pv_sync)
     p_pv_sync.set_defaults(func=cmd_preview_sync)
 
     p_pv_url = pv_sub.add_parser("url", help="Show allocated Preview URL(s) for a task")
-    p_pv_url.add_argument("--repo", required=True)
+    _add_repo_arg(p_pv_url)
     p_pv_url.add_argument("--task", required=True)
     p_pv_url.add_argument("--service", default=None)
     p_pv_url.add_argument("--raw", action="store_true", help="Print only the selected URL string")
     p_pv_url.set_defaults(func=cmd_preview_url)
 
     p_pv_env = pv_sub.add_parser("env", help="Show allocated preview environment variables for a task")
-    p_pv_env.add_argument("--repo", required=True)
+    _add_repo_arg(p_pv_env)
     p_pv_env.add_argument("--task", required=True)
     p_pv_env.add_argument("--dotenv", action="store_true", help="Print in .env KEY=VALUE format")
     p_pv_env.set_defaults(func=cmd_preview_env)
 
     p_la = sub.add_parser("launch", help="Launch a visible Orca session with Role × Playbook separation")
-    p_la.add_argument("--repo", required=True)
+    _add_repo_arg(p_la)
     p_la.add_argument("--role", choices=("task-lead", "researcher", "planner", "architect", "designer", "worker", "reviewer"), required=True)
     p_la.add_argument("--playbook", action="append", default=[], help="Playbook(s) under playbooks/<category>/<name>.md (short name or category/name, e.g. dev/frontend, design/ui-design, review, issue)")
     p_la.add_argument("--task", default=None)
@@ -422,7 +488,7 @@ def main() -> int:
     p_la.set_defaults(func=cmd_launch)
 
     p_fu = sub.add_parser("followup", help="Send a same-context follow-up to an existing task-lead, worker, or reviewer dispatch")
-    p_fu.add_argument("--repo", required=True)
+    _add_repo_arg(p_fu)
     p_fu.add_argument("--role", choices=("task-lead", "worker", "reviewer"), required=True)
     p_fu.add_argument("--task", required=True)
     p_fu.add_argument("--subject", default=None)
@@ -433,7 +499,7 @@ def main() -> int:
     p_fu.set_defaults(func=cmd_followup)
 
     p_st = sub.add_parser("status", help="Show factory config and tasks")
-    p_st.add_argument("--repo", required=True)
+    _add_repo_arg(p_st)
     p_st.set_defaults(func=cmd_status)
 
     p_q = sub.add_parser("quota", help="Inspect Orca rateLimits and show recommended worker & reviewer flags")

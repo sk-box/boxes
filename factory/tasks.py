@@ -25,6 +25,7 @@ from factory import agents, layout, preview
 from factory.policy.style import find_markdown_bold
 
 CLOSED_STATUSES = frozenset({"merged", "discarded"})
+SHORT_TASK_ID_RE = re.compile(r"^(?:\d+|[A-Za-z]{1,6}-?\d+)$")
 SANDBOX_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SANDBOX_TRANSFER_EXCLUDED_DIRS = frozenset({".git", ".factory", "node_modules"})
 PR_URL_RE = re.compile(r"https?://\S+/pull/\d+")
@@ -34,8 +35,44 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
+def _slug_or_empty(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")[:32]
+
+
 def _slug(text: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")[:32] or "task"
+    return _slug_or_empty(text) or "task"
+
+
+def task_slug(task_id: str, title: str) -> str:
+    """Build a non-redundant branch/worktree suffix from `task_id` and `title`.
+
+    Descriptive task IDs (e.g. `avatar-voice-mvp-s1-2d-foundation`) and non-ASCII titles keep `task_id` as-is.
+    Short numeric/ticket IDs (e.g. `560`, `T-1`, `issue-750`) append only non-overlapping English title tokens.
+    """
+    tid = task_id.strip()
+    if not tid or "/" in tid or "\\" in tid or ".." in tid or any(ch.isspace() for ch in tid):
+        raise SystemExit(f"Invalid task id: {task_id!r}")
+    title_slug = _slug_or_empty(title)
+    if not title_slug or not SHORT_TASK_ID_RE.match(tid):
+        return tid
+    id_tokens = [t for t in re.split(r"[^a-z0-9]+", tid.lower()) if t]
+    title_tokens = [t for t in title_slug.split("-") if t]
+    if not title_tokens:
+        return tid
+    if len(title_tokens) <= len(id_tokens):
+        for i in range(len(id_tokens) - len(title_tokens) + 1):
+            if id_tokens[i : i + len(title_tokens)] == title_tokens:
+                return tid
+    overlap = 0
+    for k in range(min(len(id_tokens), len(title_tokens)), 0, -1):
+        if id_tokens[-k:] == title_tokens[:k]:
+            overlap = k
+            break
+    remainder = title_tokens[overlap:]
+    if not remainder:
+        return tid
+    suffix = "-".join(remainder)[:32].rstrip("-")
+    return f"{tid}-{suffix}" if suffix else tid
 
 
 def _run(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -145,13 +182,26 @@ def init_repo(
     work_dir: Optional[str] = None,
     autonomy: Optional[str] = None,
 ) -> dict[str, Any]:
-    repo = repo.resolve()
-    if not (repo / ".git").exists():
-        raise SystemExit(f"Not a git repository: {repo}")
+    repo = layout.resolve_cli_repo(repo)
 
     resolved_autonomy = layout.normalize_autonomy(autonomy) if autonomy is not None else None
     cfg_path = layout.config_path(repo)
-    if not cfg_path.exists():
+    if cfg_path.exists():
+        has_config_overrides = (
+            default_branch != "main"
+            or branch_prefix != "factory/"
+            or bool(protected_branches)
+            or bool(checks)
+            or work_dir is not None
+            or autonomy is not None
+        )
+        if has_config_overrides:
+            raise SystemExit(
+                f"factory.json already exists in {repo}. "
+                "Use `factory-git config set` to update existing configuration "
+                "(or run `factory-git init` without config flags to only re-wire hooks)."
+            )
+    else:
         cfg: dict[str, Any] = {
             "defaultBranch": default_branch,
             "branchPrefix": branch_prefix,
@@ -178,6 +228,147 @@ def init_repo(
     }
 
 
+def show_config(repo: Optional[Path]) -> dict[str, Any]:
+    """Return the current `factory.json` configuration for `repo`."""
+    resolved = layout.resolve_cli_repo(repo)
+    cfg = layout.load_config(resolved)
+    return {
+        "repo": str(resolved),
+        "configPath": str(layout.config_path(resolved)),
+        "exists": layout.config_path(resolved).is_file(),
+        "autonomy": layout.autonomy_mode(cfg),
+        "docsDir": str(layout.docs_dir(resolved, cfg)),
+        "config": cfg,
+    }
+
+
+def _dedupe_str_list(items: list[str]) -> list[str]:
+    out: list[str] = []
+    for raw in items:
+        s = str(raw).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def update_config(
+    repo: Optional[Path],
+    *,
+    add_checks: Optional[list[str]] = None,
+    remove_checks: Optional[list[str]] = None,
+    clear_checks: bool = False,
+    add_pre_merge_checks: Optional[list[str]] = None,
+    remove_pre_merge_checks: Optional[list[str]] = None,
+    clear_pre_merge_checks: bool = False,
+    add_protected_branches: Optional[list[str]] = None,
+    remove_protected_branches: Optional[list[str]] = None,
+    branch_prefix: Optional[str] = None,
+    default_branch: Optional[str] = None,
+    work_dir: Optional[str] = None,
+    autonomy: Optional[str] = None,
+    preview_json: Optional[str] = None,
+    clear_preview: bool = False,
+) -> dict[str, Any]:
+    """Safely validate and update `factory.json` under `repo_lock`."""
+    resolved = layout.resolve_cli_repo(repo)
+    cfg_path = layout.config_path(resolved)
+    with layout.repo_lock(resolved):
+        if not cfg_path.is_file():
+            raise SystemExit(f"factory.json not found in {resolved} (run `factory-git init \"{resolved}\"` first).")
+        cfg = layout.load_config(resolved)
+        updated_keys: list[str] = []
+
+        if clear_checks or add_checks or remove_checks:
+            cur = [] if clear_checks else _dedupe_str_list(list(cfg.get("checks") or []))
+            if remove_checks:
+                rem = {str(x).strip() for x in remove_checks if str(x).strip()}
+                cur = [c for c in cur if c not in rem]
+            if add_checks:
+                cur = _dedupe_str_list([*cur, *add_checks])
+            cfg["checks"] = cur
+            updated_keys.append("checks")
+
+        if clear_pre_merge_checks or add_pre_merge_checks or remove_pre_merge_checks:
+            cur = [] if clear_pre_merge_checks else _dedupe_str_list(list(cfg.get("preMergeChecks") or []))
+            if remove_pre_merge_checks:
+                rem = {str(x).strip() for x in remove_pre_merge_checks if str(x).strip()}
+                cur = [c for c in cur if c not in rem]
+            if add_pre_merge_checks:
+                cur = _dedupe_str_list([*cur, *add_pre_merge_checks])
+            if cur:
+                cfg["preMergeChecks"] = cur
+            else:
+                cfg.pop("preMergeChecks", None)
+            updated_keys.append("preMergeChecks")
+
+        if add_protected_branches or remove_protected_branches:
+            cur = _dedupe_str_list(list(cfg.get("protectedBranches") or []))
+            if remove_protected_branches:
+                rem = {str(x).strip() for x in remove_protected_branches if str(x).strip()}
+                cur = [b for b in cur if b not in rem]
+            if add_protected_branches:
+                cur = _dedupe_str_list([*cur, *add_protected_branches])
+            cfg["protectedBranches"] = cur
+            updated_keys.append("protectedBranches")
+
+        if branch_prefix is not None:
+            val = branch_prefix.strip()
+            if not val:
+                raise SystemExit("`--branch-prefix` must not be empty.")
+            cfg["branchPrefix"] = val
+            updated_keys.append("branchPrefix")
+
+        if default_branch is not None:
+            val = default_branch.strip()
+            if not val:
+                raise SystemExit("`--default-branch` must not be empty.")
+            cfg["defaultBranch"] = val
+            updated_keys.append("defaultBranch")
+
+        if work_dir is not None:
+            val = work_dir.strip()
+            if not val:
+                raise SystemExit("`--work-dir` must not be empty.")
+            cfg["workDir"] = val
+            updated_keys.append("workDir")
+
+        if autonomy is not None:
+            cfg["autonomy"] = layout.normalize_autonomy(autonomy)
+            updated_keys.append("autonomy")
+
+        if clear_preview:
+            cfg.pop("preview", None)
+            updated_keys.append("preview")
+        elif preview_json is not None:
+            raw_str = preview_json.strip()
+            p_candidate = Path(raw_str).expanduser()
+            if p_candidate.is_file():
+                raw_str = p_candidate.read_text(encoding="utf-8")
+            try:
+                parsed = json.loads(raw_str)
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"Invalid `--preview-json`: {exc}")
+            if not isinstance(parsed, dict):
+                raise SystemExit("`--preview-json` must be a JSON object.")
+            preview_obj = parsed.get("preview") if ("preview" in parsed and isinstance(parsed.get("preview"), dict) and "domain" not in parsed) else parsed
+            preview.load_preview_config({"preview": preview_obj})
+            cfg["preview"] = preview_obj
+            updated_keys.append("preview")
+
+        if not updated_keys:
+            raise SystemExit("No configuration updates specified.")
+
+        layout.save_json(cfg_path, cfg)
+        return {
+            "repo": str(resolved),
+            "configPath": str(cfg_path),
+            "updated": updated_keys,
+            "autonomy": layout.autonomy_mode(cfg),
+            "docsDir": str(layout.docs_dir(resolved, cfg)),
+            "config": cfg,
+        }
+
+
 def start_task(
     repo: Path,
     task_id: str,
@@ -188,7 +379,7 @@ def start_task(
     checks: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Create an isolated worktree, wire hooks, and register the task."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     with layout.repo_lock(repo):
         cfg = layout.load_config(repo)
         tasks = load_tasks(repo)
@@ -200,15 +391,16 @@ def start_task(
 
         prefix = str(cfg.get("branchPrefix", "factory/"))
         base = base_branch or cfg.get("defaultBranch") or "HEAD"
-        br = branch or f"{prefix}{task_id}-{_slug(title)}"
-        wt_path = (repo.parent / f"{repo.name}-worktrees" / f"{task_id}-{_slug(title)}").resolve()
+        wt_slug = task_slug(task_id, title)
+        br = branch or f"{prefix}{wt_slug}"
+        wt_path = (repo.parent / f"{repo.name}-worktrees" / wt_slug).resolve()
         orca_wt_id: Optional[str] = None
 
         if mode == "orca":
             orca_bin = shutil.which("orca")
             if not orca_bin:
                 raise SystemExit("`orca` CLI not found on PATH.")
-            cmd = [orca_bin, "worktree", "create", "--repo", f"path:{repo}", "--name", f"{task_id}-{_slug(title)}", "--branch", br, "--no-parent", "--json"]
+            cmd = [orca_bin, "worktree", "create", "--repo", f"path:{repo}", "--name", wt_slug, "--branch", br, "--no-parent", "--json"]
             if base and base != "HEAD":
                 cmd.extend(["--base-branch", base])
             res = _run(cmd, cwd=repo, check=False)
@@ -261,7 +453,7 @@ def start_task(
     # Display-only launch hint (not persisted in tasks.json)
     return {
         **rec,
-        "launchHint": f'{layout.GIT_BIN} launch --repo "{repo}" --role worker --task {task_id} --spec-file <spec-file>',
+        "launchHint": f'{layout.GIT_BIN} launch --repo "{repo}" --role worker --playbook dev/frontend|dev/backend|dev/bugfix --task {task_id} --spec-file <spec-file>',
     }
 
 
@@ -272,7 +464,7 @@ def finish_task(
     checks_override: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Run deterministic checks and commit on the task branch (keeping worktree alive for review/OK)."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     cfg = layout.load_config(repo)
     tasks = load_tasks(repo)
     task = tasks.get(task_id)
@@ -377,7 +569,7 @@ def _push_branch_locked(wt_path: Path, remote: str, branch: str) -> str:
 
 def push_task(repo: Path, task_id: str, remote: str = "origin") -> dict[str, Any]:
     """Push a task's registered feature branch from its isolated worktree under `repo_lock`."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     cfg = layout.load_config(repo)
     with layout.repo_lock(repo):
         tasks, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
@@ -398,7 +590,7 @@ def rebase_task(
     fetch: bool = True,
 ) -> dict[str, Any]:
     """Rebase a task's branch inside its isolated worktree under `repo_lock`, auto-aborting on conflict."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     cfg = layout.load_config(repo)
     default_branch = str(cfg.get("defaultBranch") or "main")
 
@@ -463,7 +655,7 @@ def create_pr_task(
         body_path = Path(body_file).resolve()
         _assert_no_markdown_bold_file(body_path)
 
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     cfg = layout.load_config(repo)
     base_branch = (base or "").strip() or str(cfg.get("defaultBranch") or "main")
 
@@ -516,7 +708,7 @@ def edit_pr_task(
         body_path = Path(body_file).resolve()
         _assert_no_markdown_bold_file(body_path)
 
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     cfg = layout.load_config(repo)
     with layout.repo_lock(repo):
         _, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
@@ -628,7 +820,7 @@ def close_task(
     if outcome not in ("merged-local", "merged-pr", "discarded"):
         raise SystemExit(f"Unknown outcome: {outcome}")
 
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     with layout.repo_lock(repo):
         return _close_task_locked(
             repo,
@@ -907,7 +1099,7 @@ def create_sandbox(
     if task_id and ref:
         raise SystemExit("`--task` and `--ref` are mutually exclusive.")
 
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     with layout.repo_lock(repo):
         return _create_sandbox_locked(repo, name=name, task_id=task_id, ref=ref, mode=mode)
 
@@ -961,6 +1153,8 @@ def _create_sandbox_locked(
         source_ref = base_ref
 
     sb_id = _slug(sb_name)
+    if sb_id.startswith("sandbox-") and len(sb_id) > len("sandbox-"):
+        sb_id = sb_id[len("sandbox-") :]
     wt_name = f"sandbox-{sb_id}"
     wt_path = (repo.parent / f"{repo.name}-worktrees" / wt_name).resolve()
     branch: Optional[str] = None
@@ -1035,7 +1229,7 @@ def _create_sandbox_locked(
 
 def list_sandboxes(repo: Path) -> dict[str, Any]:
     """Return all registered sandboxes for `repo` with directory existence checks."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     items = [
         {**rec, "exists": bool(rec.get("worktreePath") and Path(rec["worktreePath"]).is_dir())}
         for rec in load_sandboxes(repo).values()
@@ -1045,7 +1239,7 @@ def list_sandboxes(repo: Path) -> dict[str, Any]:
 
 def remove_sandbox(repo: Path, name: str) -> dict[str, Any]:
     """Immediately delete a disposable sandbox worktree and any temporary branch without safety prompts."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     with layout.repo_lock(repo):
         return _remove_sandbox_locked(repo, name=name)
 
@@ -1087,7 +1281,7 @@ def _remove_sandbox_locked(repo: Path, name: str) -> dict[str, Any]:
 
 def prune_sandboxes(repo: Path) -> dict[str, Any]:
     """Remove all registered sandboxes for `repo` and prune git worktree metadata."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     names = list(load_sandboxes(repo).keys())
     removed = [remove_sandbox(repo, name) for name in names]
     _run(["git", "worktree", "prune"], cwd=repo, check=False)
@@ -1096,7 +1290,7 @@ def prune_sandboxes(repo: Path) -> dict[str, Any]:
 
 def sync_previews(repo: Path) -> dict[str, Any]:
     """Idempotently resync Caddy routes for all active tasks in `repo` under `repo_lock`."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     with layout.repo_lock(repo):
         cfg = layout.load_config(repo)
         tasks = load_tasks(repo)
@@ -1110,7 +1304,7 @@ def sync_previews(repo: Path) -> dict[str, Any]:
 
 def get_task_preview_url(repo: Path, task_id: str, service: Optional[str] = None) -> dict[str, Any]:
     """Return allocated Preview URLs for an active `task_id` (optionally filtered to one `service`)."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     task = load_tasks(repo).get(task_id)
     if not task:
         raise SystemExit(f"Unknown task: {task_id}")
@@ -1144,7 +1338,7 @@ def get_task_preview_url(repo: Path, task_id: str, service: Optional[str] = None
 
 def get_task_preview_env(repo: Path, task_id: str) -> dict[str, Any]:
     """Return allocated preview environment variables and dotenv representation for an active `task_id`."""
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     task = load_tasks(repo).get(task_id)
     if not task:
         raise SystemExit(f"Unknown task: {task_id}")

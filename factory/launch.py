@@ -60,6 +60,7 @@ FOLLOWUP_ROLES = frozenset({"task-lead", "worker", "reviewer"})
 DEFAULT_PLAYBOOKS: dict[str, tuple[str, ...]] = {
     "task-lead": ("ops/task-lead",),
     "researcher": ("research/investigate",),
+    "architect": ("dev/architecture",),
     "designer": ("design/ui-design",),
     "reviewer": ("dev/review",),
 }
@@ -419,7 +420,7 @@ def launch_session(
     if role not in LAUNCH_ROLE_TO_TOKEN:
         raise SystemExit(f"Unsupported launch role: {role}")
 
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     autonomy = layout.autonomy_mode(layout.load_config(repo))
     token = LAUNCH_ROLE_TO_TOKEN[role]
     effective_playbooks = _resolve_playbooks(role, playbooks)
@@ -521,6 +522,8 @@ def launch_session(
     tdir.mkdir(parents=True, exist_ok=True)
     pb_tag = f"-{'_'.join(p.replace('/', '-') for p in effective_playbooks)}" if effective_playbooks else ""
     out_spec = tdir / f"launch-{role}{pb_tag}-{task_id or uuid.uuid4().hex[:6]}.md"
+    if spec_file and os.path.realpath(spec_file) == os.path.realpath(str(out_spec)):
+        out_spec = tdir / f"launch-{role}{pb_tag}-{task_id or 'spec'}-{uuid.uuid4().hex[:6]}.md"
     out_spec.write_text(final_spec, encoding="utf-8")
 
     orca_bin = shutil.which("orca") or "orca"
@@ -579,8 +582,10 @@ def launch_session(
         info["stdout"] = res.stdout.strip()
 
     dispatch_id = _extract_dispatch_id(orca_out)
-    if role in FOLLOWUP_ROLES and task_id and dispatch_id:
+    if role in FOLLOWUP_ROLES and task_id and dispatch_id and not sandbox:
         tasks.record_task_dispatch(repo, task_id, role, dispatch_id)
+        info["dispatchId"] = dispatch_id
+    elif dispatch_id:
         info["dispatchId"] = dispatch_id
 
     return info
@@ -647,11 +652,11 @@ def followup_session(
     dispatch_id: Optional[str] = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Send a same-context follow-up instruction to an existing task `worker` or `reviewer` dispatch."""
+    """Send a same-context follow-up instruction to an existing task `task-lead`, `worker`, or `reviewer` dispatch."""
     if role not in FOLLOWUP_ROLES:
         raise SystemExit(f"Unsupported followup role: {role} (expected one of: {', '.join(sorted(FOLLOWUP_ROLES))})")
 
-    repo = repo.resolve()
+    repo = layout.resolve_cli_repo(repo)
     task_rec = tasks.load_tasks(repo).get(task_id)
     if not task_rec:
         raise SystemExit(f"Unknown task: {task_id}")
@@ -684,6 +689,8 @@ def followup_session(
     tdir = layout.tmp_dir(repo) or Path(f"/tmp/factory/{repo.name}")
     tdir.mkdir(parents=True, exist_ok=True)
     out_spec = tdir / f"followup-{role}-{task_id}.md"
+    if spec_file and os.path.realpath(spec_file) == os.path.realpath(str(out_spec)):
+        out_spec = tdir / f"followup-{role}-{task_id}-{uuid.uuid4().hex[:6]}.md"
     out_spec.write_text(final_spec, encoding="utf-8")
 
     orca_bin = shutil.which("orca") or "orca"

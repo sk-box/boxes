@@ -345,16 +345,24 @@ def last_assistant_text(event: Event) -> str:
 
 
 def agent_scratch_dirs(event: Event, main_repo: Optional[Path] = None) -> list[str]:
-    """Each agent's own scratch area and `/tmp/factory/<repo>`."""
+    """Each agent's own scratch area, its own Orca chat-scratch (non-visual files), and `/tmp/factory/<repo>`."""
     dirs: list[str] = []
     if event.artifact_dir:
         dirs.append(os.path.realpath(event.artifact_dir))
+    env_chat_scratch = os.environ.get("ORCA_CHAT_SCRATCH_DIR", "").strip()
+    if env_chat_scratch:
+        dirs.append(os.path.realpath(os.path.expanduser(env_chat_scratch)))
+    chat_scratch_root = os.path.realpath(os.path.expanduser("~/Library/Application Support/orca/chat-scratch"))
+    for ws in event.workspace_paths:
+        ws_real = os.path.realpath(os.path.expanduser(ws))
+        if ws_real != chat_scratch_root and layout.is_within(ws_real, chat_scratch_root):
+            dirs.append(ws_real)
     if hasattr(os, "getuid"):
         dirs.append(os.path.realpath(f"/tmp/claude-{os.getuid()}"))
     tdir = layout.tmp_dir(main_repo)
     if tdir:
         dirs.append(str(tdir))
-    return dirs
+    return list(dict.fromkeys(dirs))
 
 
 def _hook_cmd(event_name: str) -> dict[str, Any]:

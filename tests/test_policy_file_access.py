@@ -387,6 +387,26 @@ class DesignerIsolationTests(_SharedPolicyRepoMixin):
         self.assertFalse(w2_verdict.allow)
         self.assertEqual(w2_verdict.code, "RBAC")
 
+    def test_role_scoped_active_doc_prefixes_disposable_tmp_and_root_relative_protected_paths(self) -> None:
+        work = (self.repo / "notes" / "work").resolve()
+        cases = [
+            ("planner breakdown.md allowed", "planner", self.repo, work / "active" / "mvp" / "breakdown.md", True),
+            ("researcher breakdown.md denied", "researcher", self.repo, work / "active" / "mvp" / "breakdown.md", False),
+            ("researcher research-highlight.md allowed", "researcher", self.repo, work / "active" / "mvp" / "research-highlight.md", True),
+            ("planner research-highlight.md denied", "planner", self.repo, work / "active" / "mvp" / "research-highlight.md", False),
+            ("reviewer review-ui.md allowed", "reviewer", self.repo, work / "active" / "mvp" / "review-ui.md", True),
+            ("worker review-ui.md denied", "worker", self.wt1, work / "active" / "mvp" / "review-ui.md", False),
+            ("worker fixture factory.json in subdir allowed", "worker", self.wt1, self.wt1 / "tests" / "fixtures" / "factory.json", True),
+            ("worker root factory.json denied", "worker", self.wt1, self.wt1 / "factory.json", False),
+            ("worker non-repo /tmp/factory sibling log allowed", "worker", self.wt1, Path("/tmp/factory/other-sibling-dev.log"), True),
+            ("researcher non-repo /tmp log allowed", "researcher", self.repo, Path("/tmp/boxes-probe-check.log"), True),
+        ]
+        for label, role, wt, target, expected_allow in cases:
+            with self.subTest(case=label):
+                ctx = make_policy_context(role, self.repo, worktree_root=wt, docs_dir=work)
+                verdict = policy.decide_pre_tool_use(write_tool_event(target), ctx)
+                self.assertEqual(verdict.allow, expected_allow, verdict.reason)
+
 
 if __name__ == "__main__":
     unittest.main()

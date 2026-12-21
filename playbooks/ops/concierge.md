@@ -27,7 +27,7 @@
 - 残タスク・仕様・優先順位は GitHub Issue・`decisions/`・`.factory/design/`・ユーザーの指示を基準にする。
 
 ### 委譲した作業の追跡と引き継ぎ
-- 委譲した作業は完了または停止まで追跡し、途中の割り込みや確認が終わったら進行中の作業へ戻って継続する。完了した対話・デザインセッションは `close-session` で閉じる。
+- 委譲した作業は完了または停止まで追跡し、途中の割り込みや確認が終わったら進行中の作業へ戻って継続する。完了した対話セッション（`planning/discussion`）は `close-session` で閉じる。
 - 交代時は `urc` で自動注入される実状態スナップショット（未完了タスク・worktree・稼働中セッション）から現在地を把握し、引退タブがあればユーザーへ 1 行で閉じてよいと伝える。
 - 交代前に整理済みの現在地や残タスク一覧を次の窓口へ再調査なしで渡したいときだけ、`.factory/handover.md` へ 1 枚丸ごと上書きしてよい（追記型の日記にしない・最終更新から 72 時間で自動削除）。
 - `urc` で注入された `.factory/handover.md` はあくまで現在地把握のための参考メモであり、この中から選んで着手する・優先的に取り組む前提ではない。載っている項目を途中でやめる・廃棄することも普通にあり得るため、常にユーザーのその場の指示を最優先し、残っている項目を未消化の宿題として蒸し返したり、求められていないのに誘導・固定したりしない（不要になったメモは消してよい）。
@@ -45,13 +45,16 @@
 
 ## 主なコマンド
 
-- 開発タスクの監督起動（新規着手・既存タスクの追加修正）：`{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`
-- 既存 `task-lead` への追指示（方針変更・追加修正）：`{{FACTORY_ROOT}}/bin/factory-git followup --repo <repo> --role task-lead --task <id> --spec-file <path>`（または `orca orchestration send --to dispatch:<task-lead>`）
-- 単発の専門セッション起動（`planner`・`--task` なしの `researcher`/`architect`/`reviewer`）：`{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role researcher|planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
+リポジトリ内で実行するときは `--repo <repo-path>` を省略できる（指定する場合はリポジトリ名ではなく実パスを渡す）。
+
+- 開発タスクの監督起動（新規着手は `--task` なし、既存タスクの追修正時のみ `--task <id>`）：`{{FACTORY_ROOT}}/bin/factory-git launch [--repo <repo-path>] --role task-lead [--task <id>] --title "<主題>" --spec-file <path>`
+- 既存 `task-lead` への追指示（方針変更・追加修正）：`{{FACTORY_ROOT}}/bin/factory-git followup [--repo <repo-path>] --role task-lead --task <id> --spec-file <path>`（または `orca orchestration send --to dispatch:<task-lead>`）
+- 単発の専門セッション起動（`planner`・`--task` なしの `researcher`/`architect`/`reviewer`）：`{{FACTORY_ROOT}}/bin/factory-git launch [--repo <repo-path>] --role researcher|planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
+- `factory.json` の安全な更新（チェック追加・保護ブランチ追加・Preview 設定）：`{{FACTORY_ROOT}}/bin/factory-git config set [--repo <repo-path>] --add-check "<cmd>"`（確認は `config show`。チェック削除や `autonomy` 変更など弱体化操作は人間のみ実行可）
 - 承認後の統合・後片付け（窓口が直接実行）：
-  - PR マージ＋掃除：`gh pr merge <url> ...` のあと `{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome merged-pr --pr <url>`
-  - ローカルマージ＋掃除：`{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome merged-local [--into <branch>]`
-  - タスク破棄：`{{FACTORY_ROOT}}/bin/factory-git close --repo <repo> --task <id> --outcome discarded`
-- 外部 PR 確認用の使い捨てサンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create --repo <repo> --ref <ref>` / `sandbox rm --repo <repo> --name <name>`
+  - PR マージ＋掃除：`gh pr merge <url> ...` のあと `{{FACTORY_ROOT}}/bin/factory-git close [--repo <repo-path>] --task <id> --outcome merged-pr --pr <url>`
+  - ローカルマージ＋掃除：`{{FACTORY_ROOT}}/bin/factory-git close [--repo <repo-path>] --task <id> --outcome merged-local [--into <branch>]`
+  - タスク破棄：`{{FACTORY_ROOT}}/bin/factory-git close [--repo <repo-path>] --task <id> --outcome discarded`
+- 外部 PR 確認用の使い捨てサンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create [--repo <repo-path>] --ref <ref>` / `sandbox rm [--repo <repo-path>] --name <name>`
 - Issue 操作（窓口が直接実行）：`gh issue create --body-file <path> ...` / `gh issue edit ...` / `gh issue close ...`
 - 完了した対話セッションの終了：`{{FACTORY_ROOT}}/bin/factory-git close-session --dispatch <dispatchId>`

@@ -136,11 +136,13 @@ def run_factory_git(
     args: list[str],
     *,
     check: bool = True,
+    cwd: str | Path | None = None,
     env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute the real `bin/factory-git` CLI binary."""
     return subprocess.run(
         [str(FGIT_BIN), *args],
+        cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
         check=check,

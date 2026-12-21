@@ -56,7 +56,9 @@ def is_markdown_path(raw_path: str) -> bool:
 def expand_vars(target: str, cmd: str) -> str:
     if "$" not in target:
         return target
-    known = {**os.environ, **{m.group(1): m.group(2).strip("\"'") for m in ASSIGN_RE.finditer(cmd)}}
+    cleaned_cmd = strip_heredoc_bodies(cmd)
+    known = {k: v for k, v in os.environ.items() if k != "_"}
+    known.update({m.group(1): m.group(2).strip("\"'") for m in ASSIGN_RE.finditer(cleaned_cmd)})
     for _ in range(3):
         target = re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", lambda m: known.get(m.group(1), m.group(0)), target)
     return target

@@ -56,7 +56,14 @@ HANDOVER_FILE = "handover.md"
 DEFAULT_WORK_DIR = ".factory/work"
 AUTONOMY_MODES = frozenset({"standard", "auto"})
 DEFAULT_AUTONOMY = "standard"
-WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md", "research.md"})
+WORK_ACTIVE_FILES = frozenset({"review.md", "draft.md", "report.md", "research.md", "breakdown.md"})
+WORK_ACTIVE_PREFIX_ROLES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("research", frozenset({"concierge", "researcher"})),
+    ("review", frozenset({"concierge", "reviewer"})),
+    ("breakdown", frozenset({"concierge", "task-lead", "planner", "architect"})),
+    ("draft", frozenset({"concierge", "task-lead", "planner", "architect"})),
+    ("report", frozenset({"concierge", "task-lead", "planner", "architect", "reviewer", "worker"})),
+)
 WORKTREE_DESIGN_DIR = ".factory/design"
 WORKTREE_DESIGN_FILES = frozenset({"design.html", "design.md"})
 
@@ -93,6 +100,8 @@ def save_json(path: Path, data: Any) -> None:
 
 @contextmanager
 def _state_lock(main_repo: Path, name: str) -> Iterator[None]:
+    if not main_repo.is_dir() or not (main_repo / ".git").exists():
+        raise SystemExit(f"Not a git repository: {main_repo}")
     lock_path = state_file(main_repo, name)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lock_file:
@@ -185,6 +194,43 @@ def resolve_repo(start: str | Path) -> tuple[Optional[Path], Optional[Path]]:
     return None, None
 
 
+def resolve_cli_repo(raw: Optional[str | Path] = None) -> Path:
+    """Strictly resolve a CLI `--repo` argument (or cwd when omitted) to an existing main git repo.
+
+    Accepts:
+    - `None` / empty string: resolve `Path.cwd()` to its `main_repo`.
+    - Existing directory path (main checkout, worktree, or subdirectory inside a git repo): normalize to `main_repo`.
+    - Bare repo name (no path separators) that matches `cwd`'s `main_repo.name`: resolve to that `main_repo`.
+    Any other non-existent or non-git path fails fast without creating directories or lock files.
+    """
+    _, cwd_main = resolve_repo(Path.cwd())
+    if raw is None or not str(raw).strip():
+        if cwd_main is not None:
+            return cwd_main
+        raise SystemExit("Current directory is not inside a git repository (pass `--repo <repo-path>`).")
+
+    raw_str = str(raw).strip()
+    candidate = Path(raw_str).expanduser()
+    if candidate.exists():
+        if not candidate.is_dir():
+            raise SystemExit(f"Repository path is not a directory: {candidate}")
+        _, main_repo = resolve_repo(candidate)
+        if main_repo is None:
+            raise SystemExit(f"Not a git repository: {candidate.resolve()}")
+        return main_repo
+
+    is_bare_name = "/" not in raw_str and "\\" not in raw_str and raw_str not in (".", "..") and not raw_str.startswith("~")
+    if is_bare_name and cwd_main is not None and cwd_main.name == raw_str:
+        return cwd_main
+
+    if cwd_main is not None:
+        raise SystemExit(
+            f"Repository path not found: {raw_str} "
+            f'(pass `--repo "{cwd_main}"` or omit `--repo` when running inside the repository).'
+        )
+    raise SystemExit(f"Repository path not found: {raw_str} (pass a valid git repository path).")
+
+
 def git_common_dir(repo: Path) -> Path:
     dot_git = repo / ".git"
     if dot_git.is_dir():
@@ -265,6 +311,28 @@ def cleanup_task_docs(main_repo: Path, task_id: str, cfg: Optional[dict[str, Any
     return False
 
 
+def _active_doc_roles(filename: str) -> Optional[frozenset[str]]:
+    """Return allowed roles for a filename under `active/<task>/`, or None if disallowed."""
+    if not filename or filename.startswith(".") or not filename.endswith(".md"):
+        return None
+    stem = filename[:-3]
+    for prefix, roles in WORK_ACTIVE_PREFIX_ROLES:
+        if stem == prefix or (stem.startswith(prefix + "-") and len(stem) > len(prefix) + 1):
+            return roles
+    return None
+
+
+def describe_doc_rules() -> str:
+    """Single source of truth for human-readable `docs_dir` write rules (used in guides and RBAC errors)."""
+    return (
+        "`decisions/<主題>.{md,html}` は `concierge`/`planner`、"
+        "`active/<task>/research[|-*].md` は `concierge`/`researcher`、"
+        "`active/<task>/review[|-*].md` は `concierge`/`reviewer`、"
+        "`active/<task>/{breakdown,draft}[|-*].md` は `concierge`/`task-lead`/`planner`/`architect`、"
+        "`active/<task>/report[|-*].md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ"
+    )
+
+
 def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[str] = None) -> bool:
     """Only well-defined factory working files belong in `docs_dir`, scoped by role."""
     try:
@@ -277,16 +345,32 @@ def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[st
             return False
         return role in (None, "concierge", "planner")
     if len(parts) == 3 and parts[0] == "active":
-        if not (bool(parts[1]) and not parts[1].startswith(".") and parts[2] in WORK_ACTIVE_FILES):
+        if not (bool(parts[1]) and not parts[1].startswith(".")):
             return False
-        fname = parts[2]
-        if fname == "review.md":
-            return role in (None, "concierge", "reviewer")
-        if fname == "research.md":
-            return role in (None, "concierge", "researcher")
-        if fname == "draft.md":
-            return role in (None, "concierge", "task-lead", "planner", "architect")
-        return role in (None, "concierge", "task-lead", "planner", "architect", "reviewer", "worker")
+        allowed_roles = _active_doc_roles(parts[2])
+        if allowed_roles is None:
+            return False
+        return role is None or role in allowed_roles
+    return False
+
+
+def is_allowed_doc_dir(resolved: str | Path, work_dir: str | Path, role: Optional[str] = None) -> bool:
+    """Allow creating valid parent directories under `docs_dir` (e.g. `mkdir -p active/<task>`)."""
+    try:
+        rel = os.path.relpath(os.path.realpath(str(resolved)), os.path.realpath(str(work_dir)))
+    except ValueError:
+        return False
+    if rel == ".":
+        return role != "designer"
+    parts = Path(rel).parts
+    if any(not p or p in (".", "..") or p.startswith(".") for p in parts):
+        return False
+    if parts == ("decisions",):
+        return role in (None, "concierge", "planner")
+    if parts == ("active",):
+        return role != "designer"
+    if len(parts) == 2 and parts[0] == "active":
+        return role != "designer"
     return False
 
 

@@ -498,11 +498,98 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
             (task_lead, f"{FGIT_BIN} close --repo {self.repo} --task T-SH --outcome merged-pr", False),
             (task_lead, f"{FGIT_BIN} close --repo {self.repo} --task T-SH --outcome discarded", False),
             (task_lead, f"{FGIT_BIN} init {self.repo}", False),
+            (concierge, f"{FGIT_BIN} config show --repo {self.repo}", True),
+            (task_lead, f"{FGIT_BIN} config show --repo {self.repo}", True),
+            (concierge, f'{FGIT_BIN} config set --repo {self.repo} --add-check "pnpm test"', True),
+            (concierge, f'{FGIT_BIN} config set --repo {self.repo} --add-protected-branch main', True),
+            (concierge, f'{FGIT_BIN} config set --repo {self.repo} --remove-check "pnpm test"', False),
+            (concierge, f"{FGIT_BIN} config set --repo {self.repo} --clear-checks", False),
+            (concierge, f"{FGIT_BIN} config set --repo {self.repo} --autonomy auto", False),
+            (task_lead, f'{FGIT_BIN} config set --repo {self.repo} --add-check "pnpm test"', False),
         ]
 
         for ctx, cmd, expected_allow in matrix:
             with self.subTest(role=ctx.role, cmd=cmd):
                 verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=ctx.cwd), ctx)
+                self.assertEqual(verdict.allow, expected_allow, verdict.reason)
+
+    def test_shell_state_tracks_cd_pushd_subshells_pipelines_and_last_arg(self) -> None:
+        researcher = make_policy_context("researcher", self.repo, cwd=self.repo)
+        task_lead = make_policy_context("task-lead", self.repo, cwd=self.repo)
+        worker = make_policy_context("worker", self.repo, worktree_root=self.wt, cwd=self.wt)
+        reviewer = make_policy_context("reviewer", self.repo, worktree_root=self.wt, cwd=self.wt)
+        tdir = researcher.tmp_dir
+
+        cases = [
+            ("researcher cd tmp redirect", researcher, f"cd {tdir} && echo ok > chibi-tts.worker.mjs", True),
+            ("task-lead cd tmp sed redirect", task_lead, f"cd {tdir} && sed 's/a/b/' in.md > out-spec.md", True),
+            ("worker mkdir + cd $_ inside worktree", worker, f"mkdir -p {self.wt}/src/tts/chibi && cd $_ && cat > protocol.ts <<'EOF'\nexport const x = 1;\nEOF", True),
+            ("reviewer dynamic mktemp cd + rel redirect", reviewer, 'D=$(mktemp -d); cd "$D/app" && cat > probe.mjs <<\'EOF\'\nconsole.log(1)\nEOF', True),
+            ("reviewer dynamic mktemp cd still blocks factory.json", reviewer, 'D=$(mktemp -d); cd "$D" && echo "{}" > factory.json', False),
+            ("subshell cd does not leak outside parens", researcher, f"(cd {tdir} && echo ok > a.txt) && echo bad > app.py", False),
+            ("pipeline cd does not leak to next cmd", researcher, f"cd {tdir} | cat && echo bad > app.py", False),
+            ("pushd/popd restores repo cwd", researcher, f"pushd {tdir} && echo ok > a.txt && popd && echo bad > app.py", False),
+            ("cd tmp still blocks absolute write into repo", researcher, f"cd {tdir} && echo bad > {self.repo}/app.py", False),
+        ]
+        for label, ctx, cmd, expected_allow in cases:
+            with self.subTest(case=label):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=ctx.cwd), ctx)
+                self.assertEqual(verdict.allow, expected_allow, verdict.reason)
+
+    def test_shell_inplace_and_file_write_commands_enforce_protected_files_and_rbac(self) -> None:
+        task_lead = make_policy_context("task-lead", self.repo, cwd=self.repo)
+        worker = make_policy_context("worker", self.repo, worktree_root=self.wt, cwd=self.wt)
+        planner = make_policy_context("planner", self.repo, cwd=self.repo)
+
+        cases = [
+            ("task-lead sed -i '' factory.json blocked", task_lead, "sed -i '' 's/\\[\\]/[\"pnpm test\"]/' factory.json", False),
+            ("task-lead GNU sed -i factory.json blocked", task_lead, "sed -i 's/a/b/' factory.json", False),
+            ("task-lead read-only sed factory.json allowed", task_lead, "sed -n '1,5p' factory.json", True),
+            ("worker sed -i worktree source allowed", worker, "sed -i '' 's/a/b/' app.py", True),
+            ("worker sed -i factory.json blocked", worker, "sed -i '' 's/a/b/' factory.json", False),
+            ("task-lead cp into factory.json blocked", task_lead, f"cp {task_lead.tmp_dir}/f.json factory.json", False),
+            ("task-lead mv into settings.local.json blocked", task_lead, f"mv {task_lead.tmp_dir}/s.json .claude/settings.local.json", False),
+            ("task-lead tee factory.json blocked", task_lead, "echo '{}' | tee factory.json", False),
+            ("task-lead rm sessions.json blocked", task_lead, "rm -f .factory/sessions.json", False),
+            ("task-lead perl -i factory.json blocked", task_lead, "perl -i -pe 's/a/b/' factory.json", False),
+            ("task-lead python3 -c write factory.json blocked", task_lead, 'python3 -c \'open("factory.json","w").write("{}")\'', False),
+            ("planner mkdir valid active task dir allowed", planner, "mkdir -p .factory/work/active/T-NEW", True),
+            ("planner mkdir arbitrary .factory dir blocked", planner, "mkdir -p .factory/specs", False),
+        ]
+        for label, ctx, cmd, expected_allow in cases:
+            with self.subTest(case=label):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=ctx.cwd), ctx)
+                self.assertEqual(verdict.allow, expected_allow, verdict.reason)
+
+    def test_bundled_short_flags_and_readonly_git_commands_are_allowed(self) -> None:
+        reviewer = make_policy_context("reviewer", self.repo, worktree_root=self.wt, cwd=self.wt)
+        cases = [
+            ("git branch -avv", True),
+            ("git branch -av", True),
+            ("git branch -rvv", True),
+            ("git branch -lv", True),
+            ("git branch --list -- 'factory/*'", True),
+            ("git remote -vv", True),
+            ("git show-ref", True),
+            ("git stash list", True),
+            ("git stash show", True),
+            ("git tag -l", True),
+            ("git config --get user.name", True),
+            ("git config --list", True),
+            ("git symbolic-ref HEAD", True),
+            ("git reflog show", True),
+            ("git submodule status", True),
+            ("git diff --help", True),
+            ("git branch new-branch", False),
+            ("git tag v1.0", False),
+            ("git config user.name foo", False),
+            ("git symbolic-ref HEAD refs/heads/x", False),
+            ("git diff --output=out.patch", False),
+            ("git hash-object -w app.py", False),
+        ]
+        for cmd, expected_allow in cases:
+            with self.subTest(cmd=cmd):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.wt), reviewer)
                 self.assertEqual(verdict.allow, expected_allow, verdict.reason)
 
 

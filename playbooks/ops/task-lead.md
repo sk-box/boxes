@@ -1,6 +1,6 @@
 # タスク実行監督（`ops/task-lead.md`）
 
-1 タスクの下調べ・設計・デザイン・実装・独立レビュー・`finish`・PR 作成・完了掃除までを、窓口（`concierge`）へ中間ノイズを漏らさずに完遂するための手順書。工程遷移とゲート条件は `blueprint.yaml`、伝え方は `conventions/reply.md` に従う。
+1 タスクの下調べ・設計・デザイン・実装・独立レビュー・`finish`・PR 作成・実画面準備までを、窓口（`concierge`）へ中間ノイズを漏らさずに完遂するための手順書（承認後のマージ・`close` は `concierge` 専任）。工程遷移とゲート条件は `blueprint.yaml`、伝え方は `conventions/reply.md` に従う。
 
 工場 CLI：`{{FACTORY_ROOT}}/bin/factory-git`
 
@@ -18,7 +18,7 @@
 - 配下ヘルパーへ渡す spec には、目的と完了条件、対象範囲と対象外（Non-Goals）、一次資料のパス（元 Issue URL・`decisions/`・`active/<task>/research.md`・`.factory/design/`・`active/<task>/report.md`）、出力先と返却してほしい要点の 4 要素を揃える。
 - 新規設計・UI 変更・外部仕様・過去経緯・既存コードや実画面の確認が要るタスクでは、先に配下で `researcher`（`--task <id>`）を起動して `active/<task>/research.md` を作らせてから `designer` / `architect` / `worker` へ渡す（既存規約内で閉じた局所変更や文言修正はスキップ）。元 Issue 自体が曖昧で調査の問いが立たないときだけ `concierge` へ確認を上げ、対象が一意なら確認せず進める。`researcher` への spec には問い・確認対象・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` の一次ソース数や未確認ギャップが基準に満たなければ差し戻す。
 - 元 Issue の完了条件・制約・エッジケースは `task-lead` が勝手に要約し直したり削ったりせず、一次資料の原文またはパスをそのまま引き継ぐ。
-- 独立 `reviewer` には元仕様・確定デザイン・技術設計・実差分だけを渡し、`worker` の完了報告や前回周回の `review.md` 全文を持ち込まない（文脈汚染の防止）。
+- 独立 `reviewer` には元仕様・確定デザイン・技術設計・実差分だけを渡し、`worker` の完了報告や前回周回の `review.md` 全文を持ち込まない（文脈汚染の防止）。ただし、sandbox を使わずに前回 `reviewer` が挙げた P0/P1 指摘が直ったかを 1 周目でピンポイント再確認するときや、方針そのままの局所修正を `worker` へ渡すときは `factory-git followup` で同一セッションを継続する（`blueprint.yaml` の `review` / `bugfix` に準拠）。
 
 ### ループ打ち切りと方針変更時の整合（サーキットブレーカー）
 - レビュー指摘や不具合修正で同じ原因のやり直しが 2 周目に入ったら、`followup` を続けずコンテキストを切った新規 `launch` へ切り替える（設計や前提の読み違いも同様）。
@@ -39,16 +39,18 @@
 
 ## 主なコマンド
 
+リポジトリ内で実行するときは `--repo <repo-path>` を省略できる（指定する場合はリポジトリ名ではなく実パスを渡す）。
+
 - ヘルパー起動：
-  `{{FACTORY_ROOT}}/bin/factory-git launch --repo <repo> --role researcher|architect|designer|worker|reviewer|planner [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`
+  `{{FACTORY_ROOT}}/bin/factory-git launch [--repo <repo-path>] --role researcher|architect|designer|worker|reviewer|planner [--playbook <name>] [--task <id>] --title "<title>" --spec-file <path>`
 - タスク限定 Git / PR 操作（`task-lead` が直接実行）：
-  - worktree 作成：`{{FACTORY_ROOT}}/bin/factory-git start --repo <repo> --task <id> --title "<title>" --mode orca`
-  - チェック＆ブランチコミット：`{{FACTORY_ROOT}}/bin/factory-git finish --repo <repo> --task <id>`
-  - タスクブランチの push：`{{FACTORY_ROOT}}/bin/factory-git push --repo <repo> --task <id>`
-  - worktree 限定の安全 rebase（競合時自動 `--abort`）：`{{FACTORY_ROOT}}/bin/factory-git rebase --repo <repo> --task <id>`
-  - PR 作成（自動 push 付き）／更新：`{{FACTORY_ROOT}}/bin/factory-git pr create --repo <repo> --task <id> --body-file <draft.md>` / `pr edit --repo <repo> --task <id> --body-file <draft.md>`
-  - 検証用サンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create --repo <repo> --task <id>` / `sandbox rm --repo <repo> --name <name>`
+  - worktree 作成：`{{FACTORY_ROOT}}/bin/factory-git start [--repo <repo-path>] --task <id> --title "<title>" --mode orca`
+  - チェック＆ブランチコミット：`{{FACTORY_ROOT}}/bin/factory-git finish [--repo <repo-path>] --task <id>`
+  - タスクブランチの push：`{{FACTORY_ROOT}}/bin/factory-git push [--repo <repo-path>] --task <id>`
+  - worktree 限定の安全 rebase（競合時自動 `--abort`）：`{{FACTORY_ROOT}}/bin/factory-git rebase [--repo <repo-path>] --task <id>`
+  - PR 作成（自動 push 付き）／更新：`{{FACTORY_ROOT}}/bin/factory-git pr create [--repo <repo-path>] --task <id> --body-file <draft.md>` / `pr edit [--repo <repo-path>] --task <id> --body-file <draft.md>`
+  - 検証用サンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create [--repo <repo-path>] --task <id>` / `sandbox rm [--repo <repo-path>] --name <name>`
 - 同一文脈での追指示（`worker` / `reviewer`）：
-  `{{FACTORY_ROOT}}/bin/factory-git followup --repo <repo> --role worker|reviewer --task <id> --spec-file <path>`
+  `{{FACTORY_ROOT}}/bin/factory-git followup [--repo <repo-path>] --role worker|reviewer --task <id> --spec-file <path>`
 - 完了した対話／デザインヘルパーの終了：
   `{{FACTORY_ROOT}}/bin/factory-git close-session --dispatch <dispatchId>`

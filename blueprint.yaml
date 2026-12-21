@@ -12,6 +12,7 @@ blueprint:
         初回合意後はタスクを小さな縦切りスライスへ細分化して進め、工程が進むごと（research の一次事実・breakdown のスライス計画・design / architecture の UI 状態や設計判断・各スライス統合後の完了範囲と実画面 URL）に
         concierge または planner が同じ decisions/<主題>.html を v1・v2・v3… へ上書き版上げして育て、判断ログを decisions/<主題>.md へ集約する（ユーザーは同じブラウザタブの再読み込みでいつでも最新版を確認できる）。
         想定内の微調整は更新履歴を残して同一ゴール内のソフトゲート（kind: soft）を自律通過し、ゴール全体が動く状態になった最後だけ育ち切った decisions/<主題>.html・実画面・成果物・判断ログを一括報告する。
+        0→1 リポでテスト基盤が整ったら concierge が `factory-git config set --add-check <cmd>` で checks を登録する。
         仮ゴールの前提が大きく覆る方針転換と hard_gates に該当する場面だけは必ず停止して再合意を得る。
         別ベンダー独立レビュー・テスト通過（checks / preMergeChecks）・Hook ガードレール（SAFETY / protectedBranches / RBAC）は維持する。
     hard_gates:
@@ -33,7 +34,7 @@ blueprint:
       - stage: issue
         when: Issue の新規起票または更新
       - stage: deliver
-        when: 開発タスクの着手および既存タスク・PR への追加修正すべて（タスク内下調べ・UI デザイン・技術設計・実装・軽微修正・独立レビュー・finish・PR 作成・close を task-lead 1 本へ預ける。窓口からの worker / designer / タスク内 reviewer・architect・researcher 直接起動はフックで禁止）
+        when: 開発タスクの着手および既存タスク・PR への追加修正すべて（タスク内下調べ・UI デザイン・技術設計・実装・軽微修正・独立レビュー・finish・PR 作成までを task-lead 1 本へ預ける。承認後のマージ・close は concierge 専任。窓口からの worker / designer / タスク内 reviewer・architect・researcher 直接起動はフックで禁止）
       - stage: external_review
         when: 外部 PR のレビュー（--task なし）
       - stage: external_message
@@ -44,12 +45,12 @@ blueprint:
       role: researcher
       playbook: research/investigate
       invoke: >-
-        factory-git launch --repo <repo> --role researcher --title "<主題>" [--task <id>] --spec-file <path>
+        factory-git launch [--repo <repo-path>] --role researcher --title "<主題>" [--task <id>] --spec-file <path>
         （単独調査および discuss / issue / external_message 前段は concierge が --task なしで起動し、
         開発タスク内の design / architecture / implement 前段は task-lead が --task <id> 付きで起動する。
         spec には合意した調査計画（目的・対象・判断軸・出力）・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。
         返ってきた research.md の一次ソース数・最低基準・未確認ギャップを確認し、不足があれば差し戻す）
-      outputs: active/<タスクまたは主題>/research.md
+      outputs: active/<タスクまたは主題>/research.md（複数観点時は research-<観点>.md 可）
       gates:
         scope_confirm:
           kind: soft
@@ -77,7 +78,7 @@ blueprint:
       role: planner
       playbook: planning/discussion
       invoke: >-
-        factory-git launch --repo <repo> --role planner --playbook planning/discussion
+        factory-git launch [--repo <repo-path>] --role planner --playbook planning/discussion
         --discussion-context <経緯> --title "<主題>" --spec-file <path>
         （ユーザーにそのタブへ移ってもらい、完了後に close-session で閉じる）
       outputs: decisions/<主題>.md
@@ -95,9 +96,9 @@ blueprint:
       role: planner
       playbook: planning/task-breakdown
       invoke: >-
-        factory-git launch --repo <repo> --role planner --playbook planning/task-breakdown
+        factory-git launch [--repo <repo-path>] --role planner --playbook planning/task-breakdown
         --title "<テーマ>" --spec-file <path>
-      outputs: 切り分け案
+      outputs: active/<タスクまたは主題>/breakdown.md（または draft.md）
       gates:
         plan_confirm:
           kind: soft
@@ -113,10 +114,10 @@ blueprint:
       role: planner
       playbook: planning/issue
       invoke: >-
-        factory-git launch --repo <repo> --role planner --playbook planning/issue
+        factory-git launch [--repo <repo-path>] --role planner --playbook planning/issue
         --title "<題名>" --spec-file <path>
         （一次情報・背景・制約・一次資料リンクを渡す）
-      outputs: /tmp/factory/<repo>/issue-*.md
+      outputs: /tmp/factory/<リポ名>/issue-*.md
       to: issue_apply
 
     issue_apply:
@@ -132,8 +133,8 @@ blueprint:
       role: task-lead
       playbook: ops/task-lead
       invoke: >-
-        factory-git launch --repo <repo> --role task-lead [--task <id>] --title "<主題>" --spec-file <path>
-        （元 Issue の完了条件・Non-Goals・対象範囲・参照する一次資料・期待する開始工程を渡す。
+        factory-git launch [--repo <repo-path>] --role task-lead [--task <id>] --title "<主題>" --spec-file <path>
+        （既存タスクの追修正時のみ --task <id> を付ける。元 Issue の完了条件・Non-Goals・対象範囲・参照する一次資料・期待する開始工程を渡す。
         task-lead は担当タスク限定の factory-git（start / finish / push / rebase / pr create|edit / sandbox）を直接実行しつつ、
         配下ヘルパーで research / design / architecture / implement / review / bugfix を進めて PR 作成・実画面準備までを完結させる。
         途中の人間ゲート（lofi_confirm / hifi_confirm / 本物の設計分岐）だけ orca orchestration ask（--wait なし・先行進行なし）で窓口へ上げ、
@@ -157,7 +158,7 @@ blueprint:
       role: architect
       playbook: dev/architecture
       invoke: >-
-        factory-git launch --repo <repo> --role architect --playbook dev/architecture
+        factory-git launch [--repo <repo-path>] --role architect --playbook dev/architecture
         --title "<主題>" [--task <id>] --spec-file <path>
         （worktree 作成済みのタスクがあるときだけ --task <id> を付ける）
       outputs: active/<タスクまたは主題>/report.md
@@ -173,8 +174,8 @@ blueprint:
       role: designer
       playbook: design/ui-design
       invoke: >-
-        task-lead が `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で worktree を作成し、
-        factory-git launch --repo <repo> --role designer --task <id> --spec-file <path>
+        task-lead が `factory-git start [--repo <repo-path>] --task <id> --title "<title>" --mode orca` で worktree を作成し、
+        factory-git launch [--repo <repo-path>] --role designer --task <id> --spec-file <path>
         （ゴール・対象スコープ・後続 Issue へ残す領域・制約・一次資料パスを渡す。既存画面への追加はページ配置・整合・空/読込の流儀を先に決める）
       outputs: <worktree>/.factory/design/{design.html, design.md}
       gates:
@@ -202,8 +203,8 @@ blueprint:
         - dev/backend
         - dev/bugfix
       invoke: >-
-        worktree が未作成なら task-lead が `factory-git start --repo <repo> --task <id> --title "<title>" --mode orca` で作成し、
-        factory-git launch --repo <repo> --role worker --playbook dev/frontend|dev/backend|dev/bugfix
+        worktree が未作成なら task-lead が `factory-git start [--repo <repo-path>] --task <id> --title "<title>" --mode orca` で作成し、
+        factory-git launch [--repo <repo-path>] --role worker --playbook dev/frontend|dev/backend|dev/bugfix
         --task <id> --spec-file <path>
         （元 Issue の完了条件・Non-Goals・確定デザイン／技術設計（あれば）・対象テスト／checks コマンドを渡し、未確定の仮説や議論ログ・細かい実装手順の押し付けは入れない）
       outputs: worktree 上の実装・対象自動テスト・factory.json チェック通過
@@ -217,12 +218,12 @@ blueprint:
       role: reviewer
       playbook: dev/review
       invoke: >-
-        初回独立レビュー・設計変更や広範囲の書き直し後・前回レビューの思い込みを切って初見で見直したいときは、
-        factory-git launch --repo <repo> --role reviewer --task <id> --spec-file <path> でコンテキストなし新規起動する
+        初回独立レビュー・設計変更や広範囲の書き直し後・前回レビューの思い込みを切って初見で見直したいとき・sandbox 破棄後は、
+        factory-git launch [--repo <repo-path>] --role reviewer --task <id> --spec-file <path> でコンテキストなし新規起動する
         （元 Issue の完了条件・確定デザイン（あれば）・技術設計 active/<task>/report.md（あれば）・実装 spec・出力先 active/<task>/review.md だけを渡し、worker の完了報告や前回周回の review.md 全文は渡さない。
-        本命 worktree を汚さずに再現テスト等を書いて動かしたいときだけ、任意で事前に task-lead が `factory-git sandbox create --repo <repo> --task <id>` を作って `--sandbox <name>` を付けて起動し、完了後に `factory-git sandbox rm` で破棄する）。
-        前回自分が挙げた P0/P1 指摘や軽微修正が想定どおり直ったかのピンポイント再確認は、
-        factory-git followup --repo <repo> --role reviewer --task <id> --spec-file <path> で同一セッションへコンテキスト継続で送る
+        本命 worktree を汚さずに再現テスト等を書いて動かしたいときだけ、任意で事前に task-lead が `factory-git sandbox create [--repo <repo-path>] --task <id>` を作って `--sandbox <name>` を付けて起動し、完了後に `factory-git sandbox rm` で破棄する）。
+        sandbox を使わずに前回自分が挙げた P0/P1 指摘や軽微修正が想定どおり直ったかを 1 周目でピンポイント再確認するときは、
+        factory-git followup [--repo <repo-path>] --role reviewer --task <id> --spec-file <path> で同一セッションへコンテキスト継続で送る
       outputs: active/<task>/review.md
       to:
         - stage: bugfix
@@ -234,11 +235,11 @@ blueprint:
       role: worker
       playbook: dev/bugfix
       invoke: >-
-        設計・方針がそのままの局所修正（人間確認後の文言・スタイル・軽微 UI 調整、P2 修正、再現箇所が単一で明確な P1 修正）は、
-        factory-git followup --repo <repo> --role worker --task <id> --spec-file <path> で同一セッションへコンテキスト継続で送る。
+        設計・方針がそのままの局所修正（人間確認後の文言・スタイル・軽微 UI 調整、対応を決めた P2 修正、再現箇所が単一で明確な P1 修正）は、
+        factory-git followup [--repo <repo-path>] --role worker --task <id> --spec-file <path> で同一セッションへコンテキスト継続で送る。
         設計・アプローチのやり直し、同じ指摘で 2 周目に入るループ、仕様や前提の読み違いが見つかったときは、
-        factory-git launch --repo <repo> --role worker --playbook dev/bugfix --task <id> --spec-file <path> でコンテキストなし新規起動する
-        （直近 1 回分の P0/P1 の再現事実（該当箇所・再現コマンド・実出力・本来の挙動）だけを渡し、P2・Dropped・修正案の推測・古い周回の履歴は渡さない。再現テスト先行で修正）
+        factory-git launch [--repo <repo-path>] --role worker --playbook dev/bugfix --task <id> --spec-file <path> でコンテキストなし新規起動する
+        （直近 1 回分の対象指摘の再現事実（該当箇所・再現コマンド・実出力・本来の挙動）だけを渡し、Dropped・修正案の推測・古い周回の履歴は渡さない。再現テスト先行で修正）
       outputs: 修正済みコードと回帰テスト通過
       to: review
 
@@ -246,9 +247,9 @@ blueprint:
       role: task-lead
       playbook: ops/task-lead
       invoke: >-
-        task-lead 自身が `factory-git finish --repo <repo> --task <id>`（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を実行する。
+        task-lead 自身が `factory-git finish [--repo <repo-path>] --task <id>`（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を実行する。
         通常開発の PR 経路は、task-lead が手元の元 Issue・完了報告・review.md から active/<task>/draft.md を直接用意し（専用 planner は起動しない）、
-        事前確認で止めずにそのまま `factory-git pr create --repo <repo> --task <id> --body-file <draft.md>`（既存 PR 追修正は `factory-git push` ＋必要に応じ `factory-git pr edit`）まで完了させる
+        事前確認で止めずにそのまま `factory-git pr create [--repo <repo-path>] --task <id> --body-file <draft.md>`（既存 PR 追修正は `factory-git push` ＋必要に応じ `factory-git pr edit`）まで完了させる
         （本番反映や外部公開リポへの PR 公開だけは作成前に承認を得る）
       outputs: コミット済みブランチ（通常開発の PR 経路は作成済み PR URL を含む）
       gates:
@@ -271,9 +272,9 @@ blueprint:
       playbook: ops/concierge
       invoke: >-
         人間承認後に concierge 自身が直接実行する。
-        ローカルマージは `factory-git close --repo <repo> --task <id> --outcome merged-local`、
-        PR 経路は `gh pr merge` のあと `factory-git close --repo <repo> --task <id> --outcome merged-pr --pr <url>`（自動で対象ブランチを fetch / fast-forward 同期して掃除）を実行する。
-        破棄は `factory-git close --repo <repo> --task <id> --outcome discarded`
+        ローカルマージは `factory-git close [--repo <repo-path>] --task <id> --outcome merged-local`、
+        PR 経路は `gh pr merge` のあと `factory-git close [--repo <repo-path>] --task <id> --outcome merged-pr --pr <url>`（自動で対象ブランチを fetch / fast-forward 同期して掃除）を実行する。
+        破棄は `factory-git close [--repo <repo-path>] --task <id> --outcome discarded`
       outputs: 統合完了と worktree 掃除
       to: end
 
@@ -281,8 +282,8 @@ blueprint:
       role: reviewer
       playbook: dev/review
       invoke: >-
-        factory-git launch --repo <repo> --role reviewer --title "<PR>" --spec-file <path>
-        （対象 ref を手元で動かして確認したいときだけ、任意で事前に concierge が `factory-git sandbox create --repo <repo> --ref <ref>` を作って `--sandbox <name>` を付けて起動し、完了後に `factory-git sandbox rm` で破棄する）
+        factory-git launch [--repo <repo-path>] --role reviewer --title "<PR>" --spec-file <path>
+        （対象 ref を手元で動かして確認したいときだけ、任意で事前に concierge が `factory-git sandbox create [--repo <repo-path>] --ref <ref>` を作って `--sandbox <name>` を付けて起動し、完了後に `factory-git sandbox rm` で破棄する）
       outputs: active/<対象>/review.md
       to: end
 
@@ -290,9 +291,9 @@ blueprint:
       role: planner
       invoke: >-
         対象スレッド・Issue・PR の全履歴を確認したうえで、
-        factory-git launch --repo <repo> --role planner --title "<件名>" --spec-file <path>
-        （相手に応じて client-reply または dev-feedback スキルに沿って active/<task>/draft.md へ下書き）
-      outputs: active/<task>/draft.md
+        factory-git launch [--repo <repo-path>] --role planner --title "<件名>" --spec-file <path>
+        （相手・目的に合った文体と構成で active/<主題>/draft.md へ下書き）
+      outputs: active/<主題>/draft.md
       gates:
         message_confirm:
           kind: hard

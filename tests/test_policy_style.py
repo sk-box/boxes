@@ -211,6 +211,31 @@ class InlineVisualPolicyTests(_SharedStyleRepoMixin):
 
         self.assertTrue(verdict.allow, verdict.reason)
 
+    def test_non_visual_chat_scratch_operations_do_not_trigger_inline_visual_style_error(self) -> None:
+        scratch_dir = os.path.realpath(os.path.expanduser("~/Library/Application Support/orca/chat-scratch/sess-audio"))
+        base_worker = make_policy_context("worker", self.repo, worktree_root=self.wt)
+        worker = make_policy_context(
+            "worker",
+            self.repo,
+            worktree_root=self.wt,
+            scratch_dirs=(scratch_dir, *base_worker.scratch_dirs),
+        )
+        ok_cases = [
+            ("mkdir chat-scratch dir", shell_tool_event(f'mkdir -p "{scratch_dir}"', cwd=self.wt)),
+            ("write wav file to own chat-scratch", write_tool_event(Path(scratch_dir) / "sample.wav", content="RIFF")),
+            ("python audio helper in chat-scratch", shell_tool_event('python3 -c \'import os; print(os.environ.get("ORCA_CHAT_SCRATCH_DIR", "") + "/a.wav")\'', cwd=self.wt)),
+        ]
+        for label, ev in ok_cases:
+            with self.subTest(ok=label):
+                verdict = policy.decide_pre_tool_use(ev, worker)
+                self.assertTrue(verdict.allow, verdict.reason)
+
+        for ext in ("report.html", "chart.htm", "diagram.svg"):
+            with self.subTest(blocked_visual=ext):
+                verdict = policy.decide_pre_tool_use(write_tool_event(Path(scratch_dir) / ext, content="<svg/>"), worker)
+                self.assertFalse(verdict.allow)
+                self.assertEqual(verdict.code, "STYLE")
+
 
 class ReplyStylePolicyTests(unittest.TestCase):
     """Stop-hook reply style checks enforce the 6 deterministic rules while avoiding code and report-frame false positives."""

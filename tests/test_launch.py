@@ -874,6 +874,38 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         self.assertTrue(auto_keep["keepOpen"])
         self.assertIn("--keep-open", auto_keep["command"])
 
+    def test_architect_defaults_to_dev_architecture_playbook_and_sandbox_launch_does_not_overwrite_dispatch(self) -> None:
+        with clean_factory_env():
+            arch = launch.launch_session(
+                self.repo,
+                role="architect",
+                spec_text="設計検討",
+                dry_run=True,
+            )
+        self.assertEqual(arch["playbooks"], ["dev/architecture"])
+
+        run_factory_git(["start", "--repo", str(self.repo), "--task", "T-SB", "--title", "Sandbox review"])
+        tasks.record_task_dispatch(self.repo, "T-SB", "reviewer", "disp_main_rev")
+        run_factory_git(["sandbox", "create", "--repo", str(self.repo), "--task", "T-SB", "--name", "sandbox-probe"])
+        sandboxes = tasks.load_sandboxes(self.repo)
+        self.assertNotIn("sandbox-sandbox-", Path(sandboxes["sandbox-probe"]["worktreePath"]).name)
+
+        mock_env = create_mock_orca(
+            self.base / "mock_bin_sb",
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "print(json.dumps({'ok': True, 'result': {'dispatchId': 'disp_sb_rev'}}))\n",
+        )
+        sb_launch = json.loads(
+            run_factory_git(
+                ["launch", "--repo", str(self.repo), "--role", "reviewer", "--task", "T-SB", "--sandbox", "sandbox-probe", "--spec", "Verify"],
+                env_extra=mock_env,
+            ).stdout
+        )
+        self.assertEqual(sb_launch["dispatchId"], "disp_sb_rev")
+        # Sandbox reviewer dispatch must not overwrite the main task's follow-up dispatch
+        self.assertEqual(tasks.get_task_dispatch(self.repo, "T-SB", "reviewer"), "disp_main_rev")
+
 
 if __name__ == "__main__":
     unittest.main()

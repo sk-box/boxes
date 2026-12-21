@@ -67,14 +67,14 @@ Issue #42 を進めて。設計から実装・別ベンダーレビュー・PR �
 
 | Role | 担当 | 書き込み範囲 |
 |---|---|---|
-| [concierge](./roles/concierge.md) | 窓口・委譲・承認後のマージと Issue 操作 | 作業メモ・承認後の統合 |
-| [task-lead](./roles/task-lead.md) | 1 タスク専属の実行監督 | 担当タスクの `factory-git` のみ |
-| [researcher](./roles/researcher.md) | 一次情報・Web・実例・コード・実画面の調査 | Read-Only + `research.md` |
-| [planner](./roles/planner.md) | 要件整理・タスク分解・Issue 下書き・議論 | Read-Only + `decisions/`・下書き |
-| [architect](./roles/architect.md) | 技術設計 | Read-Only + レポート |
-| [designer](./roles/designer.md) | UI デザイン（Lo-Fi → Hi-Fi） | worktree 内 `.factory/design/` のみ |
-| [worker](./roles/worker.md) | 実装・テスト | 担当 worktree のソースのみ（Git 禁止） |
-| [reviewer](./roles/reviewer.md) | 別ベンダーでの独立レビュー | Read-Only + レビュー結果 |
+| [concierge](./roles/concierge.md) | 窓口・委譲・承認後のマージと Issue 操作 | 作業フォルダ・承認後の統合・`factory-git config set`（強化のみ） |
+| [task-lead](./roles/task-lead.md) | 1 タスク専属の実行監督 | 担当タスクの `factory-git`・`active/<task>/{draft,report}.md` |
+| [researcher](./roles/researcher.md) | 一次情報・Web・実例・コード・実画面の調査 | Read-Only + `active/<task>/research[|-*].md` |
+| [planner](./roles/planner.md) | 要件整理・タスク分解・Issue 下書き・議論 | Read-Only + `decisions/`・`active/<task>/{breakdown,draft,report}.md` |
+| [architect](./roles/architect.md) | 技術設計 | Read-Only + `active/<task>/{report,draft}.md`・登録 sandbox |
+| [designer](./roles/designer.md) | UI デザイン（Lo-Fi → Hi-Fi） | worktree 内 `.factory/design/`・一時置き場 |
+| [worker](./roles/worker.md) | 実装・テスト | 担当 worktree・`active/<task>/report.md`・一時置き場（Git 禁止） |
+| [reviewer](./roles/reviewer.md) | 別ベンダーでの独立レビュー | Read-Only + `active/<task>/review[|-*].md`・登録 sandbox |
 
 詳しい工程遷移は [blueprint.yaml](./blueprint.yaml)、領域別の手順書は [playbooks/](./playbooks)、共通規約は [conventions/reply.md](./conventions/reply.md)、参考資料は [references/](./references) に定義しています。
 
@@ -95,7 +95,7 @@ Issue #42 を進めて。設計から実装・別ベンダーレビュー・PR �
 
 - `factory-git start` 時に空きポートを自動採番して `.factory/tasks.json` と worktree 内 `.factory/preview.env` へ記録し、ホスト常駐の共有 Caddy Admin API（既定 `http://127.0.0.1:2019`）へ `<task>.<domain>` のルートを登録します。
 - `factory-git launch` でタスク付きセッションを起動すると、割り当て済みポート・Preview URL・`.factory/preview.env` パスが自動で引き継がれます。
-- `factory-git close` 時にルートを削除し、Caddy 再起動後も `factory-git preview sync --repo <repo>` で稼働中タスク分のルートを冪等に再同期できます（確認用コマンド：`factory-git preview url` / `factory-git preview env`）。
+- `factory-git close` 時にルートを削除し、Caddy 再起動後も `factory-git preview sync [--repo <repo-path>]` で稼働中タスク分のルートを冪等に再同期できます（確認用コマンド：`factory-git preview url` / `factory-git preview env`）。
 - Caddy 未起動時は既定で警告を出して `http://127.0.0.1:<port>` へ自動フォールバックします（`requireProxy: true` 指定時のみエラーで停止）。
 
 ## 自律進行モード（`autonomy: "auto"`）

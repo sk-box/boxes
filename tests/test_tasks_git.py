@@ -25,6 +25,8 @@ from helpers import (
     run_git,
 )
 
+from factory import tasks
+
 
 class _IsolatedGitOpsTestCase(unittest.TestCase):
     """Provides a fresh factory repository per test method for real git-ops CLI specifications."""
@@ -574,6 +576,93 @@ class TaskScopedWrapperAndSyncTests(_IsolatedGitOpsTestCase):
         self.assertFalse(closed2["targetSynced"])
         self.assertFalse(wt2.exists())
         self.assertEqual((self.repo / "local_note.txt").read_text(encoding="utf-8"), "keep me untouched\n")
+
+    def test_cli_repo_resolution_prevents_stray_lock_dirs_and_supports_omit_or_worktree_cwd(self) -> None:
+        # Non-existent repo name outside matching repo fails fast and never creates stray `<cwd>/<name>/.factory`
+        bad = run_factory_git(["start", "--repo", "no-such-repo", "--task", "BAD-1", "--title", "Bad"], cwd=self.repo, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse((self.repo / "no-such-repo").exists())
+
+        # Bare repo name matching current repo resolves cleanly without creating `<repo>/<repo>/.factory`
+        st_bare = json.loads(run_factory_git(["status", "--repo", self.repo.name], cwd=self.repo).stdout)
+        self.assertEqual(Path(st_bare["repo"]).resolve(), self.repo.resolve())
+        self.assertFalse((self.repo / self.repo.name).exists())
+
+        # Omitting --repo from inside main repo or inside a task worktree resolves to main_repo
+        t = json.loads(run_factory_git(["start", "--task", "OMIT-1", "--title", "Omit Repo"], cwd=self.repo).stdout)
+        wt = Path(t["worktreePath"]).resolve()
+        self.assertEqual(t["branch"], "factory/OMIT-1-omit-repo")
+        st_from_wt = json.loads(run_factory_git(["status"], cwd=wt).stdout)
+        self.assertEqual(Path(st_from_wt["repo"]).resolve(), self.repo.resolve())
+        self.assertEqual(len(st_from_wt["tasks"]), 1)
+
+    def test_task_slug_avoids_duplicate_suffixes_and_non_ascii_placeholder(self) -> None:
+        cases = [
+            ("560", "fix auth", "560-fix-auth"),
+            ("issue-750", "Issue 750", "issue-750"),
+            ("issue-750", "Issue 750 action plan", "issue-750-action-plan"),
+            ("issue-42", "検索改善", "issue-42"),
+            ("avatar-voice-mvp-s1-2d-foundation", "S1 2D foundation", "avatar-voice-mvp-s1-2d-foundation"),
+            ("fix-admin-documents-middleware", "documents middleware", "fix-admin-documents-middleware"),
+        ]
+        for task_id, title, expected in cases:
+            with self.subTest(task_id=task_id, title=title):
+                self.assertEqual(tasks.task_slug(task_id, title), expected)
+
+        t = json.loads(
+            run_factory_git(
+                ["start", "--repo", str(self.repo), "--task", "avatar-voice-mvp-s1-2d-foundation", "--title", "S1 2D foundation"]
+            ).stdout
+        )
+        self.assertEqual(t["branch"], "factory/avatar-voice-mvp-s1-2d-foundation")
+        self.assertEqual(Path(t["worktreePath"]).name, "avatar-voice-mvp-s1-2d-foundation")
+
+    def test_config_show_set_and_init_existing_guard(self) -> None:
+        # Existing factory.json rejects config flags on `init` instead of silently ignoring them
+        bad_init = run_factory_git(["init", str(self.repo), "--check", "pytest -q"], check=False)
+        self.assertNotEqual(bad_init.returncode, 0)
+        # Re-wiring without config flags remains idempotent
+        rewire = json.loads(run_factory_git(["init", str(self.repo)]).stdout)
+        self.assertEqual(rewire["status"], "initialized")
+
+        # `config set` validates and updates checks, preMergeChecks, protectedBranches, and preview
+        updated = json.loads(
+            run_factory_git(
+                [
+                    "config",
+                    "set",
+                    "--add-check",
+                    "pnpm typecheck",
+                    "--add-check",
+                    "pnpm test",
+                    "--add-pre-merge-check",
+                    "pnpm build",
+                    "--add-protected-branch",
+                    "main",
+                    "--preview-json",
+                    '{"domain":"demo.localhost","services":{"web":{"env":"PORT","portRange":[3300,3310]}}}',
+                ],
+                cwd=self.repo,
+            ).stdout
+        )
+        self.assertEqual(updated["config"]["checks"][-2:], ["pnpm typecheck", "pnpm test"])
+        self.assertEqual(updated["config"]["preMergeChecks"], ["pnpm build"])
+        self.assertEqual(updated["config"]["protectedBranches"], ["main"])
+        self.assertEqual(updated["config"]["preview"]["domain"], "demo.localhost")
+
+        shown = json.loads(run_factory_git(["config", "show"], cwd=self.repo).stdout)
+        self.assertEqual(shown["config"]["checks"][-2:], ["pnpm typecheck", "pnpm test"])
+
+        removed = json.loads(
+            run_factory_git(
+                ["config", "set", "--remove-check", "pnpm typecheck", "--clear-pre-merge-checks", "--autonomy", "auto"],
+                cwd=self.repo,
+            ).stdout
+        )
+        self.assertNotIn("pnpm typecheck", removed["config"]["checks"])
+        self.assertIn("pnpm test", removed["config"]["checks"])
+        self.assertNotIn("preMergeChecks", removed["config"])
+        self.assertEqual(removed["autonomy"], "auto")
 
 
 if __name__ == "__main__":
