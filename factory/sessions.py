@@ -322,14 +322,14 @@ def _format_autonomy_guide(role: str, cfg: dict[str, Any]) -> str:
         return ""
     if role == "concierge":
         role_hint = (
-            "新規テーマの初回は依頼が具体的でも必ず 1 回、ゴール・完了条件・禁止事項を提示して合意を取る（`goal_confirm`、着手・`task-lead` 起動はまだ行わない）。"
-            "画面・UI を伴うテーマや 0→1 プロダクトは `/tmp/factory/<repo>/goal-<主題>.html`（ゴール・完了条件・禁止事項＋主要画面イメージ／導線の単一 HTML）を作ってブラウザで開いて確認し、合意後 `task-lead` へ一次資料として渡す（画面のない純粋な CLI・API はテキスト可）。"
-            "合意後はソフトゲート自動通過・非保護タスク自動統合（`merged-local` / 非公開 PR は `gh pr merge` + `merged-pr`）・`decisions/<主題>.md` 記録・完了時一括報告を行う。"
+            "新規テーマ初回は完成仕様を固定せず「仮ゴール（Draft v0）」として 1 回合意を取る（`goal_confirm`、着手・`task-lead` 起動はまだ行わない）。"
+            "画面・UI を伴う場合は作業フォルダの `decisions/<主題>.html`（仮ゴール・粗い画面／導線・禁止事項・これから調べる未確定事項）をブラウザで開いて方向合わせする（純粋な CLI・API はテキスト可）。"
+            "合意後は細分化スライスで進め、工程ごと（調査・細分化・デザイン・統合）に同じ `decisions/<主題>.html` を v1・v2… へ版上げ＋`decisions/<主題>.md` へ記録し、前提崩壊とハードゲート時だけ停止する。"
         )
     elif role == "task-lead":
         role_hint = (
             "`lofi_confirm`・`hifi_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、"
-            "自律判断した要点を `worker_done` に含めて `concierge` へ返す（詳細は `blueprint.yaml`）。"
+            "自律判断要点と `decisions/<主題>.html` への更新差分（確定仕様・UI・実画面 URL・微調整点）を `worker_done` に含めて返す（仮前提崩壊とハードゲートは停止）。"
         )
     elif role == "designer":
         role_hint = (
@@ -421,7 +421,7 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
     wdir = layout.docs_dir(main_repo, effective_cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
     note = (
-        f"作業フォルダ：`{wdir}`（`decisions/<主題>.md` は `concierge`/`planner`、`active/<task>/research.md` は `concierge`/`researcher`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
+        f"作業フォルダ：`{wdir}`（`decisions/<主題>.{{md,html}}` は `concierge`/`planner`、`active/<task>/research.md` は `concierge`/`researcher`、`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ）\n"
         f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
         f"一時置き場：`{tdir}`（起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
         f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`・`.factory/{layout.HANDOVER_FILE}`（いずれも `concierge` 専用）以外の書類は置かない。"

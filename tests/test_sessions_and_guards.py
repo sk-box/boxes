@@ -595,8 +595,8 @@ class AutonomyModeAndGuardParityTests(_IsolatedFactoryRepoTestCase):
         # Must stay within Claude Code's 2KB additionalContext preview window so it is never hidden behind <persisted-output>.
         preview_2kb = concierge_ctx.encode("utf-8")[:2048].decode("utf-8", errors="ignore")
         self.assertIn("## 自律モード（`factory.json`: `autonomy: auto`）", preview_2kb)
-        self.assertIn("`goal_confirm`", preview_2kb)
-        self.assertIn("goal-<主題>.html", preview_2kb)
+        self.assertIn("Draft v0", preview_2kb)
+        self.assertIn("decisions/<主題>.html", preview_2kb)
         for gate in hard_gates:
             self.assertIn(gate, preview_2kb)
 

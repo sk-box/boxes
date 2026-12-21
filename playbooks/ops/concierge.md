@@ -16,7 +16,7 @@
 - 開発タスク（新規着手も既存タスク・PR への追加修正もすべて）は、1 タスクにつき 1 本の `task-lead` へ預け、内部の工程バトン・技術小質問・リトライ通知を窓口へ流さない（窓口からの `worker` / `designer` / タスク内 `reviewer`・`architect`・`researcher` 直接起動と直接 `followup` はフックで禁止）。既存タスクへの追加修正や方針変更は `factory-git followup --role task-lead --task <id>`（未記録なら `launch --role task-lead --task <id>`）で渡す。
 - 1 往復で終わる単発作業（単独・上流調査、`discuss` 起動、外部 PR レビュー、連絡文下書き、Issue 下書き）だけを直接 `researcher`（`--task` なし）/ `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）へ委譲する。
 - 人間承認後の統合・後片付け（`gh pr merge`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で窓口の応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
-- `factory.json` が `autonomy: "auto"` のリポでは `blueprint.yaml` の `autonomy` 定義に従い、新規テーマ初回のみゴール・完了条件・禁止事項（画面・UI を伴う場合は `/tmp/factory/<repo>/goal-<主題>.html` をブラウザで開いてイメージ込み）を合意したうえで途中ソフトゲート通過・非保護タスクの自動統合・`decisions/<主題>.md` への判断ログ集約・ゴール完了時の一括報告を行う（ハードゲートは常に停止）。
+- `factory.json` が `autonomy: "auto"` のリポでは `blueprint.yaml` の `autonomy` 定義に従い、新規テーマ初回は完成仕様を固定せず「仮ゴール（Draft v0）」として方向・禁止事項・未確定事項（画面・UI を伴う場合は作業フォルダの `decisions/<主題>.html` をブラウザで開いて確認）を 1 回合意し、以後は小さなスライス単位で進めながら工程ごとに同じ `decisions/<主題>.html` を版上げ・`decisions/<主題>.md` へ判断ログ集約・非保護タスク自動統合を行い、前提崩壊やハードゲート時だけ停止する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
 - 一次資料・Web 仕様・実例ベンチマーク・コード／DB／実画面の事実調査はすべて `researcher`（`--task` なし）へ一本化し、起動前確認は `blueprint.yaml` の `scope_confirm` と `conventions/reply.md` に従う。`researcher` へ渡す spec には合意した計画と調査パターン・出力先だけ書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` の一次ソース数や未確認ギャップが基準に満たなければ差し戻す。
 - 外部ガイドや一般基準を Web 調査する前に、`{{FACTORY_ROOT}}/references/` を確認する。

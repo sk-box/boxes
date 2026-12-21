@@ -6,16 +6,14 @@ blueprint:
       standard: 既定モード。ソフトゲート・ハードゲートとも人間確認を行ってから次工程へ進む。
       auto: >-
         検証プロダクト等向けの自律進行モード（factory.json に "autonomy": "auto" を指定したリポのみ）。
-        新規テーマの初回着手前だけは必ず 1 回、ゴール・完了条件・禁止事項を提示して人間合意を取る（goal_confirm）。
-        画面・UI を伴うテーマや 0→1 プロダクトでは、テキストだけでなく単一 HTML（/tmp/factory/<repo>/goal-<主題>.html）に
-        ゴール・完了条件・禁止事項と主要画面のワイヤー／操作導線イメージをまとめてブラウザで開いて確認し、
-        イメージを見て修正があれば同 HTML を更新してから合意する（合意した HTML パスは task-lead や designer へ一次資料として引き継ぐ。画面のない純粋な CLI・API 変更はテキスト確認でよい）。
-        初回合意後は同一ゴール内のソフトゲート（kind: soft）および軽微な設計分岐を自律通過し、
-        ゴール全体が動く状態になった最後だけ実画面・成果物・判断ログ（decisions/<主題>.md）を一括報告する。
-        自律選択した根拠はタスク内では design.md や report.md に記録して worker_done へ載せ、
-        concierge が永続領域の decisions/<主題>.md へ集約記録する。
-        別ベンダー独立レビュー・テスト通過（checks / preMergeChecks）・Hook ガードレール（SAFETY / protectedBranches / RBAC）は維持し、
-        hard_gates に該当する場面だけは必ず停止して承認を得る。
+        新規テーマの初回着手前だけは必ず 1 回、完成仕様を固定せず「仮ゴール（Draft v0）」として方向性・禁止事項・これから調べる未確定事項を提示して人間合意を取る（goal_confirm）。
+        画面・UI を伴うテーマや 0→1 プロダクトでは、作業フォルダの decisions/<主題>.html に単一 HTML（仮ゴール・粗い画面／導線イメージ・禁止事項・リサーチで確かめる未確定事項）を作成してブラウザで開き、
+        方向合わせと修正を済ませてから合意する（画面のない純粋な CLI・API 変更はテキスト確認でよい）。
+        初回合意後はタスクを小さな縦切りスライスへ細分化して進め、工程が進むごと（research の一次事実・breakdown のスライス計画・design / architecture の UI 状態や設計判断・各スライス統合後の完了範囲と実画面 URL）に
+        concierge または planner が同じ decisions/<主題>.html を v1・v2・v3… へ上書き版上げして育て、判断ログを decisions/<主題>.md へ集約する（ユーザーは同じブラウザタブの再読み込みでいつでも最新版を確認できる）。
+        想定内の微調整は更新履歴を残して同一ゴール内のソフトゲート（kind: soft）を自律通過し、ゴール全体が動く状態になった最後だけ育ち切った decisions/<主題>.html・実画面・成果物・判断ログを一括報告する。
+        仮ゴールの前提が大きく覆る方針転換と hard_gates に該当する場面だけは必ず停止して再合意を得る。
+        別ベンダー独立レビュー・テスト通過（checks / preMergeChecks）・Hook ガードレール（SAFETY / protectedBranches / RBAC）は維持する。
     hard_gates:
       - 課金・従量課金 API の実呼び出し（モック・スタブ・無料ローカル代替で進められるときは代替で進め、実呼び出しが必要なら必ず停止）
       - 破壊的データ削除（DB DROP・既存データの一括削除等）
@@ -57,7 +55,7 @@ blueprint:
           kind: soft
           when: concierge から単発・上流調査を起動するとき（依頼文で目的・対象・軸まで明示して直接指示された場合と、task-lead 配下で元 Issue の完了条件が確定している場合は省略）
           prompt: conventions/reply.md の調査計画確認の記法で調査計画 1 案を提示して同意を得てから researcher を起動する
-          auto: 初回ゴール合意後はゴールに沿って調査計画を自律決定し、確認なしで researcher を起動する
+          auto: 初回仮ゴール合意後は調査計画を自律決定して researcher を起動し、判明した一次事実と解消した未確定事項を decisions/<主題>.html（版上げ）と decisions/<主題>.md へ反映する（仮前提が大きく覆ったときだけ停止して再合意）
       to:
         - stage: discuss
           when: 調査事実をもとに定義・方針を議論する
@@ -104,7 +102,7 @@ blueprint:
         plan_confirm:
           kind: soft
           prompt: 切り分け案を提示して着手対象を確認する
-          auto: 初回ゴール合意後は切り分け案を自律確定し、対象範囲と判断理由を decisions/<主題>.md に記録して次工程へ進む
+          auto: 初回仮ゴール合意後は縦切りスライスへ細分化した切り分け案を自律確定し、スライス一覧と判断理由を decisions/<主題>.html（版上げ）と decisions/<主題>.md へ反映して次工程へ進む
       to:
         - stage: issue
           when: 切り分けた項目を Issue 化する
@@ -188,7 +186,7 @@ blueprint:
         hifi_confirm:
           kind: soft
           prompt: Step 2 の Hi-Fi design.html と design.md をブラウザで開いて承認を得てから close-session で閉じる
-          auto: ブラウザ目視確認と自己点検を通したらそのまま確定して implement へ進み、選定要点を worker_done 経由で decisions/<主題>.md へ引き継ぐ
+          auto: ブラウザ目視確認と自己点検を通したらそのまま確定して implement へ進み、確定した UI 状態・選定要点を worker_done 経由で decisions/<主題>.html（版上げ）と decisions/<主題>.md へ引き継ぐ
       to:
         - stage: implement
           when: 実装へ進む通常タスク（同じ worktree を引き継ぐ）
@@ -261,10 +259,11 @@ blueprint:
             少しでも画面（UI・見た目・導線・文言等）を変更したタスクは、PR 作成後・マージ承認を求める前に必ず実画面をブラウザで開いてユーザーがすぐ確認できる状態（ログインが必要な画面はログインして対象画面まで移動した状態）にしてから承認を求める
             （画面変更のないタスクは自動テスト・独立レビュー通過を根拠にそのまま承認を求める）
           auto: >-
-            統合先が protectedBranches 外かつ非公開の作業先であり、独立レビュー Go とチェック通過を満たす中間タスクは、
-            concierge がローカル完結なら `factory-git close --outcome merged-local`、非公開 PR 経路なら `gh pr merge` ＋ `factory-git close --outcome merged-pr` で自動統合して次タスクへ進み、各タスクの判断要点を decisions/<主題>.md へ集約する。
+            統合先が protectedBranches 外かつ非公開の作業先であり、独立レビュー Go とチェック通過を満たす中間スライスは、
+            concierge がローカル完結なら `factory-git close --outcome merged-local`、非公開 PR 経路なら `gh pr merge` ＋ `factory-git close --outcome merged-pr` で自動統合して次スライスへ進み、
+            完了範囲・実画面 URL・微調整の判断要点を decisions/<主題>.html（版上げ）と decisions/<主題>.md へ反映する。
             protectedBranches 対象・外部公開リポへの push / PR 公開はハードゲートとして必ず停止する。
-            ゴール全体が動く状態になった最後だけ、画面変更があれば実画面をブラウザで開いた状態で成果物と判断ログを一括報告する
+            ゴール全体が動く状態になった最後だけ、画面変更があれば実画面をブラウザで開いた状態で育ち切った decisions/<主題>.html・成果物・判断ログを一括報告する
       to: close
 
     close:

@@ -162,7 +162,7 @@ def check_write_path(raw_path: str, ctx: PolicyContext) -> Optional[tuple[str, s
         return (
             "RBAC",
             f"[RBAC:{label}] 作業フォルダ `{ctx.docs_dir}` への書き込みが許可されていないパスまたは役割です（{resolved}）。"
-            f"Alternative: `decisions/<主題>.md` は `concierge`/`planner`、"
+            f"Alternative: `decisions/<主題>.{{md,html}}` は `concierge`/`planner`、"
             f"`active/<task>/research.md` は `concierge`/`researcher`、"
             f"`active/<task>/review.md` は `concierge`/`reviewer`、`draft.md` は `concierge`/`task-lead`/`planner`/`architect`、"
             f"`report.md` は `concierge`/`task-lead`/`planner`/`architect`/`reviewer`/`worker` のみ。"

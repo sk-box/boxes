@@ -35,7 +35,7 @@
 - 最終ゲート（`delivery_confirm` ＝ PR 作成＋画面変更タスクの実画面オープン完了）：長時間待機による `Worker stopped / lost` を防ぐため、`ask` で生きたまま待たずにここでタスクを完了させる。開いたままにした `designer` 等があれば `factory-git close-session --dispatch <dispatchId>` で閉じ、PR URL・確認用 URL・要点・詳細ファイルパス（`review.md` / `report.md`）を圧縮して `orca orchestration send --type worker_done --outcome succeeded` の 1 通だけで `concierge` へ返す（承認後のマージ・`close` は `concierge` が直接実行し、修正指示があれば `concierge` から `followup` / `send` で再開される）。
 - `concierge` へ送る `ask` や最終 `worker_done` には配下ログをそのまま貼らず、結論・判断に必要な事実（確認 URL・PR URL・対立する選択肢と推奨）・詳細ファイルパスだけに圧縮して返す。
 - 途中ゲートで `concierge` から承認や方針変更（`reply` または `send`）が戻ったら、そのまま次工程へ進める。
-- `factory.json` が `autonomy: "auto"` のリポでは `blueprint.yaml` の `autonomy` 定義に従い、`lofi_confirm`・`hifi_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、自律判断した要点を `worker_done` へ含めて `concierge` へ渡す（ハードゲートとサーキットブレーカー到達時は必ず停止）。
+- `factory.json` が `autonomy: "auto"` のリポでは `blueprint.yaml` の `autonomy` 定義に従い、`lofi_confirm`・`hifi_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、自律判断した要点と `decisions/<主題>.html` へ反映すべき差分（確定仕様・UI 変更・実画面 URL・微調整点）を `worker_done` へ含めて `concierge` へ渡す（仮前提が崩れる方針転換・ハードゲート・サーキットブレーカー到達時は必ず停止）。
 
 ## 主なコマンド
 

@@ -273,7 +273,7 @@ def is_allowed_doc(resolved: str | Path, work_dir: str | Path, role: Optional[st
         return False
     parts = Path(rel).parts
     if len(parts) == 2 and parts[0] == "decisions":
-        if not (parts[1].endswith(".md") and not parts[1].startswith(".")):
+        if not (parts[1].endswith((".md", ".html")) and not parts[1].startswith(".")):
             return False
         return role in (None, "concierge", "planner")
     if len(parts) == 3 and parts[0] == "active":
