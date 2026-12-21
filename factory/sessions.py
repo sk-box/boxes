@@ -261,9 +261,9 @@ def declare(
 
     if role == "concierge":
         for tab_id in retired_orca_tabs:
-            _rename_tab(tab_id, "【終了】閉じてよい（旧窓口）", timeout=3)
+            _rename_tab(tab_id, f"Archived {main_repo.name}", timeout=3)
         if orca:
-            _rename_tab(orca, f"★窓口 {main_repo.name}", timeout=3)
+            _rename_tab(orca, f"Concierge {main_repo.name}", timeout=3)
 
     return {"changed": True, "role": role, "retired": retired}
 

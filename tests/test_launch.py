@@ -257,7 +257,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
 
         self.assertEqual(ext_rev["token"], "urr")
         self.assertEqual(ext_rev["playbooks"], ["dev/review"])
-        self.assertEqual(ext_rev["title"], "レビュー：PR#697")
+        self.assertEqual(ext_rev["title"], "Review PR#697")
         self.assertEqual(ext_rev["worktree"], "current")
         self.assertTrue(ext_rev["spec"].startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
         self.assertIn("</playbook>\n\n# 独立レビュー依頼：PR#697", ext_rev["spec"])
@@ -301,7 +301,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(good_disc["token"], "urp")
         self.assertEqual(good_disc["playbooks"], ["planning/discussion"])
         self.assertTrue(good_disc["keepOpen"])
-        self.assertEqual(good_disc["title"], "議論：DB設計")
+        self.assertEqual(good_disc["title"], "Discuss DB設計")
         self.assertTrue(good_disc["spec"].startswith('urp\n<playbook name="planning/discussion">\n# 議論の席'))
         self.assertIn("## ここまでの経緯", good_disc["spec"])
         self.assertIn("--keep-open", good_disc["command"])
@@ -320,20 +320,20 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 self.repo,
                 role="planner",
                 playbooks=["issue"],
-                title="Issue：既存タイトル",
+                title="Issue 既存タイトル",
                 spec_text="# Issue の建て方・書き方\n本文",
                 dry_run=True,
             )
 
         self.assertEqual(out["token"], "urp")
         self.assertEqual(out["playbooks"], ["planning/issue"])
-        self.assertEqual(out["title"], "Issue：検索改善")
+        self.assertEqual(out["title"], "Issue 検索改善")
         self.assertFalse(out["keepOpen"])
         self.assertTrue(out["spec"].startswith('urp\n<playbook name="planning/issue">\n# Issue の建て方・書き方'))
         self.assertIn("分ける実益があるときだけ分割する", out["spec"])
         self.assertIn("背景：検索が遅い", out["spec"])
 
-        self.assertEqual(dedup["title"], "Issue：既存タイトル")
+        self.assertEqual(dedup["title"], "Issue 既存タイトル")
         self.assertEqual(dedup["spec"].count("# Issue の建て方・書き方"), 1)
 
     def test_designer_launch_requires_task_and_prefixes_title_once(self) -> None:
@@ -354,18 +354,18 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
                 self.repo,
                 role="designer",
                 task_id="T-L1",
-                title="デザイン：既存",
+                title="Design 既存",
                 spec_text="本文",
                 dry_run=True,
             )
 
         self.assertEqual(out["token"], "urd")
         self.assertEqual(out["playbooks"], ["design/ui-design"])
-        self.assertEqual(out["title"], "デザイン：Add search")
+        self.assertEqual(out["title"], "Design Add search")
         self.assertTrue(out["keepOpen"])
         self.assertTrue(out["spec"].startswith('urd\n<playbook name="design/ui-design">\n# UI デザイン'))
         self.assertIn("一次資料：共有図", out["spec"])
-        self.assertEqual(prefixed["title"], "デザイン：既存")
+        self.assertEqual(prefixed["title"], "Design 既存")
 
     def test_category_and_short_playbooks_resolve_and_unknown_role_or_playbook_fails(self) -> None:
         with clean_factory_env():
@@ -412,7 +412,7 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
 
         self.assertEqual(lead["token"], "urt")
         self.assertEqual(lead["playbooks"], ["ops/task-lead"])
-        self.assertEqual(lead["title"], "タスクリード：検索改善")
+        self.assertEqual(lead["title"], "Lead 検索改善")
         self.assertEqual(lead["worktree"], "current")
         self.assertFalse(lead["keepOpen"])
         self.assertEqual(lead["tier"], "light")
@@ -422,17 +422,17 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         with clean_factory_env():
             w = launch.launch_session(self.repo, role="worker", task_id="T-L1", spec_text="実装", dry_run=True)
             r = launch.launch_session(self.repo, role="researcher", title="外部API仕様", spec_text="問い：仕様確認", dry_run=True)
-            r_prefixed = launch.launch_session(self.repo, role="researcher", title="調査：既存", spec_text="問い", dry_run=True)
+            r_prefixed = launch.launch_session(self.repo, role="researcher", title="Research 既存", spec_text="問い", dry_run=True)
             a = launch.launch_session(self.repo, role="architect", title="DB設計", spec_text="設計", dry_run=True)
             p = launch.launch_session(self.repo, role="planner", title="切り分け", spec_text="整理", dry_run=True)
-        self.assertEqual(w["title"], "実装：Add search")
+        self.assertEqual(w["title"], "Worker Add search")
         self.assertEqual(r["token"], "uri")
         self.assertEqual(r["playbooks"], ["research/investigate"])
-        self.assertEqual(r["title"], "調査：外部API仕様")
+        self.assertEqual(r["title"], "Research 外部API仕様")
         self.assertTrue(r["spec"].startswith('uri\n<playbook name="research/investigate">\n# 下調べ・一次情報調査'))
-        self.assertEqual(r_prefixed["title"], "調査：既存")
-        self.assertEqual(a["title"], "設計：DB設計")
-        self.assertEqual(p["title"], "計画：切り分け")
+        self.assertEqual(r_prefixed["title"], "Research 既存")
+        self.assertEqual(a["title"], "Architect DB設計")
+        self.assertEqual(p["title"], "Plan 切り分け")
 
     def test_model_effort_and_worktree_overrides(self) -> None:
         with clean_factory_env():
@@ -599,7 +599,7 @@ class LaunchCliIntegrationTests(unittest.TestCase):
         self.assertEqual(r_out["token"], "urr")
         self.assertEqual(r_out["playbooks"], ["dev/review"])
         self.assertEqual(r_out["profile"]["agent"], "codex")
-        self.assertEqual(r_out["title"], "レビュー：Add search")
+        self.assertEqual(r_out["title"], "Review Add search")
         r_spec = Path(r_out["specFile"]).read_text(encoding="utf-8")
         self.assertTrue(r_spec.startswith('urr\n<playbook name="dev/review">\n# 独立レビュー'))
         self.assertIn("</playbook>\n\nReview search", r_spec)

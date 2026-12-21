@@ -208,6 +208,29 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
         stored = json.loads((self.repo / ".factory" / "sessions.json").read_text(encoding="utf-8"))
         self.assertEqual({k: v["role"] for k, v in stored.items()}, {"new-tab": "concierge"})
 
+    def test_urc_takeover_renames_active_and_archived_concierge_tabs_with_english_labels(self) -> None:
+        renames: list[tuple[str, str]] = []
+        orig_rename = sessions._rename_tab
+
+        def fake_rename(session_id: str, name: str, timeout: int = 3) -> None:
+            renames.append((session_id, name))
+
+        sessions._rename_tab = fake_rename  # type: ignore[assignment]
+        try:
+            declare_role(self.repo, "urc", "old-concierge", env_extra={"ORCA_AGENT_SESSION_ID": "orca-old"})
+            declare_role(self.repo, "urc", "new-concierge", env_extra={"ORCA_AGENT_SESSION_ID": "orca-new"})
+        finally:
+            sessions._rename_tab = orig_rename  # type: ignore[assignment]
+
+        self.assertEqual(
+            renames,
+            [
+                ("orca-old", f"Concierge {self.repo.name}"),
+                ("orca-old", f"Archived {self.repo.name}"),
+                ("orca-new", f"Concierge {self.repo.name}"),
+            ],
+        )
+
     def test_urc_injects_fresh_handover_as_non_binding_reference_and_expires_stale_handover(self) -> None:
         hpath = self.repo / ".factory" / "handover.md"
         hpath.parent.mkdir(parents=True, exist_ok=True)

@@ -392,6 +392,12 @@ def _prepare_spec(
     return f"{token}\n{body}\n" if body else f"{token}\n"
 
 
+def _format_session_title(prefix: str, base_title: str) -> str:
+    if base_title.startswith((f"{prefix} ", f"{prefix}:", f"{prefix}：")):
+        return base_title
+    return f"{prefix} {base_title}"
+
+
 def launch_session(
     repo: Path,
     role: str,
@@ -450,43 +456,39 @@ def launch_session(
 
     if role == "task-lead":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "タスク"))
-        effective_title = (
-            base_title
-            if base_title.startswith(("タスクリード：", "タスクリード:"))
-            else f"タスクリード：{base_title}"
-        )
+        effective_title = _format_session_title("Lead", base_title)
         effective_keep_open = keep_open
     elif role == "designer":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "デザイン"))
-        effective_title = base_title if base_title.startswith(("デザイン：", "デザイン:")) else f"デザイン：{base_title}"
+        effective_title = _format_session_title("Design", base_title)
         effective_keep_open = keep_open if autonomy == "auto" else True
     elif is_discussion:
         base_title = title or "議論"
-        effective_title = base_title if base_title.startswith(("議論：", "議論:")) else f"議論：{base_title}"
+        effective_title = _format_session_title("Discuss", base_title)
         effective_keep_open = True
     elif is_review:
         base_title = title or (task_rec["title"] if task_rec else (task_id or "対象"))
-        effective_title = base_title if base_title.startswith(("レビュー：", "レビュー:")) else f"レビュー：{base_title}"
+        effective_title = _format_session_title("Review", base_title)
         effective_keep_open = keep_open
     elif is_issue:
         base_title = title or (task_rec["title"] if task_rec else "起票")
-        effective_title = base_title if base_title.startswith(("Issue：", "Issue:")) else f"Issue：{base_title}"
+        effective_title = _format_session_title("Issue", base_title)
         effective_keep_open = keep_open
     elif role == "worker":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "実装"))
-        effective_title = base_title if base_title.startswith(("実装：", "実装:")) else f"実装：{base_title}"
+        effective_title = _format_session_title("Worker", base_title)
         effective_keep_open = keep_open
     elif role == "researcher":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "調査"))
-        effective_title = base_title if base_title.startswith(("調査：", "調査:")) else f"調査：{base_title}"
+        effective_title = _format_session_title("Research", base_title)
         effective_keep_open = keep_open
     elif role == "architect":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "設計"))
-        effective_title = base_title if base_title.startswith(("設計：", "設計:")) else f"設計：{base_title}"
+        effective_title = _format_session_title("Architect", base_title)
         effective_keep_open = keep_open
     elif role == "planner":
         base_title = title or (task_rec["title"] if task_rec else (task_id or "計画"))
-        effective_title = base_title if base_title.startswith(("計画：", "計画:")) else f"計画：{base_title}"
+        effective_title = _format_session_title("Plan", base_title)
         effective_keep_open = keep_open
     else:
         effective_title = title or (task_rec["title"] if task_rec else role)

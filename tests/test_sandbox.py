@@ -293,10 +293,10 @@ class SandboxLaunchTests(_IsolatedSandboxTestCase):
 
         self.assertEqual(for_task["worktree"], f"path:{sb_path}")
         self.assertEqual(for_task["sandbox"], "rev-sb")
-        self.assertEqual(for_task["title"], "レビュー：Add search")
+        self.assertEqual(for_task["title"], "Review Add search")
         self.assertIn(f"path:{sb_path}", for_task["command"])
         self.assertEqual(for_external["worktree"], f"path:{sb_path}")
-        self.assertEqual(for_external["title"], "レビュー：PR#99")
+        self.assertEqual(for_external["title"], "Review PR#99")
 
         with clean_factory_env():
             with self.assertRaises(SystemExit) as unknown_err:
