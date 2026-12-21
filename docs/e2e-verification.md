@@ -9,7 +9,7 @@
 2. 前回成果物を `/tmp/` へ退避する
    前回の `active/<topic>/` や生成ファイルが残っていると、窓口が既存ファイルを流用して調査工程や承認ゲートを飛ばすことがある。削除ではなく `/tmp/factory/<repo>/backup-<topic>/` へ一時退避し、真っさらな状態に揃える。
 3. Orca CLI で対象リポジトリの窓口セッションを起動する
-   `orca worktree ps --json` で対象リポジトリの正確な `--environment` と `--worktree` セレクタを取得し、`orca agent launch` で `/urc` を投入する。`software-factory` のワーキングツリー編集はコミット前でも対象リポジトリの Hook・ガイド注入へ即時反映される。なお新しい `/urc` セッションを起動すると同じリポジトリの既存窓口タブは自動で引退扱いになる。
+   `orca worktree ps --json` で対象リポジトリの正確な `--environment` と `--worktree` セレクタを取得し、`orca agent launch` で `/urc` を投入する。`boxes` のワーキングツリー編集はコミット前でも対象リポジトリの Hook・ガイド注入へ即時反映される。なお新しい `/urc` セッションを起動すると同じリポジトリの既存窓口タブは自動で引退扱いになる。
 4. 固定プロンプトを流し、最終応答まで追跡する
    `orca agent send` で 1 問目・2 問目を順に送り、`orca agent wait <requestId>` で窓口ターン完了を待つ。配下で `researcher` 等の長時間ワーカーが動いた場合はシェル `sleep` を使わず `schedule` タイマーで完了を確認し、`orca agent read` で最終応答を取得する。
 5. 実出力を定量・定性の両面で評価する

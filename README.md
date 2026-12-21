@@ -1,6 +1,6 @@
-# software-factory
+# boxes
 
-[![Tests](https://github.com/sk-box/software-factory/actions/workflows/test.yml/badge.svg)](https://github.com/sk-box/software-factory/actions/workflows/test.yml)
+[![Tests](https://github.com/sk-box/boxes/actions/workflows/test.yml/badge.svg)](https://github.com/sk-box/boxes/actions/workflows/test.yml)
 
 Orca 上で動く多エージェント開発ハーネス。役割ごとの権限境界と完了条件を、プロンプトではなくフックと git worktree 隔離で強制します。
 
@@ -51,7 +51,7 @@ flowchart TB
 1. 対象リポジトリにフックと設定を配線する（初回のみ）
 
 ```bash
-/path/to/software-factory/bin/factory-git init /path/to/repo --check "pytest -q"
+/path/to/boxes/bin/factory-git init /path/to/repo --check "pytest -q"
 ```
 
 2. Orca 上のチャット先頭で `urc` と宣言し、そのまま依頼する
