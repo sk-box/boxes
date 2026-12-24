@@ -426,6 +426,7 @@ def launch_session(
     effective_playbooks = _resolve_playbooks(role, playbooks)
     is_review = role == "reviewer" or "dev/review" in effective_playbooks
     is_discussion = "planning/discussion" in effective_playbooks
+    is_external_message = "planning/external-message" in effective_playbooks
     is_issue = "planning/issue" in effective_playbooks
 
     task_rec: Optional[dict[str, Any]] = None
@@ -466,6 +467,10 @@ def launch_session(
     elif is_discussion:
         base_title = title or "議論"
         effective_title = _format_session_title("Discuss", base_title)
+        effective_keep_open = True
+    elif is_external_message:
+        base_title = title or "返信"
+        effective_title = _format_session_title("Reply", base_title)
         effective_keep_open = True
     elif is_review:
         base_title = title or (task_rec["title"] if task_rec else (task_id or "対象"))

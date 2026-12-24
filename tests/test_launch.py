@@ -336,6 +336,34 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(dedup["title"], "Issue 既存タイトル")
         self.assertEqual(dedup["spec"].count("# Issue の建て方・書き方"), 1)
 
+    def test_external_message_playbook_sets_reply_title_and_keep_open(self) -> None:
+        with clean_factory_env():
+            out = launch.launch_session(
+                self.repo,
+                role="planner",
+                playbooks=["external-message"],
+                title="請求メニュー提案への返信",
+                spec_text="一次資料：research.md\n出力先：active/billing/draft.md",
+                dry_run=True,
+            )
+            prefixed = launch.launch_session(
+                self.repo,
+                role="planner",
+                playbooks=["planning/external-message"],
+                title="Reply 既存件名",
+                spec_text="一次資料：research.md",
+                dry_run=True,
+            )
+
+        self.assertEqual(out["token"], "urp")
+        self.assertEqual(out["playbooks"], ["planning/external-message"])
+        self.assertEqual(out["title"], "Reply 請求メニュー提案への返信")
+        self.assertTrue(out["keepOpen"])
+        self.assertIn("--keep-open", out["command"])
+        self.assertTrue(out["spec"].startswith('urp\n<playbook name="planning/external-message">\n# 対外返信・フィードバック作成'))
+        self.assertIn("推進シミュレーションから入る", out["spec"])
+        self.assertEqual(prefixed["title"], "Reply 既存件名")
+
     def test_designer_launch_requires_task_and_prefixes_title_once(self) -> None:
         with clean_factory_env():
             with self.assertRaises(SystemExit) as no_task:

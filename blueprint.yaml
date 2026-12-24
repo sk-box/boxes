@@ -28,7 +28,7 @@ blueprint:
       - stage: research
         when: 新規設計・UI 変更・対外文書・外部仕様・過去経緯が絡む案件の前段下調べ、または単独の一次情報・Web・実例・コード調査（既存規約内で閉じた局所変更・文言修正・仕様と実例が一意に確定している案件はスキップ）
       - stage: discuss
-        when: 定義・方針の相談、同じ論点で 2 往復、Issue の完了条件や「やらないこと」が曖昧なまま着手しようとしているとき、またはユーザーが議論の席を希望
+        when: 定義・方針の相談、同じ論点で 2 往復、Issue の完了条件や「やらないこと」が曖昧なまま着手しようとしているとき、またはユーザーが議論の席を希望（対外返信の作成が主目的の案件は discuss を挟まず external_message へ進む）
       - stage: breakdown
         when: 要件の輪郭が曖昧な大きい要望や Epic 級の新規テーマ、または複数論点・広範囲横断を含み複数の Issue へ分けるべきタスク（粒度の目安は references/small-cls.md）
       - stage: issue
@@ -87,6 +87,8 @@ blueprint:
           when: 方針が決まり UI デザイン・技術設計・実装へ進む
         - stage: issue
           when: 合意内容を Issue として起票・更新する
+        - stage: external_message
+          when: 内部議論で確定した方針を対外返信へ展開する
         - stage: discuss
           when: 中間合意で次の議論セッションへ引き継ぐ
         - stage: end
@@ -289,14 +291,15 @@ blueprint:
 
     external_message:
       role: planner
+      playbook: planning/external-message
       invoke: >-
-        対象スレッド・Issue・PR の全履歴を確認したうえで、
-        factory-git launch [--repo <repo-path>] --role planner --title "<件名>" --spec-file <path>
-        （相手・目的に合った文体と構成で active/<主題>/draft.md へ下書き）
+        対外返信が主目的の案件は discuss（二択議論と内部決定書）を挟まず、一次調査完了後または直接、
+        factory-git launch [--repo <repo-path>] --role planner --playbook planning/external-message --title "<件名>" --spec-file <path>
+        で対話タブ（自動 --keep-open）を起動する。spec には一次資料パス（相手原文・research.md）・宛先と場・出力先だけを渡す（結論・構成案・禁止事項のパッチを窓口側で先回りして書かない）。ユーザーと直接仕上げて active/<主題>/draft.md へ保存し、完了後に close-session で閉じる
       outputs: active/<主題>/draft.md
       gates:
         message_confirm:
           kind: hard
-          prompt: 下書き文面をユーザーへ確認する
+          prompt: 対話タブで仕上げた下書き文面をユーザーと最終確認する
           auto: "対外連絡（ハードゲート）のため autonomy: auto でも必ず停止してユーザー確認を得る"
       to: end

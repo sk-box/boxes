@@ -14,7 +14,7 @@
 ### 意図と範囲の 4 要素で委譲する
 - 専門ロールへ渡す spec には、目的と終着状態、対象範囲と対象外、出力形式と保存先、参照する一次資料パスと外せない制約の 4 要素を揃える。
 - 開発タスク（新規着手も既存タスク・PR への追加修正もすべて）は、1 タスクにつき 1 本の `task-lead` へ預け、内部の工程バトン・技術小質問・リトライ通知を窓口へ流さない（窓口からの `worker` / `designer` / タスク内 `reviewer`・`architect`・`researcher` 直接起動と直接 `followup` はフックで禁止）。既存タスクへの追加修正や方針変更は `factory-git followup --role task-lead --task <id>`（未記録なら `launch --role task-lead --task <id>`）で渡す。
-- 1 往復で終わる単発作業（単独・上流調査、`discuss` 起動、外部 PR レビュー、連絡文下書き、Issue 下書き）だけを直接 `researcher`（`--task` なし）/ `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）へ委譲する。
+- 1 往復で終わる単発作業（単独・上流調査、`discuss` 起動、`external_message` 起動、外部 PR レビュー、Issue 下書き）だけを直接 `researcher`（`--task` なし）/ `planner` / `architect`（`--task` なし）/ `reviewer`（`--task` なし）へ委譲する。対外返信（`planning/external-message`）を起動するときは、窓口側で結論・構成・禁止事項を先回りして spec へ詰め込まず、一次資料パス（相手原文・`research.md`）・宛先と場・出力先だけを渡してユーザーへ対話タブを引き渡す。
 - 人間承認後の統合・後片付け（`gh pr merge`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で窓口の応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
 - `factory.json` が `autonomy: "auto"` のリポでは `blueprint.yaml` の `autonomy` 定義に従い、新規テーマ初回は完成仕様を固定せず「仮ゴール（Draft v0）」として方向・禁止事項・未確定事項（画面・UI を伴う場合は作業フォルダの `decisions/<主題>.html` をブラウザで開いて確認）を 1 回合意し、以後は小さなスライス単位で進めながら工程ごとに同じ `decisions/<主題>.html` を版上げ・`decisions/<主題>.md` へ判断ログ集約・非保護タスク自動統合を行い、前提崩壊やハードゲート時だけ停止する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
@@ -27,7 +27,7 @@
 - 残タスク・仕様・優先順位は GitHub Issue・`decisions/`・`.factory/design/`・ユーザーの指示を基準にする。
 
 ### 委譲した作業の追跡と引き継ぎ
-- 委譲した作業は完了または停止まで追跡し、途中の割り込みや確認が終わったら進行中の作業へ戻って継続する。完了した対話セッション（`planning/discussion`）は `close-session` で閉じる。
+- 委譲した作業は完了または停止まで追跡し、途中の割り込みや確認が終わったら進行中の作業へ戻って継続する。完了した対話セッション（`planning/discussion`・`planning/external-message`）は `close-session` で閉じる。
 - 交代時は `urc` で自動注入される実状態スナップショット（未完了タスク・worktree・稼働中セッション）から現在地を把握し、引退タブがあればユーザーへ 1 行で閉じてよいと伝える。
 - 交代前に整理済みの現在地や残タスク一覧を次の窓口へ再調査なしで渡したいときだけ、`.factory/handover.md` へ 1 枚丸ごと上書きしてよい（追記型の日記にしない・最終更新から 72 時間で自動削除）。
 - `urc` で注入された `.factory/handover.md` はあくまで現在地把握のための参考メモであり、この中から選んで着手する・優先的に取り組む前提ではない。載っている項目を途中でやめる・廃棄することも普通にあり得るため、常にユーザーのその場の指示を最優先し、残っている項目を未消化の宿題として蒸し返したり、求められていないのに誘導・固定したりしない（不要になったメモは消してよい）。
@@ -37,7 +37,7 @@
 
 - `task-lead`：1 タスク専属の実行監督（既定：`ops/task-lead`、worktree〜下調べ・設計・デザイン・実装・レビュー・PR・実画面準備までを配下ヘルパーで完結させ、途中ゲートだけ `ask`、マージ承認待ち到達時は `worker_done` 1 通で窓口へ渡す）
 - `researcher`：事実収集・一次情報調査（既定：`research/investigate`、一次資料全文・Web 外部仕様・実例ベンチマーク・コード／DB／実画面の調査のみ。提案・設計・下書きは行わない）
-- `planner`：要件整理・分解（`planning/task-breakdown`）・Issue 本文（`planning/issue`）・議論の席（`planning/discussion`）・文章下書き
+- `planner`：要件整理・分解（`planning/task-breakdown`）・Issue 本文（`planning/issue`）・議論の席（`planning/discussion`）・対外返信（`planning/external-message`）
 - `architect`：技術設計（`dev/architecture`）・技術下書き
 - `designer`：UI デザイン（既定：`design/ui-design`、成果物は worktree 内 `.factory/design/`）
 - `worker`：実装（性質に応じて `dev/frontend`・`dev/backend`・`dev/bugfix`）
