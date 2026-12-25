@@ -364,6 +364,25 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertIn("推進シミュレーションから入る", out["spec"])
         self.assertEqual(prefixed["title"], "Reply 既存件名")
 
+    def test_ui_review_pack_playbook_launches_under_researcher_with_task(self) -> None:
+        with clean_factory_env():
+            out = launch.launch_session(
+                self.repo,
+                role="researcher",
+                playbooks=["ui-review-pack"],
+                task_id="T-L1",
+                title="画面確認パッケージ",
+                spec_text="対象画面：/reviews\n出力先：/tmp/factory/app/T-L1-review/index.html",
+                dry_run=True,
+            )
+
+        self.assertEqual(out["token"], "uri")
+        self.assertEqual(out["playbooks"], ["dev/ui-review-pack"])
+        self.assertEqual(out["title"], "Research 画面確認パッケージ")
+        self.assertFalse(out["keepOpen"])
+        self.assertTrue(out["spec"].startswith('uri\n<playbook name="dev/ui-review-pack">\n# 画面確認レビューパッケージ作成'))
+        self.assertIn("レベル 3", out["spec"])
+
     def test_designer_launch_requires_task_and_prefixes_title_once(self) -> None:
         with clean_factory_env():
             with self.assertRaises(SystemExit) as no_task:

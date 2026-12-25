@@ -132,7 +132,7 @@ ORCA_TASK_UPDATE_NOTE_VAL_FLAGS = frozenset(
 )
 ORCA_TASK_UPDATE_NOTE_BOOL_FLAGS = frozenset({"--json", "--full", "--help"})
 
-FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "sandbox list", "preview url", "preview env", "config show"})
+FGIT_READONLY_SUBCMDS = frozenset({"status", "quota", "sandbox list", "preview url", "preview env", "config show", "review-pack"})
 FGIT_ORCH_SUBCMDS = frozenset({"launch", "followup", "close-session"})
 FGIT_TASK_LEAD_WRITE_SUBCMDS = frozenset(
     {"start", "finish", "push", "rebase", "pr create", "pr edit", "sandbox create", "sandbox rm", "sandbox prune", "preview sync"}

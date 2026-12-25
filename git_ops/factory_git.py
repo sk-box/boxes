@@ -7,6 +7,7 @@ Commands:
 - sandbox create|list|rm|prune                                                      : disposable verification sandbox worktrees (`factory.tasks`)
 - launch, followup, quota                                                           : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
 - close-session                                                                     : close a kept-open Orca session tab
+- review-pack                                                                       : build a self-contained HTML viewer (`index.html`) for UI review screenshots/videos
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from factory import launch, layout, tasks
+from factory import launch, layout, review_pack, tasks
 
 
 def _dump(data: Any) -> None:
@@ -322,6 +323,20 @@ def cmd_close_session(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_review_pack(args: argparse.Namespace) -> int:
+    _dump(
+        review_pack.build_review_pack(
+            Path(args.dir),
+            manifest_path=Path(args.manifest) if args.manifest else None,
+            title=args.title,
+            summary=args.summary,
+            pr_url=args.pr_url,
+            preview_urls=args.preview_url or None,
+        )
+    )
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(prog="factory-git", description="Software Factory CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -509,6 +524,15 @@ def main() -> int:
     p_cs = sub.add_parser("close-session", help="Close the tab of a session you started with worker-start")
     p_cs.add_argument("--dispatch", required=True)
     p_cs.set_defaults(func=cmd_close_session)
+
+    p_rp = sub.add_parser("review-pack", help="Build a self-contained HTML viewer (index.html) for UI review screenshots/videos")
+    p_rp.add_argument("dir", help="Directory containing screenshots/videos (and optional manifest.json)")
+    p_rp.add_argument("--manifest", default=None, help="Explicit path to manifest.json (default: <dir>/manifest.json)")
+    p_rp.add_argument("--title", default=None, help="Page title override")
+    p_rp.add_argument("--summary", default=None, help="1-line summary override")
+    p_rp.add_argument("--pr-url", default=None, help="Pull request URL")
+    p_rp.add_argument("--preview-url", action="append", default=[], help="Live preview URL (repeatable; optional 'Label=URL')")
+    p_rp.set_defaults(func=cmd_review_pack)
 
     args = p.parse_args()
     return args.func(args)

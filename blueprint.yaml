@@ -252,21 +252,22 @@ blueprint:
         task-lead 自身が `factory-git finish [--repo <repo-path>] --task <id>`（factory.json の checks および未設定でなければ preMergeChecks を自動実行してコミット）を実行する。
         通常開発の PR 経路は、task-lead が手元の元 Issue・完了報告・review.md から active/<task>/draft.md を直接用意し（専用 planner は起動しない）、
         事前確認で止めずにそのまま `factory-git pr create [--repo <repo-path>] --task <id> --body-file <draft.md>`（既存 PR 追修正は `factory-git push` ＋必要に応じ `factory-git pr edit`）まで完了させる
-        （本番反映や外部公開リポへの PR 公開だけは作成前に承認を得る）
-      outputs: コミット済みブランチ（通常開発の PR 経路は作成済み PR URL を含む）
+        （本番反映や外部公開リポへの PR 公開だけは作成前に承認を得る）。
+        画面（UI・見た目・導線・文言・インタラクション等）を変更したタスクは、delivery_confirm を上げる前に playbooks/dev/ui-review-pack.md に沿って確認用レビューパッケージ（/tmp/factory/<リポ名>/<task>-review/index.html）を作成し、Orca ブラウザで開いた状態まで整える（多状態撮影や操作動画が要るときは配下で `--role researcher --playbook dev/ui-review-pack --task <id>` を起動可）
+      outputs: コミット済みブランチ（通常開発の PR 経路は作成済み PR URL、画面変更時は確認用レビューパッケージ HTML と実画面 Preview URL を含む）
       gates:
         delivery_confirm:
           kind: soft
           prompt: >-
             ユーザーへ結果報告（PR 経路は PR URL を添えて）とマージ承認確認を行う。
-            少しでも画面（UI・見た目・導線・文言等）を変更したタスクは、PR 作成後・マージ承認を求める前に必ず実画面をブラウザで開いてユーザーがすぐ確認できる状態（ログインが必要な画面はログインして対象画面まで移動した状態）にしてから承認を求める
+            少しでも画面（UI・見た目・導線・文言・インタラクション等）を変更したタスクは、PR 作成後・マージ承認を求める前に必ず playbooks/dev/ui-review-pack.md の基準で確認用レビューパッケージ（状態別スクショ比較ギャラリー HTML・インタラクション変更時は短い操作動画またはステップ連写・そのまま触れる実画面 Preview URL）を Orca ブラウザで開いた状態にしてから承認を求める
             （画面変更のないタスクは自動テスト・独立レビュー通過を根拠にそのまま承認を求める）
           auto: >-
             統合先が protectedBranches 外かつ非公開の作業先であり、独立レビュー Go とチェック通過を満たす中間スライスは、
             concierge がローカル完結なら `factory-git close --outcome merged-local`、非公開 PR 経路なら `gh pr merge` ＋ `factory-git close --outcome merged-pr` で自動統合して次スライスへ進み、
             完了範囲・実画面 URL・微調整の判断要点を decisions/<主題>.html（版上げ）と decisions/<主題>.md へ反映する。
             protectedBranches 対象・外部公開リポへの push / PR 公開はハードゲートとして必ず停止する。
-            ゴール全体が動く状態になった最後だけ、画面変更があれば実画面をブラウザで開いた状態で育ち切った decisions/<主題>.html・成果物・判断ログを一括報告する
+            ゴール全体が動く状態になった最後だけ、画面変更があれば playbooks/dev/ui-review-pack.md に沿った確認用レビューパッケージをブラウザで開いた状態で育ち切った decisions/<主題>.html・成果物・判断ログを一括報告する
       to: close
 
     close:
