@@ -281,11 +281,31 @@ class ReplyStylePolicyTests(unittest.TestCase):
             "承認対象: 上記計画での researcher 起動"
         )
 
+        pyramid_delivery = (
+            "店舗写真の一括追加と登録済み写真の再利用（#210）を最新 dev へ統合し、PR #215 の作成と実画面確認の準備が完了しました。\n\n"
+            "## 実装したこと\n\n"
+            "### 店舗写真の複数枚一括追加画面を新設\n"
+            "- パス: /stores/[id]/photos/new\n"
+            "- 1回の操作で最大10枚まで選択可能\n"
+            "- 送信は1枚ずつ、6.1秒おきに順番に実行\n\n"
+            "### 同店の登録済み写真の再利用に対応\n"
+            "- 端末からの選択に加え、同店の既登録写真からも選択可能\n"
+            "- 他店舗の画像はサーバー側で拒否\n\n"
+            "## 確認結果と注意点\n\n"
+            "### 自動検証と独立レビュー\n"
+            "- 独立レビュー: Go（.factory/work/active/issue-210/review.md）\n"
+            "- 静的チェック・単体テスト・統合テスト・ビルド: 全通過\n\n"
+            "## 確認先\n\n"
+            "- PR: https://github.com/example/repo/pull/215\n\n"
+            "承認対象: PR #215 の dev マージとタスククローズ"
+        )
+
         for label, text in (
             ("pattern A", pattern_a),
             ("pattern B", pattern_b),
             ("pattern C with code", pattern_c),
             ("pattern D", pattern_d),
+            ("pyramid delivery", pyramid_delivery),
         ):
             with self.subTest(case=label):
                 self.assertEqual(policy.check_reply_style(text), [])
