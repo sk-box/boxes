@@ -75,8 +75,78 @@ def task_slug(task_id: str, title: str) -> str:
     return f"{tid}-{suffix}" if suffix else tid
 
 
-def _run(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=check)
+def _run(
+    cmd: list[str],
+    cwd: Path,
+    check: bool = True,
+    env: Optional[dict[str, str]] = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=check, env=env)
+
+
+def _is_merge_in_progress(wt_path: Path) -> bool:
+    return _run(["git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD"], cwd=wt_path, check=False).returncode == 0
+
+
+def _is_rebase_in_progress(wt_path: Path) -> bool:
+    git_dir_res = _run(["git", "rev-parse", "--git-dir"], cwd=wt_path, check=False)
+    if git_dir_res.returncode != 0 or not git_dir_res.stdout.strip():
+        return False
+    gdir = Path(git_dir_res.stdout.strip())
+    if not gdir.is_absolute():
+        gdir = (wt_path / gdir).resolve()
+    return (gdir / "rebase-merge").exists() or (gdir / "rebase-apply").exists()
+
+
+def _require_no_in_progress_git_op(wt_path: Path, action: str) -> None:
+    if _is_merge_in_progress(wt_path):
+        raise SystemExit(
+            f"Worktree `{wt_path}` has an unfinished merge in progress; complete (`git commit`) or abort (`git merge --abort`) it before `{action}`."
+        )
+    if _is_rebase_in_progress(wt_path):
+        raise SystemExit(
+            f"Worktree `{wt_path}` has an unfinished rebase in progress; complete (`git rebase --continue`) or abort (`git rebase --abort`) it before `{action}`."
+        )
+
+
+def _resolve_start_base(
+    repo: Path,
+    cfg: dict[str, Any],
+    explicit_base: Optional[str],
+    remote: str = "origin",
+) -> str:
+    """Resolve the starting ref for `start_task`, using fresh `origin/<defaultBranch>` as the source of truth."""
+    explicit = (explicit_base or "").strip()
+    if explicit:
+        if "/" in explicit:
+            cand_remote, cand_branch = explicit.split("/", 1)
+            if cand_remote and cand_branch and _run(["git", "remote", "get-url", cand_remote], cwd=repo, check=False).returncode == 0:
+                _run(["git", "fetch", cand_remote, cand_branch], cwd=repo, check=False)
+        return explicit
+
+    default_branch = str(cfg.get("defaultBranch") or "").strip()
+    if not default_branch or default_branch == "HEAD":
+        return "HEAD"
+
+    has_remote = bool(remote) and _run(["git", "remote", "get-url", remote], cwd=repo, check=False).returncode == 0
+    if not has_remote:
+        return default_branch
+
+    # Best-effort fetch & fast-forward local default branch without touching a dirty main checkout.
+    _sync_merged_pr_base(repo, default_branch, remote=remote)
+
+    remote_ref = f"{remote}/{default_branch}"
+    if _run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote_ref}"], cwd=repo, check=False).returncode != 0:
+        return default_branch
+    if _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{default_branch}"], cwd=repo, check=False).returncode != 0:
+        return remote_ref
+
+    local_sha = _run(["git", "rev-parse", f"refs/heads/{default_branch}"], cwd=repo, check=False).stdout.strip()
+    remote_sha = _run(["git", "rev-parse", f"refs/remotes/{remote_ref}"], cwd=repo, check=False).stdout.strip()
+    if local_sha and remote_sha and local_sha != remote_sha:
+        if _run(["git", "merge-base", "--is-ancestor", f"refs/heads/{default_branch}", f"refs/remotes/{remote_ref}"], cwd=repo, check=False).returncode == 0:
+            return remote_ref
+    return default_branch
 
 
 def _tasks_file(repo: Path) -> Path:
@@ -390,7 +460,7 @@ def start_task(
         preview_plan = preview.plan_task_preview(repo, task_id, cfg, tasks)
 
         prefix = str(cfg.get("branchPrefix", "factory/"))
-        base = base_branch or cfg.get("defaultBranch") or "HEAD"
+        base = _resolve_start_base(repo, cfg, base_branch)
         wt_slug = task_slug(task_id, title)
         br = branch or f"{prefix}{wt_slug}"
         wt_path = (repo.parent / f"{repo.name}-worktrees" / wt_slug).resolve()
@@ -412,19 +482,22 @@ def start_task(
             wt_path = Path(p_str).resolve()
         else:
             wt_path.parent.mkdir(parents=True, exist_ok=True)
-            res = _run(["git", "worktree", "add", "-b", br, str(wt_path), base], cwd=repo, check=False)
+            res = _run(["git", "worktree", "add", "--no-track", "-b", br, str(wt_path), base], cwd=repo, check=False)
             if res.returncode != 0:
                 raise SystemExit(f"git worktree add failed: {res.stderr or res.stdout}")
 
         layout.exclude_wiring(repo)
         agents.wire_hooks(wt_path)
 
+        base_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, check=False).stdout.strip()
         task_checks = list(checks) if checks else list(cfg.get("checks") or [])
         rec: dict[str, Any] = {
             "taskId": task_id,
             "title": title,
             "status": "open",
             "branch": br,
+            "baseBranch": base,
+            "baseSha": base_sha,
             "worktreePath": str(wt_path),
             "orcaWorktreeId": orca_wt_id,
             "mode": mode,
@@ -478,6 +551,7 @@ def finish_task(
         raise SystemExit(
             f"Worktree `{wt_path}` is on `{cur_branch or '(detached HEAD)'}`, expected branch `{expected_branch}`."
         )
+    _require_no_in_progress_git_op(wt_path, "finish")
 
     checks = list(checks_override) if checks_override else list(task.get("checks") or cfg.get("checks") or [])
     pre_merge_checks = [] if checks_override else [c for c in (task.get("preMergeChecks") or cfg.get("preMergeChecks") or []) if c not in checks]
@@ -500,10 +574,21 @@ def finish_task(
 
     _run(["git", "add", "-A"], cwd=wt_path)
     _run(["git", "reset", "-q", "HEAD", "--", *layout.FINISH_UNSTAGE_PATHS], cwd=wt_path, check=False)
-    if not _run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip():
-        raise SystemExit(f"No changes to commit in {wt_path}")
-
-    _run(["git", "commit", "-m", message or f"feat({task_id}): {task['title']}"], cwd=wt_path)
+    has_staged = bool(_run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip())
+    already_committed = False
+    if has_staged:
+        _run(["git", "commit", "-m", message or f"feat({task_id}): {task['title']}"], cwd=wt_path)
+    else:
+        head_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+        base_sha = str(task.get("baseSha") or "").strip()
+        if not base_sha:
+            base_ref = str(task.get("baseBranch") or cfg.get("defaultBranch") or "")
+            if base_ref:
+                base_sha = _run(["git", "rev-parse", "--verify", "--quiet", base_ref], cwd=wt_path, check=False).stdout.strip()
+        has_task_commits = bool(task.get("commitSha")) or (bool(base_sha) and head_sha != base_sha)
+        if not has_task_commits:
+            raise SystemExit(f"No changes to commit in {wt_path}")
+        already_committed = True
     sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
 
     with layout.repo_lock(repo):
@@ -514,7 +599,10 @@ def finish_task(
         fresh_task["finishedAt"] = _now()
         fresh_tasks[task_id] = fresh_task
         save_tasks(repo, fresh_tasks)
-        return fresh_task
+        out: dict[str, Any] = dict(fresh_task)
+        if already_committed:
+            out["alreadyCommitted"] = True
+        return out
 
 
 def _require_active_task_worktree(
@@ -559,27 +647,53 @@ def _assert_no_markdown_bold_file(body_file: Path) -> None:
         )
 
 
-def _push_branch_locked(wt_path: Path, remote: str, branch: str) -> str:
-    res = _run(["git", "push", "-u", remote, branch], cwd=wt_path, check=False)
+def _push_branch_locked(
+    wt_path: Path,
+    remote: str,
+    branch: str,
+    *,
+    force_with_lease: bool = False,
+) -> str:
+    cmd = ["git", "push"]
+    if force_with_lease:
+        cmd.extend(["--force-with-lease", "--force-if-includes"])
+    cmd.extend(["-u", remote, branch])
+    res = _run(cmd, cwd=wt_path, check=False)
     if res.returncode != 0:
         detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:800]
-        raise SystemExit(f"git push `{remote} {branch}` failed:\n{detail}")
+        hint = ""
+        if not force_with_lease and ("non-fast-forward" in detail or "fetch first" in detail or "rejected" in detail):
+            hint = "\nHint: if this task branch was rebased onto upstream, retry with `--force-with-lease`."
+        raise SystemExit(f"git push `{remote} {branch}` failed:\n{detail}{hint}")
     return _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
 
 
-def push_task(repo: Path, task_id: str, remote: str = "origin") -> dict[str, Any]:
+def push_task(
+    repo: Path,
+    task_id: str,
+    remote: str = "origin",
+    force_with_lease: bool = False,
+) -> dict[str, Any]:
     """Push a task's registered feature branch from its isolated worktree under `repo_lock`."""
     repo = layout.resolve_cli_repo(repo)
     cfg = layout.load_config(repo)
     with layout.repo_lock(repo):
         tasks, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
-        sha = _push_branch_locked(wt_path, remote, branch)
+        _require_no_in_progress_git_op(wt_path, "push")
+        sha = _push_branch_locked(wt_path, remote, branch, force_with_lease=force_with_lease)
         task["commitSha"] = sha
         task["remote"] = remote
         task["pushedAt"] = _now()
         tasks[task_id] = task
         save_tasks(repo, tasks)
-        return {**task, "pushed": True, "remote": remote, "branch": branch, "commitSha": sha}
+        return {
+            **task,
+            "pushed": True,
+            "forceWithLease": force_with_lease,
+            "remote": remote,
+            "branch": branch,
+            "commitSha": sha,
+        }
 
 
 def rebase_task(
@@ -596,6 +710,7 @@ def rebase_task(
 
     with layout.repo_lock(repo):
         tasks, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
+        _require_no_in_progress_git_op(wt_path, "rebase")
         uncommitted = _uncommitted_files(wt_path)
         if uncommitted:
             raise SystemExit(
@@ -625,7 +740,12 @@ def rebase_task(
         if rres.returncode != 0:
             _run(["git", "rebase", "--abort"], cwd=wt_path, check=False)
             detail = ((rres.stderr or "") + "\n" + (rres.stdout or "")).strip()[:800]
-            raise SystemExit(f"git rebase `{branch}` onto `{target_ref}` failed (aborted cleanly):\n{detail}")
+            raise SystemExit(
+                f"git rebase `{branch}` onto `{target_ref}` failed (aborted cleanly):\n{detail}\n"
+                f"Hint: delegate in-place conflict resolution in `{wt_path}` to `worker` "
+                f"(using standard local `git fetch` + `git rebase {target_ref}` or `git merge {target_ref}`), "
+                f"then run `factory-git finish --task {task_id}` and `factory-git push --task {task_id}` (add `--force-with-lease` if rebased)."
+            )
 
         sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
         task["commitSha"] = sha
@@ -633,7 +753,10 @@ def rebase_task(
         task["rebasedOnto"] = target_ref
         tasks[task_id] = task
         save_tasks(repo, tasks)
-        return {**task, "rebased": True, "onto": target_ref, "commitSha": sha}
+        out: dict[str, Any] = {**task, "rebased": True, "onto": target_ref, "commitSha": sha}
+        if task.get("pushedAt") or task.get("pr"):
+            out["pushHint"] = f"{layout.GIT_BIN} push --task {task_id} --force-with-lease"
+        return out
 
 
 def create_pr_task(
@@ -661,6 +784,7 @@ def create_pr_task(
 
     with layout.repo_lock(repo):
         tasks, task, wt_path, branch = _require_active_task_worktree(repo, task_id, cfg)
+        _require_no_in_progress_git_op(wt_path, "pr create")
         if push:
             sha = _push_branch_locked(wt_path, remote, branch)
             task["commitSha"] = sha

@@ -73,7 +73,7 @@ Issue #42 を進めて。設計から実装・別ベンダーレビュー・PR �
 | [planner](./roles/planner.md) | 要件整理・タスク分解・Issue 下書き・議論 | Read-Only + `decisions/`・`active/<task>/{breakdown,draft,report}.md` |
 | [architect](./roles/architect.md) | 技術設計 | Read-Only + `active/<task>/{report,draft}.md`・登録 sandbox |
 | [designer](./roles/designer.md) | UI デザイン（Lo-Fi → Hi-Fi） | worktree 内 `.factory/design/`・一時置き場 |
-| [worker](./roles/worker.md) | 実装・テスト | 担当 worktree・`active/<task>/report.md`・一時置き場（Git 禁止） |
+| [worker](./roles/worker.md) | 実装・テスト | 担当 worktree（ローカル Git 可・push / worktree 外 / 破壊的 Git 禁止）・`active/<task>/report.md`・一時置き場 |
 | [reviewer](./roles/reviewer.md) | 別ベンダーでの独立レビュー | Read-Only + `active/<task>/review[|-*].md`・登録 sandbox |
 
 詳しい工程遷移は [blueprint.yaml](./blueprint.yaml)、領域別の手順書は [playbooks/](./playbooks)、共通規約は [conventions/reply.md](./conventions/reply.md)、参考資料は [references/](./references) に定義しています。

@@ -31,6 +31,7 @@ class PolicyContext:
     protected_branches: tuple[str, ...]
     cwd: str
     sandbox_roots: tuple[Path, ...] = ()
+    default_branch: str = "main"
 
     @property
     def role_label(self) -> str:

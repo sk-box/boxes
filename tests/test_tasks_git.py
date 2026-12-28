@@ -7,6 +7,7 @@ import concurrent.futures
 import json
 import os
 import stat
+import subprocess
 import sys
 import time
 import unittest
@@ -522,9 +523,145 @@ class TaskScopedWrapperAndSyncTests(_IsolatedGitOpsTestCase):
         conflict = run_factory_git(["rebase", "--repo", str(self.repo), "--task", "REB-1"], check=False)
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("aborted cleanly", conflict.stderr)
+        self.assertIn("worker", conflict.stderr)
         # No half-rebased state left behind in worktree
         self.assertEqual(run_git(["status", "--porcelain"], wt).stdout.strip(), "")
         self.assertEqual(run_git(["branch", "--show-current"], wt).stdout.strip(), task["branch"])
+
+    def test_start_uses_fresh_origin_default_branch_even_when_main_checkout_is_dirty(self) -> None:
+        origin = self._setup_origin()
+
+        # Advance origin/main from a separate clone while local main has an untracked file
+        remote_clone = self.base / "remote_start_clone"
+        run_git(["clone", "-q", str(origin), str(remote_clone)], self.base)
+        run_git(["config", "user.name", "Test"], remote_clone)
+        run_git(["config", "user.email", "test@example.com"], remote_clone)
+        (remote_clone / "upstream_new.txt").write_text("latest on origin\n", encoding="utf-8")
+        run_git(["add", "upstream_new.txt"], remote_clone)
+        run_git(["commit", "-qm", "upstream commit"], remote_clone)
+        run_git(["push", "-q", "origin", "main"], remote_clone)
+        remote_head = run_git(["rev-parse", "HEAD"], remote_clone).stdout.strip()
+
+        (self.repo / "local_memo.txt").write_text("keep untouched\n", encoding="utf-8")
+        local_head_before = run_git(["rev-parse", "main"], self.repo).stdout.strip()
+        self.assertNotEqual(local_head_before, remote_head)
+
+        t1 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "FRESH-1", "--title", "Fresh base"]).stdout)
+        wt1 = Path(t1["worktreePath"])
+        self.assertEqual(t1["baseBranch"], "origin/main")
+        self.assertEqual(t1["baseSha"], remote_head)
+        self.assertEqual(run_git(["rev-parse", "HEAD"], wt1).stdout.strip(), remote_head)
+        self.assertTrue((wt1 / "upstream_new.txt").is_file())
+        self.assertEqual((self.repo / "local_memo.txt").read_text(encoding="utf-8"), "keep untouched\n")
+        self.assertEqual(
+            subprocess.run(["git", "config", f"branch.{t1['branch']}.merge"], cwd=str(wt1), capture_output=True, text=True).stdout.strip(),
+            "",
+        )
+
+        # When local main has an unpushed local commit ahead of origin/main, start keeps local main
+        (self.repo / "local_memo.txt").unlink()
+        run_git(["merge", "--ff-only", "origin/main"], self.repo)
+        (self.repo / "local_ahead.txt").write_text("local only\n", encoding="utf-8")
+        run_git(["add", "local_ahead.txt"], self.repo)
+        run_git(["commit", "-qm", "local ahead commit"], self.repo)
+        local_ahead_sha = run_git(["rev-parse", "main"], self.repo).stdout.strip()
+
+        t2 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "FRESH-2", "--title", "Local ahead"]).stdout)
+        wt2 = Path(t2["worktreePath"])
+        self.assertEqual(t2["baseBranch"], "main")
+        self.assertEqual(run_git(["rev-parse", "HEAD"], wt2).stdout.strip(), local_ahead_sha)
+        self.assertTrue((wt2 / "local_ahead.txt").is_file())
+
+    def test_finish_verifies_already_committed_rebase_and_merge_conflict_resolution_and_push_lease(self) -> None:
+        self._setup_origin()
+        task = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "RES-1", "--title", "In-place resolve"]).stdout)
+        wt = Path(task["worktreePath"])
+
+        # Brand-new task with no commits and no edits is still refused by finish
+        empty_fin = run_factory_git(["finish", "--repo", str(self.repo), "--task", "RES-1"], check=False)
+        self.assertNotEqual(empty_fin.returncode, 0)
+        self.assertIn("No changes to commit", empty_fin.stderr)
+
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b  # feature\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "RES-1"])
+        run_factory_git(["push", "--repo", str(self.repo), "--task", "RES-1"])
+
+        # Create conflicting upstream edit on origin/main
+        (self.repo / "app.py").write_text("def add(a, b):\n    return a + b  # main\n", encoding="utf-8")
+        run_git(["add", "app.py"], self.repo)
+        run_git(["commit", "-qm", "main edits app.py"], self.repo)
+        run_git(["push", "-q", "origin", "main"], self.repo)
+
+        # Simulate worker resolving conflict via standard local git rebase inside isolated worktree
+        run_git(["fetch", "origin", "main"], wt)
+        reb = subprocess.run(["git", "rebase", "origin/main"], cwd=str(wt), capture_output=True, text=True)
+        self.assertNotEqual(reb.returncode, 0)
+
+        # While rebase is in progress, finish refuses cleanly
+        mid_fin = run_factory_git(["finish", "--repo", str(self.repo), "--task", "RES-1"], check=False)
+        self.assertNotEqual(mid_fin.returncode, 0)
+
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b  # main + feature\n", encoding="utf-8")
+        run_git(["add", "app.py"], wt)
+        cont = subprocess.run(
+            ["git", "rebase", "--continue"],
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_EDITOR": "true"},
+        )
+        self.assertEqual(cont.returncode, 0, cont.stderr)
+
+        # Worker already committed via rebase --continue; finish verifies checks on HEAD and updates commitSha
+        rebased_head = run_git(["rev-parse", "HEAD"], wt).stdout.strip()
+        fin = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "RES-1"]).stdout)
+        self.assertEqual(fin["status"], "ready_for_merge")
+        self.assertTrue(fin["alreadyCommitted"])
+        self.assertEqual(fin["commitSha"], rebased_head)
+
+        # Plain push fails with lease hint; --force-with-lease updates remote safely
+        plain_push = run_factory_git(["push", "--repo", str(self.repo), "--task", "RES-1"], check=False)
+        self.assertNotEqual(plain_push.returncode, 0)
+        self.assertIn("--force-with-lease", plain_push.stderr)
+
+        lease_push = json.loads(
+            run_factory_git(["push", "--repo", str(self.repo), "--task", "RES-1", "--force-with-lease"]).stdout
+        )
+        self.assertTrue(lease_push["pushed"])
+        self.assertTrue(lease_push["forceWithLease"])
+
+        # Also verify unfinished merge is refused by finish, and completed local merge passes finish + plain push
+        (self.repo / "app.py").write_text("def add(a, b):\n    return a + b  # main2\n", encoding="utf-8")
+        run_git(["add", "app.py"], self.repo)
+        run_git(["commit", "-qm", "main2"], self.repo)
+        run_git(["push", "-q", "origin", "main"], self.repo)
+
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b  # feature2\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "RES-1"])
+        run_factory_git(["push", "--repo", str(self.repo), "--task", "RES-1"])
+
+        run_git(["fetch", "origin", "main"], wt)
+        mg = subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=str(wt), capture_output=True, text=True)
+        self.assertNotEqual(mg.returncode, 0)
+        mid_mg_fin = run_factory_git(["finish", "--repo", str(self.repo), "--task", "RES-1"], check=False)
+        self.assertNotEqual(mid_mg_fin.returncode, 0)
+        self.assertIn("unfinished merge", mid_mg_fin.stderr)
+
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b  # merged2\n", encoding="utf-8")
+        run_git(["add", "app.py"], wt)
+        subprocess.run(
+            ["git", "commit", "--no-edit"],
+            cwd=str(wt),
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_EDITOR": "true"},
+        )
+        fin_mg = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "RES-1"]).stdout)
+        self.assertEqual(fin_mg["status"], "ready_for_merge")
+        self.assertTrue(fin_mg["alreadyCommitted"])
+        pushed_mg = json.loads(run_factory_git(["push", "--repo", str(self.repo), "--task", "RES-1"]).stdout)
+        self.assertTrue(pushed_mg["pushed"])
 
     def test_close_merged_pr_syncs_local_target_from_origin_and_preserves_dirty_main_checkout(self) -> None:
         origin = self._setup_origin()

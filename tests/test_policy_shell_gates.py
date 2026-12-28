@@ -19,6 +19,7 @@ from helpers import (
     init_factory_repo,
     make_policy_context,
     make_temp_repo_root,
+    run_git,
     shell_tool_event,
     subagent_tool_event,
 )
@@ -196,7 +197,6 @@ class GitAndGitHubGateTests(_SharedShellRepoMixin):
             ("architect", self.repo),
             ("reviewer", self.repo),
             ("designer", self.wt),
-            ("worker", self.wt),
         ):
             ctx = make_policy_context(role, self.repo, worktree_root=wt)
             for cmd in gh_write_commands + raw_git_writes + ['gh pr create --title "x" --body "y"']:
@@ -205,11 +205,93 @@ class GitAndGitHubGateTests(_SharedShellRepoMixin):
                     self.assertFalse(verdict.allow)
                     self.assertEqual(verdict.code, "GIT-GATE")
 
-        # Chained command ending in `git push` is also blocked for worker
+        # Worker stays blocked on gh writes, branch switching, remote push, and main-checkout git writes
         worker_ctx = make_policy_context("worker", self.repo, worktree_root=self.wt)
+        for cmd in gh_write_commands + [
+            "git checkout -b rogue",
+            "git checkout main",
+            "git switch main",
+            "git push origin feat-x",
+            f"git -C {self.repo} commit -m rogue",
+            'gh pr create --title "x" --body "y"',
+        ]:
+            with self.subTest(role="worker", cmd=cmd):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.wt), worker_ctx)
+                self.assertFalse(verdict.allow)
+                self.assertEqual(verdict.code, "GIT-GATE")
+
+        # Chained command ending in `git push` is also blocked for worker
         chained = policy.decide_pre_tool_use(shell_tool_event("pytest && git push origin HEAD", cwd=self.wt), worker_ctx)
         self.assertFalse(chained.allow)
         self.assertEqual(chained.code, "GIT-GATE")
+
+    def test_worker_local_git_allowed_only_in_isolated_feature_worktree_with_strict_invariants(self) -> None:
+        worker = make_policy_context("worker", self.repo, worktree_root=self.wt, protected_branches=("release",))
+
+        allowed_local_cmds = [
+            "git fetch origin",
+            "git fetch origin main",
+            "git merge origin/main",
+            "git merge --abort",
+            "git rebase origin/main",
+            "git rebase --continue",
+            "git rebase --abort",
+            "git rebase --onto origin/main HEAD~1",
+            "git add app.py",
+            "git add -A",
+            'git commit -m "resolve conflict"',
+            "git commit --no-edit",
+            "git restore app.py",
+            "git checkout -- app.py",
+            "git checkout --theirs app.py",
+            "git cherry-pick abc123",
+            "git stash",
+            "git reset HEAD app.py",
+        ]
+        for cmd in allowed_local_cmds:
+            with self.subTest(allowed=cmd):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.wt), worker)
+                self.assertTrue(verdict.allow, verdict.reason)
+
+        # Strict boundary invariants remain blocked even for worker
+        blocked_cmds = [
+            ("push", "git push origin HEAD", "GIT-GATE"),
+            ("branch switch checkout", "git checkout main", "GIT-GATE"),
+            ("branch create checkout", "git checkout -b other", "GIT-GATE"),
+            ("switch", "git switch main", "GIT-GATE"),
+            ("rebase branch switch arg", "git rebase origin/main main", "GIT-GATE"),
+            ("rebase onto branch switch arg", "git rebase --onto origin/main HEAD~1 main", "GIT-GATE"),
+            ("fetch local branch refspec", "git fetch origin main:main", "GIT-GATE"),
+            ("add force ignored", "git add -f .factory/tasks.json", "GIT-GATE"),
+            ("main checkout via -C", f"git -C {self.repo} commit -m bad", "GIT-GATE"),
+            ("main checkout via cd", f"cd {self.repo} && git commit -m bad", "GIT-GATE"),
+            ("GIT_DIR override", f"GIT_DIR={self.repo}/.git git commit -m bad", "GIT-GATE"),
+            ("--git-dir override", f"git --git-dir={self.repo}/.git commit -m bad", "GIT-GATE"),
+            ("worktree add", "git worktree add ../tmp-wt main", "GIT-GATE"),
+            ("destructive reset --hard", "git reset --hard HEAD~1", "SAFETY"),
+            ("destructive clean -fd", "git clean -fd", "SAFETY"),
+            ("destructive branch -D", "git branch -D factory/T-SH", "SAFETY"),
+        ]
+        for label, cmd, expected_code in blocked_cmds:
+            with self.subTest(blocked=label):
+                verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.wt), worker)
+                self.assertFalse(verdict.allow)
+                self.assertEqual(verdict.code, expected_code, verdict.reason)
+
+        # Non-isolated worker (allowed_root == main_repo) is blocked from all raw git writes
+        main_worker = make_policy_context("worker", self.repo, worktree_root=self.repo, allowed_root=self.repo)
+        verdict_main = policy.decide_pre_tool_use(shell_tool_event('git commit -m "no"', cwd=self.repo), main_worker)
+        self.assertFalse(verdict_main.allow)
+        self.assertEqual(verdict_main.code, "GIT-GATE")
+
+        # Worker whose active branch is defaultBranch is also blocked
+        cur_branch = run_git(["branch", "--show-current"], self.wt).stdout.strip()
+        same_as_default = make_policy_context(
+            "worker", self.repo, worktree_root=self.wt, default_branch=cur_branch
+        )
+        verdict_def = policy.decide_pre_tool_use(shell_tool_event('git commit -m "no"', cwd=self.wt), same_as_default)
+        self.assertFalse(verdict_def.allow)
+        self.assertEqual(verdict_def.code, "GIT-GATE")
 
     def test_readonly_gh_subcommands_are_allowed_and_write_subcommands_are_denied_for_non_concierge(self) -> None:
         task_lead = make_policy_context("task-lead", self.repo)
@@ -489,6 +571,7 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
             (task_lead, f"{FGIT_BIN} start --repo {self.repo} --task T-SH --title x", True),
             (task_lead, f"{FGIT_BIN} finish --repo {self.repo} --task T-SH", True),
             (task_lead, f"{FGIT_BIN} push --repo {self.repo} --task T-SH", True),
+            (task_lead, f"{FGIT_BIN} push --repo {self.repo} --task T-SH --force-with-lease", True),
             (task_lead, f"{FGIT_BIN} rebase --repo {self.repo} --task T-SH", True),
             (task_lead, f"{FGIT_BIN} pr create --repo {self.repo} --task T-SH --body-file /tmp/d.md", True),
             (task_lead, f"{FGIT_BIN} pr edit --repo {self.repo} --task T-SH --title x", True),

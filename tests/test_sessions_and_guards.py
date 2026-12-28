@@ -671,7 +671,8 @@ class AutonomyModeAndGuardParityTests(_IsolatedFactoryRepoTestCase):
             ),
             (self.repo, "auto-t", "Bash", {"command": "gh pr merge 1 --squash"}),
             # Worker / Designer / Reviewer RBAC
-            (wt, "auto-w", "Bash", {"command": "git commit -m direct"}),
+            (wt, "auto-w", "Bash", {"command": "git push origin HEAD"}),
+            (wt, "auto-w", "Bash", {"command": f'git -C "{self.repo}" commit -m direct'}),
             (wt, "auto-w", "Write", {"file_path": str(self.repo / "app.py")}),
             (wt, "auto-d", "Write", {"file_path": str(wt / "app.py")}),
             (wt, "auto-r", "Edit", {"file_path": str(wt / "app.py")}),

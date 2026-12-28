@@ -118,6 +118,7 @@ def cmd_push(args: argparse.Namespace) -> int:
             _resolve_repo(args),
             task_id=args.task,
             remote=args.remote,
+            force_with_lease=args.force_with_lease,
         )
     )
     return 0
@@ -397,6 +398,11 @@ def main() -> int:
     _add_repo_arg(p_push)
     p_push.add_argument("--task", required=True)
     p_push.add_argument("--remote", default="origin")
+    p_push.add_argument(
+        "--force-with-lease",
+        action="store_true",
+        help="Safely update a rebased feature branch (--force-with-lease --force-if-includes)",
+    )
     p_push.set_defaults(func=cmd_push)
 
     p_reb = sub.add_parser("rebase", help="Rebase a task's branch inside its isolated worktree (auto-aborts on conflict)")

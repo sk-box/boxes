@@ -27,8 +27,9 @@
 
 ### タスク内の Git / PR 操作は `factory-git` ラッパーで直接実行する
 - タスク内の `start`・`finish`・`push`・`rebase`・`pr create|edit`・`sandbox` 操作は、別セッションを立てず `task-lead` 自身が `factory-git` ラッパーで直接実行する。
-- main リポ操作の直列排他・対象 worktree / ブランチ固定・競合時の自動 `--abort`・PR 本文の太字禁止は `factory-git` 側が担保する。
-- 生の書き込み系 `git`・書き込み系 `gh`（`gh pr merge`・Issue 操作含む）・`factory-git close` は Hook で禁止されている。`rebase` で競合が起きて自動 `--abort` された場合は、自分でプロダクトソースを触らず `worker` に解消を委譲する。
+- main リポ操作の直列排他・対象 worktree / ブランチ固定・保護ブランチ保護・PR 本文の太字禁止は `factory-git` 側が担保する。`start` は `--base-branch` 未指定時に `origin/<defaultBranch>` を取得し、ローカルが古い場合も最新のリモート既定ブランチを基点にする。
+- `task-lead` 自身の生の書き込み系 `git`・書き込み系 `gh`（`gh pr merge`・Issue 操作含む）・`factory-git close` は Hook で禁止されている。
+- 上流更新で既存 PR やタスクブランチが競合したとき（または `factory-git rebase` が競合で自動 `--abort` されたとき）は、新ブランチ・新 PR を切り直さず既存 worktree のまま `worker`（既存セッションへの `followup` または新規 `launch`）へ競合解消を委譲する。`worker` は隔離 worktree のタスクブランチ上で標準のローカル Git（`git fetch`・`git rebase` / `git merge`・解消・`git add`・`git rebase --continue` / `git commit`）を使って解消できる。解消後は `factory-git finish --task <id>`（コミット済みでも `HEAD` に対して `checks` / `preMergeChecks` を検証）→（非自明な解消時は独立 `reviewer`）→ `factory-git push --task <id>`（rebase 時は `--force-with-lease`）で既存 PR をその場更新する。
 
 ### 人間ゲートでの一時停止と完了報告（1 ゲート 1 通）
 - 途中ゲート（`lofi_confirm`・`hifi_confirm`・本物の設計分岐）：確認可能な状態（デザイン HTML をブラウザで開く等）を整えたら、`orca orchestration ask`（`--wait` なし）を 1 通だけ送り、そのままターンを終えて `concierge` の `reply` を待つ。回答前に推奨案で勝手に先行進行したり、追加の `--type status` を送って二重通知にしたりしない。
@@ -46,7 +47,7 @@
 - タスク限定 Git / PR 操作（`task-lead` が直接実行）：
   - worktree 作成：`{{FACTORY_ROOT}}/bin/factory-git start [--repo <repo-path>] --task <id> --title "<title>" --mode orca`
   - チェック＆ブランチコミット：`{{FACTORY_ROOT}}/bin/factory-git finish [--repo <repo-path>] --task <id>`
-  - タスクブランチの push：`{{FACTORY_ROOT}}/bin/factory-git push [--repo <repo-path>] --task <id>`
+  - タスクブランチの push（rebase 後の更新は `--force-with-lease`）：`{{FACTORY_ROOT}}/bin/factory-git push [--repo <repo-path>] --task <id> [--force-with-lease]`
   - worktree 限定の安全 rebase（競合時自動 `--abort`）：`{{FACTORY_ROOT}}/bin/factory-git rebase [--repo <repo-path>] --task <id>`
   - PR 作成（自動 push 付き）／更新：`{{FACTORY_ROOT}}/bin/factory-git pr create [--repo <repo-path>] --task <id> --body-file <draft.md>` / `pr edit [--repo <repo-path>] --task <id> --body-file <draft.md>`
   - 検証用サンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create [--repo <repo-path>] --task <id>` / `sandbox rm [--repo <repo-path>] --name <name>`

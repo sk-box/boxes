@@ -139,6 +139,7 @@ blueprint:
         （既存タスクの追修正時のみ --task <id> を付ける。元 Issue の完了条件・Non-Goals・対象範囲・参照する一次資料・期待する開始工程を渡す。
         task-lead は担当タスク限定の factory-git（start / finish / push / rebase / pr create|edit / sandbox）を直接実行しつつ、
         配下ヘルパーで research / design / architecture / implement / review / bugfix を進めて PR 作成・実画面準備までを完結させる。
+        上流更新で既存タスク・PR が競合したときは新ブランチ・新 PR を切り直さず、既存 worktree の `worker` に標準のローカル Git（`git fetch`・`git rebase` / `git merge`・競合解消・コミット）を委譲し、`finish` で検証ゲートを通して既存 PR を `push`（rebase 時は `--force-with-lease`）でその場更新する。
         途中の人間ゲート（lofi_confirm / hifi_confirm / 本物の設計分岐）だけ orca orchestration ask（--wait なし・先行進行なし）で窓口へ上げ、
         delivery_confirm 到達時は ask 待機せず worker_done の 1 通で完了して窓口へ渡す。承認後のマージ・close は窓口が直接実行する）
       outputs: PR URL・実画面確認可能状態・成果物サマリ

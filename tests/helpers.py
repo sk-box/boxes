@@ -219,6 +219,7 @@ def make_policy_context(
     protected_branches: tuple[str, ...] = (),
     cwd: Path | str | None = None,
     sandbox_roots: tuple[Path, ...] | None = None,
+    default_branch: str | None = None,
 ) -> policy.PolicyContext:
     """Build a `PolicyContext` with explicit, readable overrides."""
     main_resolved = main_repo.resolve()
@@ -235,6 +236,7 @@ def make_policy_context(
         effective_scratch = scratch_dirs
     effective_cwd = str(cwd) if cwd is not None else str(wt_resolved)
     effective_sandboxes = sandbox_roots if sandbox_roots is not None else tasks.sandbox_paths(main_resolved)
+    effective_default = default_branch if default_branch is not None else str(layout.load_config(main_resolved).get("defaultBranch") or "main")
     return policy.PolicyContext(
         role=role,
         main_repo=main_resolved,
@@ -246,6 +248,7 @@ def make_policy_context(
         protected_branches=protected_branches,
         cwd=effective_cwd,
         sandbox_roots=effective_sandboxes,
+        default_branch=effective_default,
     )
 
 

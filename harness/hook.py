@@ -70,6 +70,7 @@ def resolve_context(event: Event) -> Optional[HookContext]:
         protected_branches=tuple(cfg.get("protectedBranches") or ()),
         cwd=event.cwd,
         sandbox_roots=tasks.sandbox_paths(main_repo),
+        default_branch=str(cfg.get("defaultBranch") or "main"),
     )
     return HookContext(
         main_repo=main_repo,

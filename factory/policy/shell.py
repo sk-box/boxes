@@ -87,6 +87,12 @@ GIT_CONFIG_READONLY_FLAGS = frozenset(
 GIT_CONFIG_WRITE_FLAGS = frozenset(
     {"--add", "--replace-all", "--unset", "--unset-all", "--rename-section", "--remove-section", "-e", "--edit"}
 )
+GIT_WORKER_WORKTREE_LOCAL_WRITES = frozenset(
+    {"fetch", "merge", "rebase", "cherry-pick", "revert", "add", "rm", "mv", "commit", "restore", "stash", "reset"}
+)
+GIT_REBASE_VAL_FLAGS = frozenset(
+    {"--onto", "-s", "--strategy", "-X", "--strategy-option", "-x", "--exec", "-C", "--whitespace", "--empty", "--reapply-cherry-picks"}
+)
 
 GH_READONLY = frozenset(
     {
@@ -776,6 +782,166 @@ def _is_git_readonly(sub: Optional[str], rest: list[str]) -> bool:
     return False
 
 
+def _git_has_explicit_repo_override(toks: list[str], state: _ShellState) -> bool:
+    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        if var in state.vars and state.vars.get(var) != os.environ.get(var):
+            return True
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t in ("--git-dir", "--work-tree"):
+            return True
+        if t.startswith("--git-dir=") or t.startswith("--work-tree="):
+            return True
+        if t in ("-C", "-c", "--namespace", "--config-env", "--super-prefix", "--attr-source"):
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        break
+    return False
+
+
+def _git_active_or_rebasing_branch(wt_dir: str) -> Optional[str]:
+    """Return current branch name, or the rebasing head-name branch when detached inside an active rebase."""
+    try:
+        res = subprocess.run(["git", "-C", wt_dir, "branch", "--show-current"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    cur = res.stdout.strip()
+    if cur:
+        return cur
+    # Detached HEAD is only permitted when continuing/aborting an active rebase on a feature branch.
+    try:
+        gdir_res = subprocess.run(["git", "-C", wt_dir, "rev-parse", "--git-dir"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if gdir_res.returncode != 0 or not gdir_res.stdout.strip():
+        return None
+    gdir = Path(gdir_res.stdout.strip())
+    if not gdir.is_absolute():
+        gdir = (Path(wt_dir) / gdir).resolve()
+    for sub in ("rebase-merge", "rebase-apply"):
+        head_name = gdir / sub / "head-name"
+        if head_name.is_file():
+            raw = head_name.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.startswith("refs/heads/"):
+                return raw[len("refs/heads/") :]
+            return raw or None
+    return None
+
+
+def _is_git_rebase_branch_switch(rest: list[str]) -> bool:
+    """True if `git rebase` passes a `<branch>` positional arg that would switch away from the current branch."""
+    pos: list[str] = []
+    i = 0
+    n = len(rest)
+    after_dd = False
+    while i < n:
+        t = rest[i]
+        if not after_dd and t == "--":
+            after_dd = True
+            i += 1
+            continue
+        if not after_dd and t.startswith("-"):
+            if t in GIT_REBASE_VAL_FLAGS:
+                i += 2 if i + 1 < n else 1
+                continue
+            i += 1
+            continue
+        pos.append(t)
+        i += 1
+    # `git rebase <upstream>` or `git rebase --onto <newbase> <upstream>` has <=1 positional arg;
+    # a 2nd positional arg is `<branch>` and switches branches.
+    return len(pos) > 1
+
+
+def _is_git_checkout_file_restore(rest: list[str]) -> bool:
+    """True only for file-restore forms (`git checkout -- <path>`, `--ours`/`--theirs`), never branch switching."""
+    if not rest:
+        return False
+    for t in rest:
+        if t == "--":
+            break
+        if t in ("-b", "-B", "--orphan", "-t", "--track", "--detach"):
+            return False
+        if t.startswith(("-b", "-B")) and not t.startswith("--") and len(t) > 2:
+            return False
+    return "--" in rest or "--ours" in rest or "--theirs" in rest
+
+
+def _is_worker_isolated_git_allowed(
+    sub: Optional[str],
+    rest: list[str],
+    git_c: Optional[str],
+    exp_toks: list[str],
+    cmd_state: _ShellState,
+    ctx: PolicyContext,
+) -> bool:
+    """Permit safe local-worktree Git operations for `worker` strictly inside its isolated non-protected feature worktree."""
+    if ctx.role != "worker" or not sub:
+        return False
+    allowed_real = os.path.realpath(str(ctx.allowed_root))
+    main_real = os.path.realpath(str(ctx.main_repo))
+    if not allowed_real or allowed_real == main_real:
+        return False
+    if _git_has_explicit_repo_override(exp_toks, cmd_state):
+        return False
+
+    if git_c:
+        expanded_c = os.path.expanduser(git_c)
+        if not os.path.isabs(expanded_c):
+            if cmd_state.cwd_unknown:
+                return False
+            target_dir = os.path.normpath(os.path.join(cmd_state.cwd, expanded_c))
+        else:
+            target_dir = os.path.normpath(expanded_c)
+    else:
+        if cmd_state.cwd_unknown:
+            return False
+        target_dir = cmd_state.cwd
+
+    resolved_target = os.path.realpath(target_dir)
+    if not layout.is_within(resolved_target, allowed_real):
+        return False
+    top, _ = layout.resolve_repo(resolved_target)
+    if not top or os.path.realpath(str(top)) != allowed_real:
+        return False
+
+    if sub == "checkout":
+        if not _is_git_checkout_file_restore(rest):
+            return False
+    elif sub not in GIT_WORKER_WORKTREE_LOCAL_WRITES:
+        return False
+
+    if sub == "add":
+        for t in rest:
+            if t == "--":
+                break
+            if t in ("-f", "--force") or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
+                return False
+    elif sub == "fetch":
+        for t in rest:
+            if not t.startswith("-") and ":" in t:
+                return False
+    elif sub == "rebase":
+        if _is_git_rebase_branch_switch(rest):
+            return False
+
+    branch = _git_active_or_rebasing_branch(allowed_real)
+    if not branch:
+        return False
+    forbidden = set(ctx.protected_branches)
+    if ctx.default_branch:
+        forbidden.add(ctx.default_branch)
+    if branch in forbidden:
+        return False
+    return True
+
+
 def _is_destructive_rm(toks: list[str]) -> bool:
     if os.path.basename(toks[0]) != "rm":
         return False
@@ -1244,22 +1410,31 @@ def check_shell(cmd: str, ctx: PolicyContext) -> Optional[tuple[str, str]]:
                             f"[SAFETY:{label}] Direct push to protected branch `{pb}` is blocked. "
                             "Alternative: push to a feature branch and open a PR after explicit approval.",
                         )
-                if not _is_git_readonly(sub, rest) and not can_raw_git_write:
+                if (
+                    not _is_git_readonly(sub, rest)
+                    and not can_raw_git_write
+                    and not _is_worker_isolated_git_allowed(sub, rest, git_c, exp_toks, cmd_state, effective_ctx)
+                ):
                     if role == "task-lead":
                         alt = (
                             "use task-scoped `factory-git` wrappers (`start`, `finish`, `push`, `rebase`, `pr create|edit`, `sandbox ...`) "
-                            "or read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch -avv`)."
+                            "or delegate in-worktree conflict resolution (`git fetch`/`rebase`/`merge`) to `worker`."
                         )
                     elif role == "concierge":
                         alt = (
                             "use `factory-git close` / `factory-git sandbox ...` / `gh` for integration & issue ops, "
                             "or delegate task-scoped git operations to `task-lead`."
                         )
+                    elif role == "worker":
+                        alt = (
+                            "local non-destructive Git (`fetch`, `rebase`, `merge`, `add`, `commit`, `restore`) is allowed only inside your isolated worktree on a non-protected feature branch; "
+                            "`git push`, branch switching, worktree lifecycle, and main-checkout mutations belong to `task-lead` / `concierge` via `factory-git`."
+                        )
                     else:
                         alt = "use read-only git (`git status`, `git diff`, `git log`, `git worktree list`, `git branch -avv`) and let `task-lead` or `concierge` run `factory-git`."
                     return (
                         "GIT-GATE",
-                        f"[GIT-GATE:{label}] Raw write `git {sub}` is blocked for declared factory sessions to protect the main checkout. Alternative: {alt}",
+                        f"[GIT-GATE:{label}] Raw write `git {sub}` is blocked for declared factory sessions to protect the main checkout and branch invariants. Alternative: {alt}",
                     )
 
             if exe == "gh":
