@@ -381,7 +381,8 @@ class LaunchSpecAndOptionsTests(unittest.TestCase):
         self.assertEqual(out["title"], "Research 画面確認パッケージ")
         self.assertFalse(out["keepOpen"])
         self.assertTrue(out["spec"].startswith('uri\n<playbook name="dev/ui-review-pack">\n# 画面確認レビューパッケージ作成'))
-        self.assertIn("レベル 3", out["spec"])
+        self.assertIn("sections", out["spec"])
+        self.assertIn("checkPoint", out["spec"])
 
     def test_designer_launch_requires_task_and_prefixes_title_once(self) -> None:
         with clean_factory_env():

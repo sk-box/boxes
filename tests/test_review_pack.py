@@ -93,6 +93,77 @@ class ReviewPackGeneratorTests(unittest.TestCase):
         self.assertIn('"fallbackSrc": "flow.webm"', html_text)
         self.assertIn('"mobile": true', html_text)
 
+    def test_sections_manifest_renders_grouped_specs_checkpoints_empty_section_and_viewport_filter(self) -> None:
+        manifest = {
+            "title": "Issue #210 画面確認",
+            "summary": "要点 3 点のみに絞って確認",
+            "prUrl": "https://github.com/org/repo/pull/215",
+            "previewUrls": [{"label": "実画面", "url": "http://localhost:3100/photos"}],
+            "errors": {"console": 0, "http": 0},
+            "sections": [
+                {
+                    "title": "区分絞り込みと後続ページ検索を追加",
+                    "specs": [
+                        "対象画面: /stores/[id]/photos",
+                        "1回10ページで一時停止して「続きを検索」を表示",
+                    ],
+                    "items": [
+                        {
+                            "kind": "video",
+                            "title": "絞り込み〜中断〜0件",
+                            "checkPoint": "10ページ中断時の案内文言と「続きを検索」の分かりやすさ",
+                            "tag": "操作動画",
+                            "src": "flow.mp4",
+                            "fallbackSrc": "flow.webm",
+                            "mobile": False,
+                        },
+                        {
+                            "kind": "image",
+                            "title": "スマホ幅の一覧表示",
+                            "checkPoint": "狭幅で絞り込みタブと画像グリッドが崩れないこと",
+                            "tag": "Mobile",
+                            "src": "02-mobile-375.png",
+                            "mobile": True,
+                        },
+                    ],
+                },
+                {
+                    "title": "API と共通部品の調整",
+                    "specs": ["media.patch で区分のみ更新"],
+                    "emptyNote": "画面変更なし（単体・統合テストで確認済み）",
+                    "items": [],
+                },
+            ],
+        }
+        (self.pack_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+        res = review_pack.build_review_pack(self.pack_dir)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["sectionCount"], 2)
+        self.assertEqual(res["itemCount"], 2)
+        self.assertNotIn("warning", res)
+
+        html_text = Path(res["html"]).read_text(encoding="utf-8")
+        self.assertIn("区分絞り込みと後続ページ検索を追加", html_text)
+        self.assertIn("10ページ中断時の案内文言と「続きを検索」の分かりやすさ", html_text)
+        self.assertIn("画面変更なし（単体・統合テストで確認済み）", html_text)
+        self.assertIn("flt-pc", html_text)
+        self.assertIn("flt-mobile", html_text)
+        self.assertIn("確認観点", html_text)
+
+    def test_warns_when_media_item_count_exceeds_recommended_limit(self) -> None:
+        items = []
+        for i in range(11):
+            fname = f"shot-{i:02d}.png"
+            (self.pack_dir / fname).write_bytes(b"\x89PNG\r\n\x1a\n")
+            items.append({"kind": "image", "title": f"状態 {i + 1}", "src": fname})
+        (self.pack_dir / "manifest.json").write_text(json.dumps({"items": items}), encoding="utf-8")
+
+        res = review_pack.build_review_pack(self.pack_dir)
+        self.assertEqual(res["itemCount"], 11)
+        self.assertIn("warning", res)
+        self.assertIn("11 media items", res["warning"])
+
     def test_rejects_path_traversal_missing_file_and_git_repo_root(self) -> None:
         (self.pack_dir / "manifest.json").write_text(
             json.dumps({"items": [{"src": "../escape.png"}]}),
