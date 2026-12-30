@@ -72,7 +72,7 @@ Issue #42 を進めて。設計から実装・別ベンダーレビュー・PR �
 | [researcher](./roles/researcher.md) | 一次情報・Web・実例・コード・実画面の調査 | Read-Only + `active/<task>/research[|-*].md` |
 | [planner](./roles/planner.md) | 要件整理・タスク分解・Issue 下書き・議論 | Read-Only + `decisions/`・`active/<task>/{breakdown,draft,report}.md` |
 | [architect](./roles/architect.md) | 技術設計 | Read-Only + `active/<task>/{report,draft}.md`・登録 sandbox |
-| [designer](./roles/designer.md) | UI デザイン（Lo-Fi → Hi-Fi） | worktree 内 `.factory/design/`・一時置き場 |
+| [designer](./roles/designer.md) | UI 全体構成デザイン（マクロ 1 案） | worktree 内 `.factory/design/`・一時置き場 |
 | [worker](./roles/worker.md) | 実装・テスト | 担当 worktree（ローカル Git 可・push / worktree 外 / 破壊的 Git 禁止）・`active/<task>/report.md`・一時置き場 |
 | [reviewer](./roles/reviewer.md) | 別ベンダーでの独立レビュー | Read-Only + `active/<task>/review[|-*].md`・登録 sandbox |
 

@@ -328,13 +328,13 @@ def _format_autonomy_guide(role: str, cfg: dict[str, Any]) -> str:
         )
     elif role == "task-lead":
         role_hint = (
-            "`lofi_confirm`・`hifi_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、"
+            "`design_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、"
             "自律判断要点と `decisions/<主題>.html` への更新差分（確定仕様・UI・実画面 URL・微調整点）を `worker_done` に含めて返す（仮前提崩壊とハードゲートは停止）。"
         )
     elif role == "designer":
         role_hint = (
-            "Step 1（Lo-Fi）で待機せず最も素直な 1 案の選定理由を `design.md` に記録し、"
-            "同じセッション内で Step 2（Hi-Fi）・ブラウザー目視確認・自己点検まで完了して報告する。"
+            "`design_confirm` で待機せず最も素直な全体構成 1 案の選定理由を `design.md` に記録し、"
+            "ブラウザー目視確認・自己点検まで完了して報告する。"
         )
     else:
         role_hint = (

@@ -49,7 +49,7 @@ blueprint:
         （単独調査および discuss / issue / external_message 前段は concierge が --task なしで起動し、
         開発タスク内の design / architecture / implement 前段は task-lead が --task <id> 付きで起動する。
         spec には合意した調査計画（目的・対象・判断軸・出力）・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。
-        返ってきた research.md の一次ソース数・最低基準・未確認ギャップを確認し、不足があれば差し戻す）
+        返ってきた research.md が問いに直接答える一次事実と未確認ギャップを押さえているか確認し、不足があれば差し戻す）
       outputs: active/<タスクまたは主題>/research.md（複数観点時は research-<観点>.md 可）
       gates:
         scope_confirm:
@@ -140,7 +140,7 @@ blueprint:
         task-lead は担当タスク限定の factory-git（start / finish / push / rebase / pr create|edit / sandbox）を直接実行しつつ、
         配下ヘルパーで research / design / architecture / implement / review / bugfix を進めて PR 作成・実画面準備までを完結させる。
         上流更新で既存タスク・PR が競合したときは新ブランチ・新 PR を切り直さず、既存 worktree の `worker` に標準のローカル Git（`git fetch`・`git rebase` / `git merge`・競合解消・コミット）を委譲し、`finish` で検証ゲートを通して既存 PR を `push`（rebase 時は `--force-with-lease`）でその場更新する。
-        途中の人間ゲート（lofi_confirm / hifi_confirm / 本物の設計分岐）だけ orca orchestration ask（--wait なし・先行進行なし）で窓口へ上げ、
+        途中の人間ゲート（design_confirm / 本物の設計分岐）だけ orca orchestration ask（--wait なし・先行進行なし）で窓口へ上げ、
         delivery_confirm 到達時は ask 待機せず worker_done の 1 通で完了して窓口へ渡す。承認後のマージ・close は窓口が直接実行する）
       outputs: PR URL・実画面確認可能状態・成果物サマリ
       to:
@@ -179,18 +179,14 @@ blueprint:
       invoke: >-
         task-lead が `factory-git start [--repo <repo-path>] --task <id> --title "<title>" --mode orca` で worktree を作成し、
         factory-git launch [--repo <repo-path>] --role designer --task <id> --spec-file <path>
-        （ゴール・対象スコープ・後続 Issue へ残す領域・制約・一次資料パスを渡す。既存画面への追加はページ配置・整合・空/読込の流儀を先に決める）
+        （ゴール・対象スコープ（全体構成か単体部品か）・後続 Issue へ残す領域・制約・一次資料パスを渡す。全体構成の合意に集中し、コンポーネント細部は実装＋実画面へ委ねる）
       outputs: <worktree>/.factory/design/{design.html, design.md}
       gates:
-        lofi_confirm:
+        design_confirm:
           kind: soft
           when: 軽微な UI 調整以外
-          prompt: Step 1 の Lo-Fi design.html をブラウザで開いて構造合意を得る
-          auto: ゴールと一次調査結果に照らして最も素直な 1 案を自律選択し、選定理由を design.md に記録してそのまま Step 2（Hi-Fi）へ進む
-        hifi_confirm:
-          kind: soft
-          prompt: Step 2 の Hi-Fi design.html と design.md をブラウザで開いて承認を得てから close-session で閉じる
-          auto: ブラウザ目視確認と自己点検を通したらそのまま確定して implement へ進み、確定した UI 状態・選定要点を worker_done 経由で decisions/<主題>.html（版上げ）と decisions/<主題>.md へ引き継ぐ
+          prompt: 全体構成（マクロ）1 案の design.html と design.md をブラウザで開いて構成合意を得てから close-session で閉じる（コンポーネント細部の見た目・UI Stack は実装後の実画面で確認・調整する）
+          auto: ゴールと一次調査結果に照らして最も素直な全体構成 1 案を自律確定し、選定理由を design.md に記録してブラウザー目視確認後にそのまま implement へ進み、確定要点を worker_done 経由で decisions/<主題>.html（版上げ）と decisions/<主題>.md へ引き継ぐ
       to:
         - stage: implement
           when: 実装へ進む通常タスク（同じ worktree を引き継ぐ）

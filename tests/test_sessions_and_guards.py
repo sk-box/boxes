@@ -602,14 +602,14 @@ class AutonomyModeAndGuardParityTests(_IsolatedFactoryRepoTestCase):
 
         lead_ctx = declare_role(self.repo, "urt", "auto-lead")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("autonomy: auto", lead_ctx)
-        self.assertIn("`lofi_confirm`・`hifi_confirm`", lead_ctx)
+        self.assertIn("`design_confirm`", lead_ctx)
 
         with clean_factory_env():
             t = tasks.start_task(self.repo, task_id="T-AUT", title="Auto Design")
         wt = Path(t["worktreePath"])
         designer_ctx = declare_role(wt, "urd", "auto-designer")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("autonomy: auto", designer_ctx)
-        self.assertIn("Step 1（Lo-Fi）で待機せず", designer_ctx)
+        self.assertIn("`design_confirm` で待機せず", designer_ctx)
         self.assertIn("課金・従量課金 API", designer_ctx)
 
         worker_ctx = declare_role(wt, "urw", "auto-worker")["hookSpecificOutput"]["additionalContext"]

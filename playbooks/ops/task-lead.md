@@ -10,13 +10,13 @@
 - `worktree` 作成完了、実装完了、レビュー Go、`bugfix` 周回、`finish`/PR 作成といったタスク内部の工程バトンは `concierge` へ報告せず、自分で次工程のヘルパーを起動して進める。
 - 現場の技術小質問（未追跡ファイルの lint/formatter 扱い、テスト実行コマンドの選び方など、仕様や方針の分岐を伴わないもの）はその場で `orca orchestration reply` で即答し、`concierge` を起こさない。
 - `concierge` へ上げるのは次の場面に絞る。
-  1. `blueprint.yaml` の人間判断ゲート（`lofi_confirm`、`hifi_confirm`、本物の設計分岐、`delivery_confirm`）
+  1. `blueprint.yaml` の人間判断ゲート（`design_confirm`、本物の設計分岐、`delivery_confirm`）
   2. 完了条件や「やらないこと」に食い違いがあり、仕様判断が必要なとき
   3. 3 回失敗や権限不足など、配下で自力回復できない異常が起きたとき
 
 ### 一次根拠を落とさずに 4 要素で配下へ委譲する（伝言ゲームの防止）
 - 配下ヘルパーへ渡す spec には、目的と完了条件、対象範囲と対象外（Non-Goals）、一次資料のパス（元 Issue URL・`decisions/`・`active/<task>/research.md`・`.factory/design/`・`active/<task>/report.md`）、出力先と返却してほしい要点の 4 要素を揃える。
-- 新規設計・UI 変更・外部仕様・過去経緯・既存コードや実画面の確認が要るタスクでは、先に配下で `researcher`（`--task <id>`）を起動して `active/<task>/research.md` を作らせてから `designer` / `architect` / `worker` へ渡す（既存規約内で閉じた局所変更や文言修正はスキップ）。元 Issue 自体が曖昧で調査の問いが立たないときだけ `concierge` へ確認を上げ、対象が一意なら確認せず進める。`researcher` への spec には問い・確認対象・調査パターン・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` の一次ソース数や未確認ギャップが基準に満たなければ差し戻す。
+- 新規設計・UI 変更・外部仕様・過去経緯・既存コードや実画面の確認が要るタスクでは、先に配下で `researcher`（`--task <id>`）を起動して `active/<task>/research.md` を作らせてから `designer` / `architect` / `worker` へ渡す（既存規約内で閉じた局所変更や文言修正はスキップ）。元 Issue 自体が曖昧で調査の問いが立たないときだけ `concierge` へ確認を上げ、対象が一意なら確認せず進める。`researcher` への spec には問い・確認対象・期待する粒度・出力先だけを書き、結論の仮説や相手主張の要約を混ぜない。返ってきた `research.md` が問いに答える事実と未確認ギャップを欠いていれば差し戻す。
 - 元 Issue の完了条件・制約・エッジケースは `task-lead` が勝手に要約し直したり削ったりせず、一次資料の原文またはパスをそのまま引き継ぐ。
 - 独立 `reviewer` には元仕様・確定デザイン・技術設計・実差分だけを渡し、`worker` の完了報告や前回周回の `review.md` 全文を持ち込まない（文脈汚染の防止）。ただし、sandbox を使わずに前回 `reviewer` が挙げた P0/P1 指摘が直ったかを 1 周目でピンポイント再確認するときや、方針そのままの局所修正を `worker` へ渡すときは `factory-git followup` で同一セッションを継続する（`blueprint.yaml` の `review` / `bugfix` に準拠）。
 
@@ -32,11 +32,11 @@
 - 上流更新で既存 PR やタスクブランチが競合したとき（または `factory-git rebase` が競合で自動 `--abort` されたとき）は、新ブランチ・新 PR を切り直さず既存 worktree のまま `worker`（既存セッションへの `followup` または新規 `launch`）へ競合解消を委譲する。`worker` は隔離 worktree のタスクブランチ上で標準のローカル Git（`git fetch`・`git rebase` / `git merge`・解消・`git add`・`git rebase --continue` / `git commit`）を使って解消できる。解消後は `factory-git finish --task <id>`（コミット済みでも `HEAD` に対して `checks` / `preMergeChecks` を検証）→（非自明な解消時は独立 `reviewer`）→ `factory-git push --task <id>`（rebase 時は `--force-with-lease`）で既存 PR をその場更新する。
 
 ### 人間ゲートでの一時停止と完了報告（1 ゲート 1 通）
-- 途中ゲート（`lofi_confirm`・`hifi_confirm`・本物の設計分岐）：確認可能な状態（デザイン HTML をブラウザで開く等）を整えたら、`orca orchestration ask`（`--wait` なし）を 1 通だけ送り、そのままターンを終えて `concierge` の `reply` を待つ。回答前に推奨案で勝手に先行進行したり、追加の `--type status` を送って二重通知にしたりしない。
+- 途中ゲート（`design_confirm`・本物の設計分岐）：確認可能な状態（デザイン HTML をブラウザで開く等）を整えたら、`orca orchestration ask`（`--wait` なし）を 1 通だけ送り、そのままターンを終えて `concierge` の `reply` を待つ。回答前に推奨案で勝手に先行進行したり、追加の `--type status` を送って二重通知にしたりしない。
 - 最終ゲート（`delivery_confirm` ＝ PR 作成＋画面変更タスクの確認用レビューパッケージ準備完了）：画面変更を伴うタスクでは、先に `task-lead` が「実装したこと」の章立て（通し番号 `1.` `2.`…・見出し・仕様箇条書き・各章で人間へ見せたい確認観点）を確定し、その章立てをそのまま渡して `{{FACTORY_ROOT}}/playbooks/dev/ui-review-pack.md` に沿った確認用レビューパッケージ（`/tmp/factory/<リポ名>/<task>-review/index.html`：要点 8 点以内・各項目に `checkPoint`・実画面 Preview URL）を作成して Orca ブラウザで開く（撮影や動画録画が要るときは配下で `--role researcher --playbook dev/ui-review-pack --task <id>` を起動してよい）。長時間待機による `Worker stopped / lost` を防ぐため、`ask` で生きたまま待たずにここでタスクを完了させる。開いたままにした `designer` 等があれば `factory-git close-session --dispatch <dispatchId>` で閉じ、HTML の `sections` と完全一致する章番号・見出し・仕様（1 行 1 事実）・確認結果と注意点（レビュー結果・検証範囲・P2 等）・確認先（PR URL・レビューパッケージパス・実画面 Preview URL・`review.md` / `report.md`）を階層で分けて `orca orchestration send --type worker_done --outcome succeeded` の 1 通だけで `concierge` へ返す（承認後のマージ・`close` は `concierge` が直接実行し、修正指示があれば `concierge` から `followup` / `send` で再開される）。
 - `concierge` へ送る `ask` や最終 `worker_done` には配下ログをそのまま貼らず、`conventions/reply.md` の情報ピラミッドに沿って結論・実装項目の見出しと仕様・確認結果と注意点・確認先パスへ整理して返す。
 - 途中ゲートで `concierge` から承認や方針変更（`reply` または `send`）が戻ったら、そのまま次工程へ進める。
-- `factory.json` が `autonomy: "auto"` のリポでは `blueprint.yaml` の `autonomy` 定義に従い、`lofi_confirm`・`hifi_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、自律判断した要点と `decisions/<主題>.html` へ反映すべき差分（確定仕様・UI 変更・実画面 URL・微調整点）を `worker_done` へ含めて `concierge` へ渡す（仮前提が崩れる方針転換・ハードゲート・サーキットブレーカー到達時は必ず停止）。
+- `factory.json` が `autonomy: "auto"` のリポでは `blueprint.yaml` の `autonomy` 定義に従い、`design_confirm`・軽微な設計分岐で `ask` を上げず配下で通し切り、自律判断した要点と `decisions/<主題>.html` へ反映すべき差分（確定仕様・UI 変更・実画面 URL・微調整点）を `worker_done` へ含めて `concierge` へ渡す（仮前提が崩れる方針転換・ハードゲート・サーキットブレーカー到達時は必ず停止）。
 
 ## 主なコマンド
 
