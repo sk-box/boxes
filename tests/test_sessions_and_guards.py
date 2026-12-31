@@ -96,15 +96,18 @@ class SessionDeclarationTests(_IsolatedFactoryRepoTestCase):
         spec_prompt = "You are a dispatched worker.\n=== TASK ===\nurs\n主題：ナレッジの定義"
         planner_ctx = declare_role(self.repo, spec_prompt, "tab-planner")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("プランナー（planner）", planner_ctx)
-        self.assertIn("# 伝え方（全役割共通）", planner_ctx)
+        self.assertIn("# 伝え方", planner_ctx)
+        self.assertIn("## 4 つの基本原則", planner_ctx)
 
         designer_ctx = declare_role(wt, "urd", "tab-designer")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("# デザイナー（designer）", designer_ctx)
-        self.assertIn("# 伝え方（全役割共通）", designer_ctx)
+        self.assertIn("## 事実規律と出力の制約", designer_ctx)
+        self.assertNotIn("## アクション別の最小記法", designer_ctx)
 
         researcher_ctx = declare_role(self.repo, "uri", "tab-researcher")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("# リサーチャー（researcher）", researcher_ctx)
-        self.assertIn("# 伝え方（全役割共通）", researcher_ctx)
+        self.assertIn("## 事実規律と出力の制約", researcher_ctx)
+        self.assertNotIn("## アクション別の最小記法", researcher_ctx)
 
     def test_mid_sentence_token_does_not_declare_role_and_antigravity_parses_user_request_transcript(self) -> None:
         self.assertEqual(declare_role(self.repo, "please check the urc value in ours", "tab-plain"), {})
@@ -267,7 +270,7 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
         lead_ctx = declare_role(self.repo, "urt", "lead-1")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("# タスクリード（task-lead）", lead_ctx)
         self.assertIn("## 工程ブループリント（`blueprint.yaml`）", lead_ctx)
-        self.assertIn("# 伝え方（全役割共通）", lead_ctx)
+        self.assertIn("# 伝え方", lead_ctx)
 
         # Retired `urg` token is no longer recognized as a factory role
         self.assertIsNone(sessions.parse_role_token("urg"))
@@ -295,8 +298,8 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
         guide = res["injectSteps"][0]["systemMessage"]["systemMessage"]
 
         self.assertIn("TEAM GUIDE", guide)
-        self.assertLess(guide.index("# 窓口（concierge）"), guide.index("# 伝え方（全役割共通）"))
-        self.assertLess(guide.index("# 伝え方（全役割共通）"), guide.index("TEAM GUIDE"))
+        self.assertLess(guide.index("# 窓口（concierge）"), guide.index("# 伝え方"))
+        self.assertLess(guide.index("# 伝え方"), guide.index("TEAM GUIDE"))
         self.assertIn(os.path.realpath(self.repo / "notes" / "work"), guide)
         self.assertIn(f"/tmp/factory/{self.repo.name}", guide)
 
@@ -321,6 +324,85 @@ class ConciergeTakeoverAndBlueprintTests(_IsolatedFactoryRepoTestCase):
         for target_stage in re.findall(r"(?:^      to:\s*|^        - stage:\s*)([a-z_]+)\s*$", bp_text, re.M):
             with self.subTest(transition=target_stage):
                 self.assertIn(target_stage, stage_names | {"end"})
+
+        stages_part = bp_text.split("\n  stages:\n", 1)[1]
+        actual_stages = set(re.findall(r"^    ([a-z_]+):\s*$", stages_part, re.M))
+        concierge_classified = (
+            sessions.CONCIERGE_FULL_STAGES | sessions.CONCIERGE_GATE_ONLY_STAGES | sessions.CONCIERGE_OMITTED_STAGES
+        )
+        self.assertEqual(actual_stages, concierge_classified)
+        self.assertEqual(actual_stages, sessions.TASK_LEAD_STAGES | sessions.TASK_LEAD_OMITTED_STAGES)
+        self.assertFalse(sessions.TASK_LEAD_STAGES & sessions.TASK_LEAD_OMITTED_STAGES)
+
+    def test_reply_guide_is_full_only_for_human_and_lead_roles_and_minimal_for_internal_roles(self) -> None:
+        cfg = {"autonomy": "standard", "protectedBranches": ["main"]}
+        for role in ("concierge", "planner", "task-lead"):
+            with self.subTest(full_reply_role=role):
+                guide = sessions.build_role_guide(self.repo, role, cfg=cfg)
+                self.assertIn("## 4 つの基本原則", guide)
+                self.assertIn("## アクション別の最小記法", guide)
+                self.assertIn("`delivery_confirm`", guide)
+                self.assertIn("## 事実規律と出力の制約", guide)
+
+        for role in ("worker", "reviewer", "researcher", "architect", "designer"):
+            with self.subTest(minimal_reply_role=role):
+                guide = sessions.build_role_guide(self.repo, role, cfg=cfg)
+                self.assertIn("## 事実規律と出力の制約", guide)
+                self.assertIn("すべての Markdown で太字", guide)
+                self.assertIn("`chat-scratch`", guide)
+                self.assertNotIn("## 4 つの基本原則", guide)
+                self.assertNotIn("## アクション別の最小記法", guide)
+                self.assertNotIn("承認対象:", guide)
+                self.assertLess(len(guide), 3500)
+
+    def test_blueprint_injection_filters_stages_and_autonomy_mode_by_role(self) -> None:
+        std_concierge = sessions.render_blueprint_for_role("concierge", "standard")
+        std_lead = sessions.render_blueprint_for_role("task-lead", "standard")
+        auto_concierge = sessions.render_blueprint_for_role("concierge", "auto")
+        auto_lead = sessions.render_blueprint_for_role("task-lead", "auto")
+
+        # Standard mode never injects `auto` mode prose or `auto:` gate overrides
+        for label, yml in (("concierge/standard", std_concierge), ("task-lead/standard", std_lead)):
+            with self.subTest(standard_no_auto=label):
+                self.assertIn("standard:", yml)
+                self.assertNotIn("Draft v0", yml)
+                self.assertNotRegex(yml, r"(?m)^          auto:")
+                self.assertNotRegex(yml, r"(?m)^      auto:")
+
+        # Concierge sees start + concierge stages + gate-only design/finish, without task-lead internal stages
+        self.assertIn("  start:", std_concierge)
+        for stage in ("research", "discuss", "breakdown", "issue", "issue_apply", "deliver", "close", "external_review", "external_message"):
+            self.assertRegex(std_concierge, rf"(?m)^    {stage}:$")
+        for omitted in ("implement", "review", "bugfix"):
+            self.assertNotRegex(std_concierge, rf"(?m)^    {omitted}:$")
+        self.assertIn("design_confirm:", std_concierge)
+        self.assertIn("delivery_confirm:", std_concierge)
+        self.assertNotIn("factory-git start", std_concierge)
+        self.assertNotIn("factory-git finish", std_concierge)
+
+        # Task-lead sees only delivery-internal stages, without start or concierge-only stages
+        self.assertNotIn("  start:", std_lead)
+        for stage in ("deliver", "research", "architecture", "design", "implement", "review", "bugfix", "finish"):
+            self.assertRegex(std_lead, rf"(?m)^    {stage}:$")
+        for omitted in ("discuss", "breakdown", "issue", "issue_apply", "close", "external_review", "external_message"):
+            self.assertNotRegex(std_lead, rf"(?m)^    {omitted}:$")
+
+        # Auto mode injects active auto rules and gate overrides while omitting standard-only mode text
+        self.assertIn("Draft v0", auto_concierge)
+        self.assertIn("hard_gates:", auto_concierge)
+        self.assertRegex(auto_concierge, r"(?m)^          auto:")
+        self.assertNotRegex(auto_concierge, r"(?m)^      standard:")
+        self.assertIn("Draft v0", auto_lead)
+        self.assertRegex(auto_lead, r"(?m)^          auto:")
+        self.assertNotRegex(auto_lead, r"(?m)^      standard:")
+
+        # Ops playbooks no longer inject auto-only walls in standard mode
+        concierge_guide_std = sessions.build_role_guide(self.repo, "concierge", cfg={"autonomy": "standard"})
+        self.assertNotIn("Draft v0", concierge_guide_std)
+        self.assertLess(len(concierge_guide_std), 20000)
+        lead_guide_std = sessions.build_role_guide(self.repo, "task-lead", cfg={"autonomy": "standard"})
+        self.assertNotIn("Draft v0", lead_guide_std)
+        self.assertLess(len(lead_guide_std), 16000)
 
 
 class StopGateTests(_IsolatedFactoryRepoTestCase):

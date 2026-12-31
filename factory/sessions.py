@@ -356,9 +356,193 @@ def _format_autonomy_guide(role: str, cfg: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+REPLY_FULL_ROLES: frozenset[str] = frozenset({"concierge", "planner", "task-lead"})
+REPLY_COMMON_SECTION_HEADING = "## 事実規律と出力の制約"
+
+CONCIERGE_FULL_STAGES: frozenset[str] = frozenset(
+    {
+        "research",
+        "discuss",
+        "breakdown",
+        "issue",
+        "issue_apply",
+        "deliver",
+        "architecture",
+        "close",
+        "external_review",
+        "external_message",
+    }
+)
+CONCIERGE_GATE_ONLY_STAGES: frozenset[str] = frozenset({"design", "finish"})
+CONCIERGE_OMITTED_STAGES: frozenset[str] = frozenset({"implement", "review", "bugfix"})
+
+TASK_LEAD_STAGES: frozenset[str] = frozenset(
+    {"deliver", "research", "architecture", "design", "implement", "review", "bugfix", "finish"}
+)
+TASK_LEAD_OMITTED_STAGES: frozenset[str] = frozenset(
+    {"discuss", "breakdown", "issue", "issue_apply", "close", "external_review", "external_message"}
+)
+
+
+def _split_yaml_mapping_blocks(lines: list[str], indent: int) -> list[tuple[str, list[str]]]:
+    """Split contiguous YAML lines into `(key, block_lines)` for keys at exact `indent` spaces."""
+    blocks: list[tuple[str, list[str]]] = []
+    cur_key: Optional[str] = None
+    cur_lines: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#"):
+            cur_indent = len(raw) - len(raw.lstrip(" "))
+            if cur_indent == indent and not stripped.startswith("- ") and ":" in stripped:
+                key = stripped.split(":", 1)[0].strip()
+                if cur_key is not None:
+                    blocks.append((cur_key, cur_lines))
+                cur_key = key
+                cur_lines = [raw]
+                continue
+        if cur_key is not None:
+            cur_lines.append(raw)
+    if cur_key is not None:
+        blocks.append((cur_key, cur_lines))
+    return blocks
+
+
+def _filter_gate_blocks(gates_lines: list[str], autonomy: str) -> list[str]:
+    """Keep gate entries from a `gates:` block, stripping `auto:` keys when in `standard` mode."""
+    if autonomy == "auto":
+        return gates_lines
+    out = [gates_lines[0]]
+    for _gname, glines in _split_yaml_mapping_blocks(gates_lines[1:], indent=8):
+        out.append(glines[0])
+        for prop_key, plines in _split_yaml_mapping_blocks(glines[1:], indent=10):
+            if prop_key == "auto":
+                continue
+            out.extend(plines)
+    return out
+
+
+def _filter_stage_block(stage_name: str, stage_lines: list[str], role: str, autonomy: str) -> list[str]:
+    """Filter a single `stages.<name>` block for `(role, autonomy)`."""
+    if role == "task-lead":
+        if stage_name in TASK_LEAD_OMITTED_STAGES:
+            return []
+        keep_keys: Optional[frozenset[str]] = None
+    elif role == "concierge":
+        if stage_name in CONCIERGE_OMITTED_STAGES:
+            return []
+        if stage_name in CONCIERGE_GATE_ONLY_STAGES:
+            keep_keys = frozenset({"role", "outputs", "gates"})
+        else:
+            keep_keys = None
+    else:
+        keep_keys = None
+
+    out = [stage_lines[0]]
+    for prop_key, plines in _split_yaml_mapping_blocks(stage_lines[1:], indent=6):
+        if keep_keys is not None and prop_key not in keep_keys:
+            continue
+        if prop_key == "gates":
+            out.extend(_filter_gate_blocks(plines, autonomy))
+        else:
+            out.extend(plines)
+    return out
+
+
+def _filter_autonomy_block(autonomy_lines: list[str], autonomy: str) -> list[str]:
+    """Keep only the active autonomy mode (and `hard_gates` in `auto` mode)."""
+    out = [autonomy_lines[0]]
+    for prop_key, plines in _split_yaml_mapping_blocks(autonomy_lines[1:], indent=4):
+        if prop_key == "default":
+            if autonomy == "standard":
+                out.extend(plines)
+        elif prop_key == "modes":
+            out.append(plines[0])
+            for mode_key, mlines in _split_yaml_mapping_blocks(plines[1:], indent=6):
+                if mode_key == autonomy:
+                    out.extend(mlines)
+        elif prop_key == "hard_gates":
+            if autonomy == "auto":
+                out.extend(plines)
+        else:
+            out.extend(plines)
+    return out
+
+
+def render_blueprint_for_role(role: str, autonomy: str = "standard") -> str:
+    """Return a role- and autonomy-scoped valid YAML slice of `blueprint.yaml` (SSOT)."""
+    bp = layout.ENGINE_ROOT / "blueprint.yaml"
+    if not bp.is_file():
+        return ""
+    try:
+        raw_lines = bp.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+
+    out: list[str] = []
+    bp_start = -1
+    for idx, line in enumerate(raw_lines):
+        if line.strip() == "blueprint:":
+            out.append(line)
+            bp_start = idx + 1
+            break
+        out.append(line)
+    if bp_start < 0:
+        return "\n".join(raw_lines).strip()
+
+    for sec_key, sec_lines in _split_yaml_mapping_blocks(raw_lines[bp_start:], indent=2):
+        if sec_key == "autonomy":
+            out.extend(_filter_autonomy_block(sec_lines, autonomy))
+        elif sec_key == "start":
+            if role == "concierge":
+                out.extend(sec_lines)
+        elif sec_key == "stages":
+            out.append(sec_lines[0])
+            for stage_name, stage_lines in _split_yaml_mapping_blocks(sec_lines[1:], indent=4):
+                filtered = _filter_stage_block(stage_name, stage_lines, role, autonomy)
+                if filtered:
+                    out.extend(filtered)
+        else:
+            out.extend(sec_lines)
+
+    # Collapse consecutive blank lines for clean output
+    cleaned: list[str] = []
+    for line in out:
+        if not line.strip() and cleaned and not cleaned[-1].strip():
+            continue
+        cleaned.append(line.rstrip())
+    return "\n".join(cleaned).strip()
+
+
+def _extract_reply_guide_for_role(role: str) -> str:
+    """Return full `conventions/reply.md` for human/orchestration roles, or only common constraints for internal roles."""
+    reply = layout.ENGINE_ROOT / "conventions" / "reply.md"
+    if not reply.is_file():
+        return ""
+    try:
+        full_txt = layout.render_engine_text(reply.read_text(encoding="utf-8")).strip()
+    except OSError:
+        return ""
+    if not full_txt:
+        return ""
+    if role in REPLY_FULL_ROLES:
+        return full_txt
+
+    idx = full_txt.find(REPLY_COMMON_SECTION_HEADING)
+    if idx < 0:
+        return full_txt
+    section = full_txt[idx:].strip()
+    # Stop before any subsequent `## ` heading if one is ever added later
+    rest = section[len(REPLY_COMMON_SECTION_HEADING) :]
+    m_next = re.search(r"\n##\s+", rest)
+    if m_next:
+        section = section[: len(REPLY_COMMON_SECTION_HEADING) + m_next.start()].strip()
+    return section
+
+
 def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] = None) -> str:
-    """Compose shared role guide + reply principles + repo-specific rules + folder guidance."""
+    """Compose shared role guide + scoped blueprint + role-appropriate reply rules + repo rules + folder guidance."""
     effective_cfg = cfg if cfg is not None else layout.load_config(main_repo)
+    autonomy = layout.autonomy_mode(effective_cfg)
     parts: list[str] = []
     shared_guide = layout.ENGINE_ROOT / "roles" / f"{role}.md"
     if shared_guide.is_file():
@@ -388,23 +572,13 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
                 pass
 
     if parts and role in ("concierge", "task-lead"):
-        bp = layout.ENGINE_ROOT / "blueprint.yaml"
-        if bp.is_file():
-            try:
-                txt = bp.read_text(encoding="utf-8").strip()
-                if txt:
-                    parts.append("## 工程ブループリント（`blueprint.yaml`）\n\n```yaml\n" + txt + "\n```")
-            except OSError:
-                pass
+        bp_txt = render_blueprint_for_role(role, autonomy)
+        if bp_txt:
+            parts.append("## 工程ブループリント（`blueprint.yaml`）\n\n```yaml\n" + bp_txt + "\n```")
 
-    reply = layout.ENGINE_ROOT / "conventions" / "reply.md"
-    if parts and reply.is_file():
-        try:
-            txt = layout.render_engine_text(reply.read_text(encoding="utf-8")).strip()
-            if txt:
-                parts.append(txt)
-        except OSError:
-            pass
+    reply_txt = _extract_reply_guide_for_role(role)
+    if parts and reply_txt:
+        parts.append(reply_txt)
 
     rule_path = layout.project_rule_path(main_repo)
     if parts and rule_path.is_file():
