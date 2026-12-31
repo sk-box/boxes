@@ -242,7 +242,11 @@ def _handle_prompt_event(event: Event, ctx: HookContext) -> Inject:
             )
             if res.get("changed"):
                 messages.append(f"このセッションの役割は `{new_role}` として登録された。")
-                guide = sessions.build_role_guide(ctx.main_repo, new_role, ctx.cfg)
+                worker_checks = ctx.checks
+                if new_role == "worker":
+                    wtask = tasks.find_by_worktree(ctx.main_repo, ctx.worktree_root)
+                    worker_checks = tuple((wtask or {}).get("checks") or ctx.cfg.get("checks") or ())
+                guide = sessions.build_role_guide(ctx.main_repo, new_role, ctx.cfg, checks=worker_checks)
                 if guide:
                     messages.append(guide)
                 if new_role == "concierge":
@@ -298,7 +302,7 @@ def dispatch(raw: dict[str, Any], event_override: Optional[str] = None) -> dict[
         return agents.render_passthrough(event)
 
     if event.kind == "SessionStart":
-        guide = sessions.build_role_guide(ctx.main_repo, ctx.role, ctx.cfg) if ctx.role else ""
+        guide = sessions.build_role_guide(ctx.main_repo, ctx.role, ctx.cfg, checks=ctx.checks) if ctx.role else ""
         return agents.render_response(event, Inject((guide,) if guide else ()))
     if event.kind == "PreToolUse":
         return agents.render_response(event, policy.decide_pre_tool_use(event, ctx.policy_ctx))

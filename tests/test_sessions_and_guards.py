@@ -624,7 +624,9 @@ class RoleGuideTemplateExpansionTests(_IsolatedFactoryRepoTestCase):
             guide = sessions.build_role_guide(self.repo, role)
             self.assertTrue(guide, f"missing role guide for {role}")
             self.assertNotIn(layout.FACTORY_ROOT_TOKEN, guide)
-            self.assertIn(engine_root, guide)
+            raw_role = (layout.ENGINE_ROOT / "roles" / f"{role}.md").read_text(encoding="utf-8")
+            if layout.FACTORY_ROOT_TOKEN in raw_role or role == "concierge":
+                self.assertIn(engine_root, guide)
 
         concierge_guide = sessions.build_role_guide(self.repo, "concierge")
         self.assertIn(f"{engine_root}/bin/factory-git", concierge_guide)
@@ -768,6 +770,36 @@ class AutonomyModeAndGuardParityTests(_IsolatedFactoryRepoTestCase):
         with self.assertRaises(SystemExit) as protected_merge:
             tasks.close_task(self.repo, task_id="T-SAFE", outcome="merged-local", into="main")
         self.assertIn("protected branch", str(protected_merge.exception))
+
+    def test_worker_role_guide_injects_effective_checks_and_omits_unconditional_small_cls(self) -> None:
+        # 1. Empty checks -> worker told explicitly not to search for factory.json or report empty checks
+        tasks.update_config(self.repo, clear_checks=True)
+        with clean_factory_env():
+            t_empty = tasks.start_task(self.repo, task_id="T-CHK0", title="Empty Checks")
+        wt_empty = Path(t_empty["worktreePath"])
+        ctx_empty = declare_role(wt_empty, "urw", "w-empty")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("登録済みの自動チェック：なし", ctx_empty)
+        self.assertNotIn("small-cls.md", ctx_empty)
+
+        # 2. Repo-level factory.json checks -> injected directly into worker role guide
+        tasks.update_config(self.repo, add_checks=["python3 -m unittest -q"])
+        with clean_factory_env():
+            t_repo = tasks.start_task(self.repo, task_id="T-CHK1", title="Repo Checks")
+        wt_repo = Path(t_repo["worktreePath"])
+        ctx_repo = declare_role(wt_repo, "urw", "w-repo")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("登録済みの自動チェック：`python3 -m unittest -q`", ctx_repo)
+
+        # 3. Task-specific checks override -> injected directly into worker role guide
+        with clean_factory_env():
+            t_custom = tasks.start_task(self.repo, task_id="T-CHK2", title="Task Checks", checks=["pytest -q tests/fast.py"])
+        wt_custom = Path(t_custom["worktreePath"])
+        ctx_custom = declare_role(wt_custom, "urw", "w-custom")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("登録済みの自動チェック：`pytest -q tests/fast.py`", ctx_custom)
+
+        # 4. blueprint.yaml implement stage documents optional playbook omission for localized changes
+        bp_text = (ROOT / "blueprint.yaml").read_text(encoding="utf-8")
+        self.assertIn("[--playbook dev/frontend|dev/backend|dev/bugfix]", bp_text)
+        self.assertIn("--playbook を省略して最小 spec のみで起動してよい", bp_text)
 
 
 if __name__ == "__main__":

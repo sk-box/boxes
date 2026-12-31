@@ -544,7 +544,7 @@ def start_task(
     # Display-only launch hint (not persisted in tasks.json)
     return {
         **rec,
-        "launchHint": f'{layout.GIT_BIN} launch --repo "{repo}" --role worker --playbook dev/frontend|dev/backend|dev/bugfix --task {task_id} --spec-file <spec-file>',
+        "launchHint": f'{layout.GIT_BIN} launch --repo "{repo}" --role worker [--playbook dev/frontend|dev/backend|dev/bugfix] --task {task_id} --spec-file <spec-file>',
     }
 
 

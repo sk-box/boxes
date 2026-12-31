@@ -539,7 +539,13 @@ def _extract_reply_guide_for_role(role: str) -> str:
     return section
 
 
-def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] = None) -> str:
+def build_role_guide(
+    main_repo: Path,
+    role: str,
+    cfg: Optional[dict[str, Any]] = None,
+    *,
+    checks: Optional[tuple[str, ...] | list[str]] = None,
+) -> str:
     """Compose shared role guide + scoped blueprint + role-appropriate reply rules + repo rules + folder guidance."""
     effective_cfg = cfg if cfg is not None else layout.load_config(main_repo)
     autonomy = layout.autonomy_mode(effective_cfg)
@@ -594,14 +600,21 @@ def build_role_guide(main_repo: Path, role: str, cfg: Optional[dict[str, Any]] =
 
     wdir = layout.docs_dir(main_repo, effective_cfg)
     tdir = layout.tmp_dir(main_repo) or Path("/tmp/factory")
-    note = (
-        f"リポジトリパス（`--repo` に渡す値。リポ内で実行するときは省略可）：`{main_repo}`\n"
-        f"作業フォルダ：`{wdir}`（{layout.describe_doc_rules()}）\n"
-        f"デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）\n"
-        f"一時置き場：`{tdir}`（起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）\n"
-        f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`・`.factory/{layout.HANDOVER_FILE}`（いずれも `concierge` 専用）以外の書類は置かない。"
-    )
-    parts.append(note)
+    note_lines = [
+        f"リポジトリパス（`--repo` に渡す値。リポ内で実行するときは省略可）：`{main_repo}`",
+        f"作業フォルダ：`{wdir}`（{layout.describe_doc_rules()}）",
+        "デザイン成果物：隔離 worktree の `.factory/design/` に閉じ込める（`design.html`・`design.md` のみ、`designer` 専用、worktree 削除と同時に掃除）",
+        f"一時置き場：`{tdir}`（起動用 spec・試作スクリプト・中間 JSON/HTML はすべてここ）",
+        f"`.factory/` は工場の状態ファイル専用で、上記と `.factory/{layout.REPO_RULES}`・`.factory/{layout.HANDOVER_FILE}`（いずれも `concierge` 専用）以外の書類は置かない。",
+    ]
+    if role == "worker":
+        effective_checks = tuple(checks) if checks is not None else tuple(effective_cfg.get("checks") or ())
+        if effective_checks:
+            joined = " / ".join(f"`{c}`" for c in effective_checks)
+            note_lines.append(f"登録済みの自動チェック：{joined}（完了前に実行する。`factory.json` を探しに行く必要はない）")
+        else:
+            note_lines.append("登録済みの自動チェック：なし（`factory.json` を探しに行く必要も、未設定である旨を完了報告へ書く必要もない）")
+    parts.append("\n".join(note_lines))
     return "\n\n---\n\n".join(parts)
 
 

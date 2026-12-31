@@ -203,10 +203,13 @@ blueprint:
         - dev/bugfix
       invoke: >-
         worktree が未作成なら task-lead が `factory-git start [--repo <repo-path>] --task <id> --title "<title>" --mode orca` で作成し、
-        factory-git launch [--repo <repo-path>] --role worker --playbook dev/frontend|dev/backend|dev/bugfix
-        --task <id> --spec-file <path>
-        （元 Issue の完了条件・Non-Goals・確定デザイン／技術設計（あれば）・対象テスト／checks コマンドを渡し、未確定の仮説や議論ログ・細かい実装手順の押し付けは入れない）
-      outputs: worktree 上の実装・対象自動テスト・factory.json チェック通過
+        タスクの性質に応じて Playbook の有無と種類を選んで起動する。
+        factory-git launch [--repo <repo-path>] --role worker [--playbook dev/frontend|dev/backend|dev/bugfix] --task <id> --spec-file <path>
+        （通常の機能実装は dev/frontend または dev/backend、原因調査を伴う不具合修正は dev/bugfix を渡す。
+        既存契約を変えず変更箇所と仕様が一意に確定した局所変更（文言・定数・1 行修正等）は --playbook を省略して最小 spec のみで起動してよい。
+        複数ファイル横断で分割判断が必要なときだけ references/small-cls.md を spec に明示する。
+        spec には元 Issue の完了条件・Non-Goals・確定デザイン／技術設計（あれば）・対象テストを渡し、未確定の仮説や議論ログ・細かい実装手順の押し付けは入れない）
+      outputs: worktree 上の実装・対象自動テスト・登録済み自動チェック通過
       to:
         - stage: finish
           when: 文言・プロンプトのみの変更
