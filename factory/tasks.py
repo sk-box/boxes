@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import uuid
@@ -29,6 +30,23 @@ SHORT_TASK_ID_RE = re.compile(r"^(?:\d+|[A-Za-z]{1,6}-?\d+)$")
 SANDBOX_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SANDBOX_TRANSFER_EXCLUDED_DIRS = frozenset({".git", ".factory", "node_modules"})
 PR_URL_RE = re.compile(r"https?://\S+/pull/\d+")
+LAND_PR_METHODS = frozenset({"squash", "merge", "rebase"})
+LAND_LOCKFILE_BASENAMES = frozenset(
+    {
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "uv.lock",
+        "poetry.lock",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "go.sum",
+        "composer.lock",
+        "Pipfile.lock",
+    }
+)
 
 
 def _now() -> str:
@@ -545,6 +563,7 @@ def finish_task(
         raise SystemExit(f"Unknown task: {task_id}")
 
     wt_path = Path(task["worktreePath"])
+    _recover_landing_state_if_stale(repo, task_id, task, tasks, holds_repo_lock=False, holds_land_lock=False)
     cur_branch = _run(["git", "branch", "--show-current"], cwd=wt_path, check=False).stdout.strip()
     expected_branch = str(task.get("branch") or "")
     if expected_branch and cur_branch != expected_branch:
@@ -553,8 +572,7 @@ def finish_task(
         )
     _require_no_in_progress_git_op(wt_path, "finish")
 
-    checks = list(checks_override) if checks_override else list(task.get("checks") or cfg.get("checks") or [])
-    pre_merge_checks = [] if checks_override else [c for c in (task.get("preMergeChecks") or cfg.get("preMergeChecks") or []) if c not in checks]
+    checks, pre_merge_checks = _effective_task_checks(task, cfg, checks_override=checks_override)
 
     run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
 
@@ -567,42 +585,64 @@ def finish_task(
     for cmd in checks:
         _run_check(cmd, 120, "Check")
 
-    if pre_merge_checks:
-        with layout.premerge_lock(repo):
-            for cmd in pre_merge_checks:
-                _run_check(cmd, 600, "Pre-merge check")
+    # Serialize preMergeChecks and the final commit/record section with `land` Step C via `premerge_lock`
+    # (same lock order as `land`: premerge_lock -> repo_lock) so unrelated tasks never fail while another task lands,
+    # while a same-task `finish` can never commit onto a detached temporary merge HEAD.
+    with layout.premerge_lock(repo):
+        for cmd in pre_merge_checks:
+            _run_check(cmd, 600, "Pre-merge check")
 
-    _run(["git", "add", "-A"], cwd=wt_path)
-    _run(["git", "reset", "-q", "HEAD", "--", *layout.FINISH_UNSTAGE_PATHS], cwd=wt_path, check=False)
-    has_staged = bool(_run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip())
-    already_committed = False
-    if has_staged:
-        _run(["git", "commit", "-m", message or f"feat({task_id}): {task['title']}"], cwd=wt_path)
-    else:
-        head_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
-        base_sha = str(task.get("baseSha") or "").strip()
-        if not base_sha:
-            base_ref = str(task.get("baseBranch") or cfg.get("defaultBranch") or "")
-            if base_ref:
-                base_sha = _run(["git", "rev-parse", "--verify", "--quiet", base_ref], cwd=wt_path, check=False).stdout.strip()
-        has_task_commits = bool(task.get("commitSha")) or (bool(base_sha) and head_sha != base_sha)
-        if not has_task_commits:
-            raise SystemExit(f"No changes to commit in {wt_path}")
-        already_committed = True
-    sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+        cur_tasks = load_tasks(repo)
+        cur_task = cur_tasks.get(task_id)
+        if not cur_task:
+            raise SystemExit(f"Unknown task: {task_id}")
+        if cur_task.get("status") in CLOSED_STATUSES:
+            raise SystemExit(f"Task `{task_id}` is already `{cur_task.get('status')}`.")
+        if isinstance(cur_task.get("landingRecovery"), dict):
+            raise SystemExit(f"Task `{task_id}` has an interrupted `land` state; re-run after recovery.")
 
-    with layout.repo_lock(repo):
-        fresh_tasks = load_tasks(repo)
-        fresh_task = fresh_tasks.get(task_id, task)
-        fresh_task["status"] = "ready_for_merge"
-        fresh_task["commitSha"] = sha
-        fresh_task["finishedAt"] = _now()
-        fresh_tasks[task_id] = fresh_task
-        save_tasks(repo, fresh_tasks)
-        out: dict[str, Any] = dict(fresh_task)
-        if already_committed:
-            out["alreadyCommitted"] = True
-        return out
+        cur_branch_now = _run(["git", "branch", "--show-current"], cwd=wt_path, check=False).stdout.strip()
+        if expected_branch and cur_branch_now != expected_branch:
+            raise SystemExit(
+                f"Worktree `{wt_path}` is on `{cur_branch_now or '(detached HEAD)'}`, expected branch `{expected_branch}`."
+            )
+        _require_no_in_progress_git_op(wt_path, "finish")
+
+        _run(["git", "add", "-A"], cwd=wt_path)
+        _run(["git", "reset", "-q", "HEAD", "--", *layout.FINISH_UNSTAGE_PATHS], cwd=wt_path, check=False)
+        has_staged = bool(_run(["git", "diff", "--cached", "--name-only"], cwd=wt_path).stdout.strip())
+        already_committed = False
+        if has_staged:
+            _run(["git", "commit", "-m", message or f"feat({task_id}): {task['title']}"], cwd=wt_path)
+        else:
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+            base_sha = str(task.get("baseSha") or "").strip()
+            if not base_sha:
+                base_ref = str(task.get("baseBranch") or cfg.get("defaultBranch") or "")
+                if base_ref:
+                    base_sha = _run(["git", "rev-parse", "--verify", "--quiet", base_ref], cwd=wt_path, check=False).stdout.strip()
+            has_task_commits = bool(task.get("commitSha")) or (bool(base_sha) and head_sha != base_sha)
+            if not has_task_commits:
+                raise SystemExit(f"No changes to commit in {wt_path}")
+            already_committed = True
+        sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+
+        with layout.repo_lock(repo):
+            fresh_tasks = load_tasks(repo)
+            fresh_task = fresh_tasks.get(task_id, task)
+            fresh_task["status"] = "ready_for_merge"
+            fresh_task["commitSha"] = sha
+            fresh_task["verifiedHeadSha"] = sha
+            fresh_task["verifiedFullChecks"] = not bool(checks_override)
+            fresh_task["verifiedChecks"] = checks
+            fresh_task["verifiedPreMergeChecks"] = pre_merge_checks
+            fresh_task["finishedAt"] = _now()
+            fresh_tasks[task_id] = fresh_task
+            save_tasks(repo, fresh_tasks)
+            out: dict[str, Any] = dict(fresh_task)
+            if already_committed:
+                out["alreadyCommitted"] = True
+            return out
 
 
 def _require_active_task_worktree(
@@ -620,6 +660,7 @@ def _require_active_task_worktree(
     if not wt_raw or not Path(wt_raw).is_dir():
         raise SystemExit(f"Worktree directory not found for task `{task_id}`: {wt_raw or '(missing)'}")
     wt_path = Path(wt_raw)
+    _recover_landing_state_if_stale(repo, task_id, task, tasks, holds_repo_lock=True, holds_land_lock=False)
     branch = str(task.get("branch") or "").strip()
     if not branch:
         raise SystemExit(f"Task `{task_id}` has no recorded branch.")
@@ -992,12 +1033,23 @@ def _close_task_locked(
     merge_sha: Optional[str] = None,
     keep_worktree: bool = False,
     force: bool = False,
+    remote: str = "origin",
+    holds_land_lock: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     cfg = layout.load_config(repo)
     tasks = load_tasks(repo)
     task = tasks.get(task_id)
     if not task:
         raise SystemExit(f"Unknown task: {task_id}")
+
+    if not holds_land_lock:
+        with layout.try_land_lock(repo) as acquired:
+            if not acquired:
+                raise SystemExit(
+                    f"Task `{task_id}` cannot be closed while an active `factory-git land` process is running; "
+                    "wait for it to finish."
+                )
+            _recover_landing_state_if_stale(repo, task_id, task, tasks, holds_repo_lock=True, holds_land_lock=True)
 
     target = into or str(cfg.get("defaultBranch") or "main")
     protected = set(cfg.get("protectedBranches") or [])
@@ -1007,7 +1059,7 @@ def _close_task_locked(
     if outcome == "merged-local":
         if task.get("status") != "ready_for_merge":
             raise SystemExit(f"Task `{task_id}` is `{task.get('status')}`; run `factory-git finish` first.")
-        if target in protected:
+        if _is_protected_branch(target, protected, repo):
             raise SystemExit(f"Refusing to merge directly into protected branch `{target}`. Open a PR after explicit approval.")
 
         uncommitted = _uncommitted_files(wt_path)
@@ -1064,7 +1116,7 @@ def _close_task_locked(
     check_base = target
     target_synced = False
     if outcome == "merged-pr":
-        check_base, target_synced = _sync_merged_pr_base(repo, target)
+        check_base, target_synced = _sync_merged_pr_base(repo, target, remote=remote)
 
     safe_reason, would_lose = _check_branch_loss(repo, branch, check_base, wt_path, outcome)
     if not safe_reason and check_base != target:
@@ -1119,6 +1171,875 @@ def _close_task_locked(
         **({"previewCleanup": preview_cleanup} if preview_cleanup is not None else {}),
         **({"targetSynced": target_synced} if outcome == "merged-pr" else {}),
         **({"discarded": would_lose} if would_lose else {}),
+    }
+
+
+def _is_port_listening_dual_stack(port: int, timeout: float = 0.2) -> bool:
+    """True when any local process is listening on `port` over IPv4 (`127.0.0.1`) or IPv6 (`::1`)."""
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                if sock.connect_ex((host, port)) == 0:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _find_active_preview_ports(task: dict[str, Any]) -> list[int]:
+    prev = task.get("preview")
+    if not isinstance(prev, dict):
+        return []
+    ports_map = prev.get("ports")
+    if not isinstance(ports_map, dict):
+        return []
+    busy: list[int] = []
+    for raw_port in ports_map.values():
+        if isinstance(raw_port, int) and 1 <= raw_port <= 65535 and raw_port not in busy:
+            if _is_port_listening_dual_stack(raw_port):
+                busy.append(raw_port)
+    return busy
+
+
+def _clear_landing_recovery_marker(
+    repo: Path,
+    task_id: str,
+    task: dict[str, Any],
+    tasks: Optional[dict[str, dict[str, Any]]],
+    *,
+    holds_repo_lock: bool,
+) -> None:
+    def _clear(cur_tasks: dict[str, dict[str, Any]]) -> None:
+        cur_task = cur_tasks.get(task_id)
+        if isinstance(cur_task, dict) and "landingRecovery" in cur_task:
+            cur_task.pop("landingRecovery", None)
+            cur_tasks[task_id] = cur_task
+            save_tasks(repo, cur_tasks)
+        task.pop("landingRecovery", None)
+
+    if holds_repo_lock:
+        _clear(tasks if tasks is not None else load_tasks(repo))
+    else:
+        with layout.repo_lock(repo):
+            _clear(load_tasks(repo))
+
+
+def _perform_landing_recovery(
+    repo: Path,
+    task_id: str,
+    task: dict[str, Any],
+    tasks: Optional[dict[str, dict[str, Any]]],
+    *,
+    holds_repo_lock: bool,
+) -> bool:
+    rec = task.get("landingRecovery")
+    if not isinstance(rec, dict):
+        return False
+    wt_raw = str(task.get("worktreePath") or "").strip()
+    if not wt_raw or not Path(wt_raw).is_dir():
+        _clear_landing_recovery_marker(repo, task_id, task, tasks, holds_repo_lock=holds_repo_lock)
+        return True
+
+    wt_path = Path(wt_raw)
+    rec_branch = str(rec.get("branch") or task.get("branch") or "").strip()
+    rec_head = str(rec.get("headSha") or "").strip()
+
+    if _is_merge_in_progress(wt_path):
+        _run(["git", "merge", "--abort"], cwd=wt_path, check=False)
+
+    cur_branch = _run(["git", "branch", "--show-current"], cwd=wt_path, check=False).stdout.strip()
+    if rec_branch and cur_branch != rec_branch:
+        branch_sha = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{rec_branch}"], cwd=wt_path, check=False).stdout.strip()
+        if not branch_sha:
+            raise SystemExit(
+                f"Cannot recover task `{task_id}` from interrupted `land`: branch `{rec_branch}` no longer exists."
+            )
+        if rec_head and branch_sha != rec_head:
+            raise SystemExit(
+                f"Cannot auto-recover task `{task_id}` from interrupted `land`: branch `{rec_branch}` moved "
+                f"(expected `{rec_head[:8]}`, found `{branch_sha[:8]}`). Restore `{wt_path}` manually."
+            )
+        co = _run(["git", "checkout", "--force", rec_branch], cwd=wt_path, check=False)
+        if co.returncode != 0:
+            detail = ((co.stderr or "") + "\n" + (co.stdout or "")).strip()[:600]
+            raise SystemExit(f"Failed to recover worktree `{wt_path}` to `{rec_branch}`:\n{detail}")
+
+    agents.wire_hooks(wt_path)
+    _clear_landing_recovery_marker(repo, task_id, task, tasks, holds_repo_lock=holds_repo_lock)
+    return True
+
+
+def _recover_landing_state_if_stale(
+    repo: Path,
+    task_id: str,
+    task: dict[str, Any],
+    tasks: Optional[dict[str, dict[str, Any]]],
+    *,
+    holds_repo_lock: bool,
+    holds_land_lock: bool,
+) -> bool:
+    """Safely recover a worktree left in detached/merging state by an interrupted `factory-git land`.
+
+    When `holds_land_lock` is False, probes `land.lock` non-blockingly (`LOCK_EX | LOCK_NB`) so an active
+    `factory-git land` process is never disrupted.
+    """
+    if not isinstance(task.get("landingRecovery"), dict):
+        return False
+    if holds_land_lock:
+        return _perform_landing_recovery(repo, task_id, task, tasks, holds_repo_lock=holds_repo_lock)
+    with layout.try_land_lock(repo) as acquired:
+        if not acquired:
+            raise SystemExit(
+                f"Task `{task_id}` is currently being verified by an active `factory-git land` process; "
+                "wait for it to finish before mutating this task."
+            )
+        # Re-read under land_lock in case the active run just completed and cleared the marker.
+        fresh_task = (tasks if holds_repo_lock and tasks is not None else load_tasks(repo)).get(task_id, task)
+        if not isinstance(fresh_task.get("landingRecovery"), dict):
+            task.pop("landingRecovery", None)
+            return False
+        return _perform_landing_recovery(repo, task_id, fresh_task, tasks, holds_repo_lock=holds_repo_lock)
+
+
+def _is_protected_branch(branch: str, protected: set[str], repo: Path) -> bool:
+    """Case-aware check against `protectedBranches` (prevents `--into Main` bypass on case-insensitive FS)."""
+    name = branch.strip()
+    if not name or not protected:
+        return False
+    if name in protected:
+        return True
+    norm = _run(["git", "rev-parse", "--symbolic-full-name", "--verify", "--quiet", f"refs/heads/{name}"], cwd=repo, check=False).stdout.strip()
+    if norm.startswith("refs/heads/") and norm[len("refs/heads/") :] in protected:
+        return True
+    ic = _run(["git", "config", "--bool", "--get", "core.ignorecase"], cwd=repo, check=False).stdout.strip().lower()
+    if ic == "true" or sys.platform == "darwin":
+        if name.casefold() in {p.casefold() for p in protected}:
+            return True
+    return False
+
+
+def _tracked_uncommitted_files(wt_path: Path) -> list[str]:
+    return [ln for ln in _uncommitted_files(wt_path) if not ln.startswith("?? ")]
+
+
+def _parse_merge_tree_conflicts(stdout: str) -> list[str]:
+    files: list[str] = []
+    for ln in stdout.splitlines():
+        if "\t" not in ln:
+            continue
+        meta, path = ln.split("\t", 1)
+        parts = meta.split()
+        if len(parts) >= 3 and parts[2] in ("1", "2", "3"):
+            p = path.strip()
+            if p and p not in files:
+                files.append(p)
+    return files
+
+
+def _git_merge_tree_conflicts(repo: Path, target_sha: str, head_sha: str) -> Optional[list[str]]:
+    """Return `[]` if clean, non-empty list of conflicting paths on conflict, or `None` if unsupported."""
+    res = _run(["git", "merge-tree", "--write-tree", "--no-messages", target_sha, head_sha], cwd=repo, check=False)
+    if res.returncode == 0:
+        return []
+    if res.returncode == 1:
+        conflicts = _parse_merge_tree_conflicts(res.stdout or "")
+        return conflicts if conflicts else ["(conflict detected by git merge-tree)"]
+    return None
+
+
+def _effective_task_checks(
+    task: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    checks_override: Optional[list[str]] = None,
+) -> tuple[list[str], list[str]]:
+    if checks_override:
+        return list(checks_override), []
+    checks = _dedupe_str_list([*(task.get("checks") or []), *(cfg.get("checks") or [])])
+    pre_merge = [
+        c
+        for c in _dedupe_str_list([*(task.get("preMergeChecks") or []), *(cfg.get("preMergeChecks") or [])])
+        if c not in checks
+    ]
+    return checks, pre_merge
+
+
+def _inspect_pr_for_land(repo: Path, pr_url: str, gh_bin: str) -> dict[str, Any]:
+    res = _run([gh_bin, "pr", "view", pr_url, "--json", "state,isDraft,baseRefName,headRefOid"], cwd=repo, check=False)
+    if res.returncode != 0:
+        detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:600]
+        raise RuntimeError(f"gh pr view `{pr_url}` failed:\n{detail}")
+    try:
+        data = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"gh pr view returned invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("gh pr view returned unexpected payload.")
+    return data
+
+
+def _resolve_land_target_sha(repo: Path, strategy: str, target: str, remote: str) -> tuple[str, str]:
+    """Return `(target_ref, target_sha)` for the active landing strategy (`pr` -> remote, `local` -> local branch)."""
+    if strategy == "pr":
+        if not remote or _run(["git", "remote", "get-url", remote], cwd=repo, check=False).returncode != 0:
+            raise RuntimeError(f"Remote `{remote}` is not configured for PR landing.")
+        fres = _run(["git", "fetch", remote, target], cwd=repo, check=False)
+        if fres.returncode != 0:
+            detail = ((fres.stderr or "") + "\n" + (fres.stdout or "")).strip()[:600]
+            raise RuntimeError(f"git fetch `{remote} {target}` failed:\n{detail}")
+        target_ref = f"{remote}/{target}"
+        sha = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{target_ref}"], cwd=repo, check=False).stdout.strip()
+        if not sha:
+            raise RuntimeError(f"Remote target ref `refs/remotes/{target_ref}` not found.")
+        return target_ref, sha
+
+    sha = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{target}"], cwd=repo, check=False).stdout.strip()
+    if not sha:
+        raise RuntimeError(f"Local target branch `refs/heads/{target}` not found.")
+    return target, sha
+
+
+def _run_land_command(
+    cmd: str,
+    wt_path: Path,
+    run_env: dict[str, str],
+    limit: int,
+    retry_count: int,
+) -> tuple[bool, int, str]:
+    attempts = 0
+    last_out = ""
+    while True:
+        attempts += 1
+        try:
+            res = subprocess.run(cmd, shell=True, cwd=str(wt_path), env=run_env, capture_output=True, text=True, timeout=limit)
+        except subprocess.TimeoutExpired as exc:
+            out_s = (exc.stderr or b"" if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+            if isinstance(out_s, bytes):
+                out_s = out_s.decode("utf-8", errors="ignore")
+            last_out = f"Timed out after {limit}s.\n{out_s}".strip()[-1000:]
+            if attempts <= retry_count:
+                continue
+            return False, attempts, last_out
+        if res.returncode == 0:
+            return True, attempts, ""
+        last_out = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-1000:]
+        if attempts <= retry_count:
+            continue
+        return False, attempts, last_out
+
+
+def _land_single_task(
+    repo: Path,
+    cfg: dict[str, Any],
+    task_id: str,
+    *,
+    strategy_opt: str,
+    pr_method: str,
+    target: str,
+    remote: str,
+    retry_failed_check: int,
+    dry_run: bool,
+    keep_worktree: bool,
+    ignore_active_preview: bool,
+) -> dict[str, Any]:
+    """Verify and land one approved task sequentially under the caller's `land_lock`."""
+    protected = set(cfg.get("protectedBranches") or [])
+    if _is_protected_branch(target, protected, repo):
+        return {
+            "taskId": task_id,
+            "status": "blocked_protected_target",
+            "target": target,
+            "next": f"Target branch `{target}` is in `protectedBranches`; automated landing is disallowed.",
+        }
+
+    land_cfg = cfg.get("land") if isinstance(cfg.get("land"), dict) else {}
+    sync_deps_cmd = str(land_cfg.get("syncDeps") or "").strip() or None
+
+    for attempt in range(2):
+        with layout.repo_lock(repo):
+            tasks = load_tasks(repo)
+            task = tasks.get(task_id)
+            if not task:
+                return {"taskId": task_id, "status": "error", "detail": f"Unknown task: {task_id}"}
+            if task.get("status") in CLOSED_STATUSES:
+                return {"taskId": task_id, "status": "error", "detail": f"Task `{task_id}` is already `{task.get('status')}`."}
+            if task.get("status") != "ready_for_merge":
+                return {
+                    "taskId": task_id,
+                    "status": "blocked_not_ready",
+                    "detail": f"Task `{task_id}` is `{task.get('status')}`; run `factory-git finish` first.",
+                }
+            try:
+                _recover_landing_state_if_stale(repo, task_id, task, tasks, holds_repo_lock=True, holds_land_lock=True)
+            except SystemExit as exc:
+                return {"taskId": task_id, "status": "error", "detail": str(exc)}
+            task_snapshot = dict(task)
+
+        wt_raw = str(task_snapshot.get("worktreePath") or "").strip()
+        if not wt_raw or not Path(wt_raw).is_dir():
+            return {"taskId": task_id, "status": "error", "detail": f"Worktree not found for `{task_id}`: {wt_raw or '(missing)'}"}
+        wt_path = Path(wt_raw)
+        branch = str(task_snapshot.get("branch") or "").strip()
+        if not branch:
+            return {"taskId": task_id, "status": "error", "detail": f"Task `{task_id}` has no recorded branch."}
+
+        cur_branch = _run(["git", "branch", "--show-current"], cwd=wt_path, check=False).stdout.strip()
+        if cur_branch != branch:
+            return {
+                "taskId": task_id,
+                "status": "blocked_wrong_branch",
+                "detail": f"Worktree `{wt_path}` is on `{cur_branch or '(detached HEAD)'}`, expected `{branch}`.",
+            }
+        if _is_merge_in_progress(wt_path) or _is_rebase_in_progress(wt_path):
+            return {
+                "taskId": task_id,
+                "status": "blocked_dirty_worktree",
+                "detail": f"Worktree `{wt_path}` has an unfinished merge or rebase in progress.",
+            }
+        uncommitted = _uncommitted_files(wt_path)
+        if uncommitted:
+            return {
+                "taskId": task_id,
+                "status": "blocked_dirty_worktree",
+                "uncommittedFiles": uncommitted[:20],
+                "next": "Commit or clean uncommitted worktree changes (`factory-git finish`) before landing.",
+            }
+
+        head_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, check=False).stdout.strip()
+        if not head_sha:
+            return {"taskId": task_id, "status": "error", "detail": f"Could not resolve HEAD in `{wt_path}`."}
+
+        pr_url = str(task_snapshot.get("pr") or "").strip()
+        strategy = ("pr" if pr_url else "local") if strategy_opt == "auto" else strategy_opt
+        gh_bin: Optional[str] = None
+        if strategy == "pr":
+            if not pr_url:
+                return {"taskId": task_id, "status": "blocked_no_pr", "strategy": "pr", "next": "Open a PR first or use `--strategy local`."}
+            gh_bin = shutil.which("gh")
+            if not gh_bin:
+                return {"taskId": task_id, "status": "error", "strategy": "pr", "pr": pr_url, "detail": "`gh` CLI not found on PATH."}
+            try:
+                pr_info = _inspect_pr_for_land(repo, pr_url, gh_bin)
+            except RuntimeError as exc:
+                return {"taskId": task_id, "status": "error", "strategy": "pr", "pr": pr_url, "detail": str(exc)}
+            pr_state = str(pr_info.get("state") or "").upper()
+            if pr_state != "OPEN":
+                return {"taskId": task_id, "status": "blocked_pr_not_open", "strategy": "pr", "pr": pr_url, "prState": pr_state}
+            if pr_info.get("isDraft") is True:
+                return {"taskId": task_id, "status": "blocked_pr_draft", "strategy": "pr", "pr": pr_url}
+            pr_base = str(pr_info.get("baseRefName") or "").strip()
+            if _is_protected_branch(pr_base, protected, repo):
+                return {
+                    "taskId": task_id,
+                    "status": "blocked_protected_target",
+                    "strategy": "pr",
+                    "pr": pr_url,
+                    "baseRefName": pr_base,
+                    "next": f"PR targets protected branch `{pr_base}`; automated landing is disallowed.",
+                }
+            if pr_base != target:
+                return {
+                    "taskId": task_id,
+                    "status": "blocked_base_mismatch",
+                    "strategy": "pr",
+                    "pr": pr_url,
+                    "expectedTarget": target,
+                    "prBaseRef": pr_base,
+                    "next": f"PR base is `{pr_base}`, not `{target}`.",
+                }
+            pr_head_oid = str(pr_info.get("headRefOid") or "").strip()
+            if pr_head_oid != head_sha:
+                return {
+                    "taskId": task_id,
+                    "status": "blocked_remote_diverged",
+                    "strategy": "pr",
+                    "pr": pr_url,
+                    "headSha": head_sha,
+                    "prHeadOid": pr_head_oid,
+                    "next": f"Local HEAD differs from PR head; push (`factory-git push --task {task_id}`) before landing.",
+                }
+        else:
+            if _is_merge_in_progress(repo) or _is_rebase_in_progress(repo):
+                return {
+                    "taskId": task_id,
+                    "status": "blocked_dirty_main_repo",
+                    "strategy": "local",
+                    "detail": f"Main checkout `{repo}` has an unfinished merge or rebase in progress.",
+                }
+            main_tracked_dirty = _tracked_uncommitted_files(repo)
+            if main_tracked_dirty:
+                return {
+                    "taskId": task_id,
+                    "status": "blocked_dirty_main_repo",
+                    "strategy": "local",
+                    "uncommittedFiles": main_tracked_dirty[:20],
+                    "next": f"Main checkout `{repo}` has modified/staged tracked files that block local merge into `{target}`.",
+                }
+
+        try:
+            target_ref, target_sha = _resolve_land_target_sha(repo, strategy, target, remote)
+        except RuntimeError as exc:
+            return {"taskId": task_id, "status": "error", "strategy": strategy, "detail": str(exc)}
+
+        checks, pre_merge_checks = _effective_task_checks(task_snapshot, cfg)
+
+        # Step A: strict Fast-Path (only when latest target_sha is already an ancestor of verified HEAD with matching full checks)
+        is_ancestor = _run(["git", "merge-base", "--is-ancestor", target_sha, head_sha], cwd=wt_path, check=False).returncode == 0
+        fast_path = (
+            is_ancestor
+            and task_snapshot.get("verifiedFullChecks") is True
+            and task_snapshot.get("verifiedHeadSha") == head_sha
+            and list(task_snapshot.get("verifiedChecks") or []) == checks
+            and list(task_snapshot.get("verifiedPreMergeChecks") or []) == pre_merge_checks
+        )
+
+        verification = "fast-path"
+        flaky_retries: list[dict[str, Any]] = []
+        sync_deps_ran = False
+
+        if not fast_path:
+            # Step B: fast in-memory text conflict check without mutating worktree
+            mt_conflicts = _git_merge_tree_conflicts(repo, target_sha, head_sha)
+            if mt_conflicts:
+                return {
+                    "taskId": task_id,
+                    "status": "conflict",
+                    "strategy": strategy,
+                    "targetRef": target_ref,
+                    "targetSha": target_sha,
+                    "headSha": head_sha,
+                    "conflictFiles": mt_conflicts,
+                    **({"pr": pr_url} if pr_url else {}),
+                    "next": f"Delegate conflict resolution onto `{target_ref}` to task-lead/worker in `{wt_path}`.",
+                }
+
+            # Step C: detached temporary merge commit verification inside the task's own initialized worktree
+            if not ignore_active_preview:
+                busy_ports = _find_active_preview_ports(task_snapshot)
+                if busy_ports:
+                    return {
+                        "taskId": task_id,
+                        "status": "blocked_active_preview",
+                        "strategy": strategy,
+                        "activePreviewPorts": busy_ports,
+                        "next": "Stop the running preview dev server for this task before landing (or pass `--ignore-active-preview`).",
+                    }
+
+            verification = "merged-check"
+            run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            step_c_failure: Optional[dict[str, Any]] = None
+
+            with layout.premerge_lock(repo):
+                with layout.repo_lock(repo):
+                    cur_tasks = load_tasks(repo)
+                    cur_task = cur_tasks.get(task_id, task_snapshot)
+                    cur_task["landingRecovery"] = {
+                        "branch": branch,
+                        "headSha": head_sha,
+                        "startedAt": _now(),
+                    }
+                    cur_tasks[task_id] = cur_task
+                    save_tasks(repo, cur_tasks)
+
+                try:
+                    co = _run(["git", "checkout", "--detach", target_sha], cwd=wt_path, check=False)
+                    if co.returncode != 0:
+                        detail = ((co.stderr or "") + "\n" + (co.stdout or "")).strip()[:800]
+                        step_c_failure = {
+                            "taskId": task_id,
+                            "status": "error",
+                            "strategy": strategy,
+                            "targetSha": target_sha,
+                            "headSha": head_sha,
+                            "detail": f"git checkout --detach `{target_sha}` failed:\n{detail}",
+                        }
+                    else:
+                        mg = _run(
+                            [
+                                "git",
+                                "-c",
+                                "user.name=factory-land",
+                                "-c",
+                                "user.email=factory-land@local",
+                                "-c",
+                                "commit.gpgsign=false",
+                                "merge",
+                                "--no-ff",
+                                "--no-edit",
+                                "--no-verify",
+                                head_sha,
+                            ],
+                            cwd=wt_path,
+                            check=False,
+                        )
+                        if mg.returncode != 0:
+                            cfiles = [
+                                ln.strip()
+                                for ln in _run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=wt_path, check=False).stdout.splitlines()
+                                if ln.strip()
+                            ]
+                            if _is_merge_in_progress(wt_path):
+                                _run(["git", "merge", "--abort"], cwd=wt_path, check=False)
+                            if cfiles:
+                                step_c_failure = {
+                                    "taskId": task_id,
+                                    "status": "conflict",
+                                    "strategy": strategy,
+                                    "targetRef": target_ref,
+                                    "targetSha": target_sha,
+                                    "headSha": head_sha,
+                                    "conflictFiles": cfiles,
+                                    **({"pr": pr_url} if pr_url else {}),
+                                    "next": f"Delegate conflict resolution onto `{target_ref}` to task-lead/worker in `{wt_path}`.",
+                                }
+                            else:
+                                detail = ((mg.stderr or "") + "\n" + (mg.stdout or "")).strip()[:800]
+                                step_c_failure = {
+                                    "taskId": task_id,
+                                    "status": "error",
+                                    "strategy": strategy,
+                                    "targetRef": target_ref,
+                                    "targetSha": target_sha,
+                                    "headSha": head_sha,
+                                    **({"pr": pr_url} if pr_url else {}),
+                                    "detail": f"Temporary merge failed without conflicts:\n{detail}",
+                                }
+                        else:
+                            if sync_deps_cmd:
+                                diff_names = _run(["git", "diff", "--name-only", head_sha, "HEAD"], cwd=wt_path, check=False).stdout.splitlines()
+                                if any(Path(p.strip()).name in LAND_LOCKFILE_BASENAMES for p in diff_names if p.strip()):
+                                    ok, _, out = _run_land_command(sync_deps_cmd, wt_path, run_env, 300, 0)
+                                    sync_deps_ran = True
+                                    if not ok:
+                                        step_c_failure = {
+                                            "taskId": task_id,
+                                            "status": "check_failed",
+                                            "strategy": strategy,
+                                            "targetRef": target_ref,
+                                            "targetSha": target_sha,
+                                            "headSha": head_sha,
+                                            "failedStage": "syncDeps",
+                                            "failedCommand": sync_deps_cmd,
+                                            "output": out,
+                                            **({"pr": pr_url} if pr_url else {}),
+                                        }
+
+                            if step_c_failure is None:
+                                for stage, cmd_list, limit in (("check", checks, 120), ("preMergeCheck", pre_merge_checks, 600)):
+                                    for cmd in cmd_list:
+                                        ok, attempts, out = _run_land_command(cmd, wt_path, run_env, limit, retry_failed_check)
+                                        if not ok:
+                                            step_c_failure = {
+                                                "taskId": task_id,
+                                                "status": "check_failed",
+                                                "strategy": strategy,
+                                                "targetRef": target_ref,
+                                                "targetSha": target_sha,
+                                                "headSha": head_sha,
+                                                "failedStage": stage,
+                                                "failedCommand": cmd,
+                                                "attempts": attempts,
+                                                "output": out,
+                                                **({"pr": pr_url} if pr_url else {}),
+                                            }
+                                            break
+                                        if attempts > 1:
+                                            flaky_retries.append({"command": cmd, "attempts": attempts})
+                                    if step_c_failure is not None:
+                                        break
+                finally:
+                    if _is_merge_in_progress(wt_path):
+                        _run(["git", "merge", "--abort"], cwd=wt_path, check=False)
+                    restore = _run(["git", "checkout", "--force", branch], cwd=wt_path, check=False)
+                    if restore.returncode == 0:
+                        agents.wire_hooks(wt_path)
+                        _clear_landing_recovery_marker(repo, task_id, task_snapshot, None, holds_repo_lock=False)
+                    else:
+                        detail = ((restore.stderr or "") + "\n" + (restore.stdout or "")).strip()[:600]
+                        step_c_failure = {
+                            "taskId": task_id,
+                            "status": "error",
+                            "strategy": strategy,
+                            "targetRef": target_ref,
+                            "targetSha": target_sha,
+                            "headSha": head_sha,
+                            "detail": f"Failed to restore `{wt_path}` to branch `{branch}` after land verification:\n{detail}",
+                        }
+
+            if step_c_failure is not None:
+                return step_c_failure
+
+        if dry_run:
+            return {
+                "taskId": task_id,
+                "status": "verified",
+                "strategy": strategy,
+                "verification": verification,
+                "targetRef": target_ref,
+                "targetSha": target_sha,
+                "headSha": head_sha,
+                **({"pr": pr_url} if pr_url else {}),
+                **({"syncDepsRan": True} if sync_deps_ran else {}),
+                **({"flakyRetries": flaky_retries} if flaky_retries else {}),
+            }
+
+        # Step D: re-verify target hasn't moved under repo_lock, then land + close.
+        # Release repo_lock BEFORE retrying Step A-C if base moved (strict lock order: land_lock -> premerge_lock -> repo_lock).
+        base_moved = False
+        with layout.repo_lock(repo):
+            try:
+                _, latest_target_sha = _resolve_land_target_sha(repo, strategy, target, remote)
+            except RuntimeError as exc:
+                return {"taskId": task_id, "status": "error", "strategy": strategy, "detail": str(exc)}
+
+            if latest_target_sha != target_sha:
+                base_moved = True
+            elif strategy == "pr":
+                assert gh_bin is not None
+                mg_pr = _run(
+                    [gh_bin, "pr", "merge", pr_url, f"--{pr_method}", "--match-head-commit", head_sha],
+                    cwd=repo,
+                    check=False,
+                )
+                if mg_pr.returncode != 0:
+                    detail = ((mg_pr.stderr or "") + "\n" + (mg_pr.stdout or "")).strip()[:800]
+                    return {
+                        "taskId": task_id,
+                        "status": "error",
+                        "strategy": "pr",
+                        "verification": verification,
+                        "targetRef": target_ref,
+                        "targetSha": target_sha,
+                        "headSha": head_sha,
+                        "pr": pr_url,
+                        "detail": f"gh pr merge `{pr_url}` failed:\n{detail}",
+                    }
+
+                merge_sha: Optional[str] = None
+                mc_res = _run([gh_bin, "pr", "view", pr_url, "--json", "mergeCommit"], cwd=repo, check=False)
+                if mc_res.returncode == 0 and mc_res.stdout.strip():
+                    try:
+                        mc_data = json.loads(mc_res.stdout)
+                        oid = (mc_data.get("mergeCommit") or {}).get("oid") if isinstance(mc_data, dict) else None
+                        if isinstance(oid, str) and oid.strip():
+                            merge_sha = oid.strip()
+                    except json.JSONDecodeError:
+                        pass
+
+                try:
+                    close_code, close_res = _close_task_locked(
+                        repo,
+                        task_id=task_id,
+                        outcome="merged-pr",
+                        into=target,
+                        pr=pr_url,
+                        merge_sha=merge_sha,
+                        remote=remote,
+                        holds_land_lock=True,
+                    )
+                except SystemExit as exc:
+                    return {
+                        "taskId": task_id,
+                        "status": "merged_close_failed",
+                        "strategy": "pr",
+                        "verification": verification,
+                        "targetRef": target_ref,
+                        "targetSha": target_sha,
+                        "headSha": head_sha,
+                        "pr": pr_url,
+                        **({"mergeSha": merge_sha} if merge_sha else {}),
+                        "detail": str(exc),
+                        "next": "PR is already merged on remote; resolve the local close blocker without retrying `gh pr merge`.",
+                    }
+                if close_code != 0:
+                    return {
+                        "taskId": task_id,
+                        "status": "merged_close_failed",
+                        "strategy": "pr",
+                        "verification": verification,
+                        "targetRef": target_ref,
+                        "targetSha": target_sha,
+                        "headSha": head_sha,
+                        "pr": pr_url,
+                        **({"mergeSha": merge_sha} if merge_sha else {}),
+                        "closeResult": close_res,
+                        "next": "PR is already merged on remote; resolve the local close blocker without retrying `gh pr merge`.",
+                    }
+
+                # Best-effort remote branch cleanup (ignore if GitHub already auto-deleted it).
+                if remote and branch and branch != target and branch not in protected:
+                    _run(["git", "push", remote, "--delete", branch], cwd=repo, check=False)
+
+                return {
+                    "taskId": task_id,
+                    "status": "landed",
+                    "strategy": "pr",
+                    "verification": verification,
+                    "targetRef": target_ref,
+                    "targetSha": target_sha,
+                    "headSha": head_sha,
+                    "pr": pr_url,
+                    **({"mergeSha": merge_sha} if merge_sha else {}),
+                    **({"syncDepsRan": True} if sync_deps_ran else {}),
+                    **({"flakyRetries": flaky_retries} if flaky_retries else {}),
+                    "closed": True,
+                    "closeResult": close_res,
+                }
+            else:
+                cur_branch_sha = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo, check=False).stdout.strip()
+                if cur_branch_sha != head_sha:
+                    return {
+                        "taskId": task_id,
+                        "status": "blocked_head_moved",
+                        "strategy": "local",
+                        "verification": verification,
+                        "targetRef": target_ref,
+                        "targetSha": target_sha,
+                        "verifiedHeadSha": head_sha,
+                        "currentHeadSha": cur_branch_sha,
+                        "next": f"Branch `{branch}` moved during landing; re-run `factory-git finish --task {task_id}` and retry `factory-git land`.",
+                    }
+                try:
+                    close_code, close_res = _close_task_locked(
+                        repo,
+                        task_id=task_id,
+                        outcome="merged-local",
+                        into=target,
+                        keep_worktree=keep_worktree,
+                        holds_land_lock=True,
+                    )
+                except SystemExit as exc:
+                    return {
+                        "taskId": task_id,
+                        "status": "error",
+                        "strategy": "local",
+                        "verification": verification,
+                        "targetRef": target_ref,
+                        "targetSha": target_sha,
+                        "headSha": head_sha,
+                        "detail": str(exc),
+                    }
+                if close_code != 0:
+                    return {
+                        "taskId": task_id,
+                        "status": "error",
+                        "strategy": "local",
+                        "verification": verification,
+                        "targetRef": target_ref,
+                        "targetSha": target_sha,
+                        "headSha": head_sha,
+                        "closeResult": close_res,
+                    }
+                return {
+                    "taskId": task_id,
+                    "status": "landed",
+                    "strategy": "local",
+                    "verification": verification,
+                    "targetRef": target_ref,
+                    "targetSha": target_sha,
+                    "headSha": head_sha,
+                    **({"syncDepsRan": True} if sync_deps_ran else {}),
+                    **({"flakyRetries": flaky_retries} if flaky_retries else {}),
+                    "closed": True,
+                    "closeResult": close_res,
+                }
+
+        if base_moved:
+            if attempt == 0:
+                continue
+            return {
+                "taskId": task_id,
+                "status": "base_moved",
+                "strategy": strategy,
+                "targetRef": target_ref,
+                "previousTargetSha": target_sha,
+                "latestTargetSha": latest_target_sha,
+                "headSha": head_sha,
+                **({"pr": pr_url} if pr_url else {}),
+                "next": f"Target `{target_ref}` moved twice during verification; re-run `factory-git land` once upstream settles.",
+            }
+
+    return {"taskId": task_id, "status": "error", "detail": "Unexpected land retry exhaustion."}
+
+
+def land_tasks(
+    repo: Path,
+    task_ids: list[str],
+    *,
+    strategy: str = "auto",
+    pr_method: Optional[str] = None,
+    into: Optional[str] = None,
+    remote: str = "origin",
+    retry_failed_check: Optional[int] = None,
+    dry_run: bool = False,
+    keep_worktree: bool = False,
+    ignore_active_preview: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Verify and land one or more approved tasks serially with Fast-Path and merge-check gating."""
+    if strategy not in ("auto", "pr", "local"):
+        raise SystemExit(f"Unknown strategy: {strategy}")
+    deduped = _dedupe_str_list(task_ids)
+    if not deduped:
+        raise SystemExit("At least one `--task <id>` is required.")
+
+    repo = layout.resolve_cli_repo(repo)
+    cfg = layout.load_config(repo)
+    land_cfg = cfg.get("land") if isinstance(cfg.get("land"), dict) else {}
+
+    eff_pr_method = (pr_method or str(land_cfg.get("prMethod") or "squash")).strip().lower()
+    if eff_pr_method not in LAND_PR_METHODS:
+        raise SystemExit(f"Unsupported PR merge method: {eff_pr_method!r} (expected: squash, merge, rebase)")
+
+    if retry_failed_check is None:
+        raw_retry = land_cfg.get("retryFailedCheck", 0)
+        eff_retry = int(raw_retry) if isinstance(raw_retry, int) and not isinstance(raw_retry, bool) and raw_retry >= 0 else 0
+    else:
+        if retry_failed_check < 0:
+            raise SystemExit("--retry-failed-check must be >= 0")
+        eff_retry = retry_failed_check
+
+    target = (into or str(cfg.get("defaultBranch") or "main")).strip()
+
+    results: list[dict[str, Any]] = []
+    with layout.land_lock(repo):
+        for tid in deduped:
+            res = _land_single_task(
+                repo,
+                cfg,
+                tid,
+                strategy_opt=strategy,
+                pr_method=eff_pr_method,
+                target=target,
+                remote=remote,
+                retry_failed_check=eff_retry,
+                dry_run=dry_run,
+                keep_worktree=keep_worktree,
+                ignore_active_preview=ignore_active_preview,
+            )
+            results.append(res)
+
+    ok_statuses = {"verified"} if dry_run else {"landed"}
+    summary = {
+        "landed": sum(1 for r in results if r.get("status") == "landed"),
+        "verified": sum(1 for r in results if r.get("status") == "verified"),
+        "conflict": sum(1 for r in results if r.get("status") == "conflict"),
+        "checkFailed": sum(1 for r in results if r.get("status") == "check_failed"),
+        "blocked": sum(1 for r in results if str(r.get("status") or "").startswith("blocked_")),
+        "other": sum(
+            1
+            for r in results
+            if r.get("status") not in ("landed", "verified", "conflict", "check_failed")
+            and not str(r.get("status") or "").startswith("blocked_")
+        ),
+    }
+    all_ok = all(r.get("status") in ok_statuses for r in results)
+    return (0 if all_ok else 1), {
+        "ok": all_ok,
+        "dryRun": dry_run,
+        "target": target,
+        "results": results,
+        "summary": summary,
     }
 
 

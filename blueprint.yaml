@@ -153,7 +153,7 @@ blueprint:
         - stage: implement
           when: 配下で実装から着手する
         - stage: close
-          when: 窓口でマージ承認を得たあと、窓口が直接マージ（PR 経路は `gh pr merge`）と `factory-git close` を実行する
+          when: 窓口でマージ承認を得たあと、窓口が直接 `factory-git land`（検証ゲート付き統合＋掃除）または `factory-git close` を実行する
         - stage: end
           when: 独立した Design Issue 等で窓口による close まで完了した
 
@@ -261,7 +261,7 @@ blueprint:
             （画面変更のないタスクは自動テスト・独立レビュー通過を根拠にそのまま承認を求める）
           auto: >-
             統合先が protectedBranches 外かつ非公開の作業先であり、独立レビュー Go とチェック通過を満たす中間スライスは、
-            concierge がローカル完結なら `factory-git close --outcome merged-local`、非公開 PR 経路なら `gh pr merge` ＋ `factory-git close --outcome merged-pr` で自動統合して次スライスへ進み、
+            concierge が `factory-git land [--repo <repo-path>] --task <id>`（ベース不変時は Fast-Path、前進時は最新ベース込みの仮マージ検証を通してローカルまたは非公開 PR 統合＋掃除まで一貫実行）で自動統合して次スライスへ進み、
             完了範囲・実画面 URL・微調整の判断要点を decisions/<主題>.html（版上げ）と decisions/<主題>.md へ反映する。
             protectedBranches 対象・外部公開リポへの push / PR 公開はハードゲートとして必ず停止する。
             ゴール全体が動く状態になった最後だけ、画面変更があれば playbooks/dev/ui-review-pack.md に沿った確認用レビューパッケージをブラウザで開いた状態で育ち切った decisions/<主題>.html・成果物・判断ログを一括報告する
@@ -272,8 +272,9 @@ blueprint:
       playbook: ops/concierge
       invoke: >-
         人間承認後に concierge 自身が直接実行する。
-        ローカルマージは `factory-git close [--repo <repo-path>] --task <id> --outcome merged-local`、
-        PR 経路は `gh pr merge` のあと `factory-git close [--repo <repo-path>] --task <id> --outcome merged-pr --pr <url>`（自動で対象ブランチを fetch / fast-forward 同期して掃除）を実行する。
+        通常統合（PR 経路・ローカル経路共通）は `factory-git land [--repo <repo-path>] --task <id> [--task <id> ...]` を使う
+        （最新ターゲットブランチ基準での事前競合検知・Fast-Path・仮マージ検証を通してから着地＋掃除まで一貫実行し、競合やチェック失敗のタスクだけ構造化して弾き残りは続行する）。
+        既に外部でマージ済み PR の後片付けだけ行うときは `factory-git close [--repo <repo-path>] --task <id> --outcome merged-pr --pr <url>`、
         破棄は `factory-git close [--repo <repo-path>] --task <id> --outcome discarded`
       outputs: 統合完了と worktree 掃除
       to: end

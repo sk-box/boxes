@@ -126,6 +126,32 @@ def premerge_lock(main_repo: Path) -> Iterator[None]:
         yield
 
 
+@contextmanager
+def land_lock(main_repo: Path) -> Iterator[None]:
+    """Serialize `factory-git land` runs (outermost lock: land_lock -> premerge_lock -> repo_lock)."""
+    with _state_lock(main_repo, "land.lock"):
+        yield
+
+
+@contextmanager
+def try_land_lock(main_repo: Path) -> Iterator[bool]:
+    """Non-blocking probe/acquire of `land.lock`; yields True if acquired, False if an active `land` holds it."""
+    if not main_repo.is_dir() or not (main_repo / ".git").exists():
+        raise SystemExit(f"Not a git repository: {main_repo}")
+    lock_path = state_file(main_repo, "land.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def is_within(child: str | Path, parent: str | Path) -> bool:
     try:
         c = os.path.realpath(str(child))

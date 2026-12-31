@@ -144,7 +144,7 @@ FGIT_TASK_LEAD_WRITE_SUBCMDS = frozenset(
     {"start", "finish", "push", "rebase", "pr create", "pr edit", "sandbox create", "sandbox rm", "sandbox prune", "preview sync"}
 )
 FGIT_CONCIERGE_WRITE_SUBCMDS = frozenset(
-    {"init", "close", "sandbox create", "sandbox rm", "sandbox prune", "preview sync", "config set"}
+    {"init", "land", "close", "sandbox create", "sandbox rm", "sandbox prune", "preview sync", "config set"}
 )
 FGIT_GIT_WRITE_SUBCMDS = FGIT_TASK_LEAD_WRITE_SUBCMDS | FGIT_CONCIERGE_WRITE_SUBCMDS
 FGIT_CONFIG_HUMAN_ONLY_FLAGS = frozenset(

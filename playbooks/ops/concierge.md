@@ -15,7 +15,7 @@
 - 専門ロールへ渡す spec には、目的と終着状態、対象範囲と対象外、出力形式と保存先、参照する一次資料パスと外せない制約の 4 要素を揃える。
 - 開発タスク（新規・追修正とも）は 1 タスク 1 本の `task-lead` へ預け、既存タスクの追修正や方針変更は `followup`（未記録なら `launch --task <id>`）で渡す。窓口からの `worker` / `designer` / タスク内ロール直接起動・直接 `followup` は禁止。
 - 1 往復の単発作業（単独・上流調査、`discuss`、`external_message`、外部 PR レビュー、Issue 下書き）だけを直接専門ロールへ委譲する。各工程の spec 条件とゲートは `blueprint.yaml` に従う。
-- 人間承認後の統合・後片付け（`gh pr merge`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
+- 人間承認後の統合・後片付け（`factory-git land`・`factory-git close`）と Issue 操作（`gh issue create / edit / comment / close`）は窓口自身が直接実行する（時間がかかり得る処理はバックグラウンド実行等で応答を止めない）。下書きファイルは改変せず `--body-file` で投入する。
 - UI 構成・部品名・API 形などの具体的な手段は担当ロールの判断に委ね、既定モデルの選定は `factory-git launch` に委ねる。
 - 外部ガイドや一般基準を Web 調査する前に、`{{FACTORY_ROOT}}/references/` を確認する。
 
@@ -40,8 +40,8 @@
 - 単発の専門セッション起動：`{{FACTORY_ROOT}}/bin/factory-git launch [--repo <repo-path>] --role researcher|planner|architect|reviewer [--playbook <name>] --title "<title>" --spec-file <path>`
 - `factory.json` の安全な更新（チェック追加・保護ブランチ追加・Preview 設定）：`{{FACTORY_ROOT}}/bin/factory-git config set [--repo <repo-path>] --add-check "<cmd>"`（確認は `config show`。弱体化操作は人間のみ実行可）
 - 承認後の統合・後片付け（窓口が直接実行）：
-  - PR マージ＋掃除：`gh pr merge <url> ...` のあと `{{FACTORY_ROOT}}/bin/factory-git close [--repo <repo-path>] --task <id> --outcome merged-pr --pr <url>`
-  - ローカルマージ＋掃除：`{{FACTORY_ROOT}}/bin/factory-git close [--repo <repo-path>] --task <id> --outcome merged-local [--into <branch>]`
+  - 検証ゲート付き統合＋掃除（PR・ローカル共通、複数タスク直列可）：`{{FACTORY_ROOT}}/bin/factory-git land [--repo <repo-path>] --task <id> [--task <id> ...]`
+  - 外部マージ済み PR の掃除のみ：`{{FACTORY_ROOT}}/bin/factory-git close [--repo <repo-path>] --task <id> --outcome merged-pr --pr <url>`
   - タスク破棄：`{{FACTORY_ROOT}}/bin/factory-git close [--repo <repo-path>] --task <id> --outcome discarded`
 - 外部 PR 確認用サンドボックス：`{{FACTORY_ROOT}}/bin/factory-git sandbox create [--repo <repo-path>] --ref <ref>` / `sandbox rm [--repo <repo-path>] --name <name>`
 - Issue 操作：`gh issue create --body-file <path> ...` / `gh issue edit ...` / `gh issue close ...`

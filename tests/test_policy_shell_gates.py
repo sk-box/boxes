@@ -675,6 +675,19 @@ class OrchestrationAndFactoryGitGateTests(_SharedShellRepoMixin):
                 verdict = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.wt), reviewer)
                 self.assertEqual(verdict.allow, expected_allow, verdict.reason)
 
+    def test_factory_git_land_rbac_restricted_to_concierge(self) -> None:
+        concierge = make_policy_context("concierge", self.repo, cwd=self.repo)
+        task_lead = make_policy_context("task-lead", self.repo, cwd=self.repo)
+        worker = make_policy_context("worker", self.repo, worktree_root=self.wt, cwd=self.wt)
+        reviewer = make_policy_context("reviewer", self.repo, worktree_root=self.wt, cwd=self.wt)
+
+        cmd = f"{FGIT_BIN} land --repo {self.repo} --task T-1"
+        self.assertTrue(policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=self.repo), concierge).allow)
+        for role_ctx in (task_lead, worker, reviewer):
+            with self.subTest(role=role_ctx.role):
+                v = policy.decide_pre_tool_use(shell_tool_event(cmd, cwd=role_ctx.cwd), role_ctx)
+                self.assertFalse(v.allow)
+
 
 if __name__ == "__main__":
     unittest.main()

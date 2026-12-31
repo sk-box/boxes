@@ -2,7 +2,7 @@
 """Software Factory CLI (`factory-git`).
 
 Commands:
-- init, config show|set, start, finish, push, rebase, pr create|edit, close, status : deterministic repo & task lifecycle (`factory.tasks`)
+- init, config show|set, start, finish, push, rebase, pr create|edit, land, close, status : deterministic repo & task lifecycle (`factory.tasks`)
 - preview sync|url|env                                                              : per-task port allocation & Caddy dynamic routing (`factory.preview`)
 - sandbox create|list|rm|prune                                                      : disposable verification sandbox worktrees (`factory.tasks`)
 - launch, followup, quota                                                           : model selection, Orca session launch, and same-context follow-up (`factory.launch`)
@@ -163,6 +163,23 @@ def cmd_pr_edit(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def cmd_land(args: argparse.Namespace) -> int:
+    code, result = tasks.land_tasks(
+        _resolve_repo(args),
+        task_ids=args.task,
+        strategy=args.strategy,
+        pr_method=args.pr_method,
+        into=args.into,
+        remote=args.remote,
+        retry_failed_check=args.retry_failed_check,
+        dry_run=args.dry_run,
+        keep_worktree=args.keep_worktree,
+        ignore_active_preview=args.ignore_active_preview,
+    )
+    _dump(result)
+    return code
 
 
 def cmd_close(args: argparse.Namespace) -> int:
@@ -433,6 +450,19 @@ def main() -> int:
     p_pr_edit.add_argument("--title", default=None)
     p_pr_edit.add_argument("--body-file", default=None)
     p_pr_edit.set_defaults(func=cmd_pr_edit)
+
+    p_la_cmd = sub.add_parser("land", help="Verify against latest target (with Fast-Path) and land one or more approved tasks serially")
+    _add_repo_arg(p_la_cmd)
+    p_la_cmd.add_argument("--task", action="append", required=True, help="Task ID to land (repeatable; processed serially)")
+    p_la_cmd.add_argument("--strategy", choices=("auto", "pr", "local"), default="auto")
+    p_la_cmd.add_argument("--pr-method", choices=("squash", "merge", "rebase"), default=None)
+    p_la_cmd.add_argument("--into", default=None)
+    p_la_cmd.add_argument("--remote", default="origin")
+    p_la_cmd.add_argument("--retry-failed-check", type=int, default=None)
+    p_la_cmd.add_argument("--dry-run", action="store_true", help="Run conflict/Fast-Path/merge checks without merging or closing")
+    p_la_cmd.add_argument("--keep-worktree", action="store_true", help="Keep worktree on local merge")
+    p_la_cmd.add_argument("--ignore-active-preview", action="store_true", help="Proceed even if preview ports are listening")
+    p_la_cmd.set_defaults(func=cmd_land)
 
     p_cl = sub.add_parser("close", help="Close a task (merged-local, merged-pr, or discarded) and clean up worktree, branch, and active docs")
     _add_repo_arg(p_cl)

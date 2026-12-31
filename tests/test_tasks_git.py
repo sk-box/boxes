@@ -6,12 +6,14 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
@@ -26,7 +28,7 @@ from helpers import (
     run_git,
 )
 
-from factory import tasks
+from factory import layout, tasks
 
 
 class _IsolatedGitOpsTestCase(unittest.TestCase):
@@ -800,6 +802,802 @@ class TaskScopedWrapperAndSyncTests(_IsolatedGitOpsTestCase):
         self.assertIn("pnpm test", removed["config"]["checks"])
         self.assertNotIn("preMergeChecks", removed["config"])
         self.assertEqual(removed["autonomy"], "auto")
+
+    def test_land_local_fast_path_and_non_ancestor_forces_merge_check(self) -> None:
+        counter = self.repo / ".counter.txt"
+        check_cmd = (
+            f'python3 -c "from pathlib import Path; p=Path({str(counter)!r}); '
+            'p.write_text(str(int(p.read_text())+1 if p.exists() else 1))"'
+        )
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-check", check_cmd])
+
+        # Task A starts from current main, finishes with full checks, and lands via Fast-Path (0 extra check runs).
+        ta = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-FP-A", "--title", "fast path A"]).stdout)
+        wta = Path(ta["worktreePath"])
+        (wta / "a.txt").write_text("a\n", encoding="utf-8")
+        fin_a = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-FP-A"]).stdout)
+        self.assertTrue(fin_a["verifiedFullChecks"])
+        self.assertEqual(fin_a["verifiedHeadSha"], fin_a["commitSha"])
+        self.assertEqual(int(counter.read_text()), 1)
+
+        # Task B starts from the SAME old main BEFORE Task A lands.
+        tb = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-FP-B", "--title", "stale base B"]).stdout)
+        wtb = Path(tb["worktreePath"])
+        (wtb / "b.txt").write_text("b\n", encoding="utf-8")
+
+        land_a = json.loads(run_factory_git(["land", "--repo", str(self.repo), "--task", "T-FP-A"]).stdout)
+        self.assertTrue(land_a["ok"])
+        self.assertEqual(land_a["results"][0]["status"], "landed")
+        self.assertEqual(land_a["results"][0]["verification"], "fast-path")
+        self.assertEqual(int(counter.read_text()), 1)  # Fast-Path did not re-run checks
+
+        # Task B finishes WITHOUT rebasing after Task A already moved main -> main is NOT an ancestor of B's HEAD.
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-FP-B"])
+        self.assertEqual(int(counter.read_text()), 2)
+
+        land_b = json.loads(run_factory_git(["land", "--repo", str(self.repo), "--task", "T-FP-B"]).stdout)
+        self.assertTrue(land_b["ok"])
+        self.assertEqual(land_b["results"][0]["status"], "landed")
+        self.assertEqual(land_b["results"][0]["verification"], "merged-check")
+        self.assertEqual(int(counter.read_text()), 3)  # Merged check ran once on combined tree
+
+    def test_land_blocks_semantic_conflict_and_restores_branch_cleanly(self) -> None:
+        (self.repo / "calc.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+        (self.repo / "test_calc.py").write_text(
+            "import unittest\nfrom calc import greet\nclass T(unittest.TestCase):\n    def test_g(self): self.assertEqual(greet(), 'hi')\n",
+            encoding="utf-8",
+        )
+        run_git(["add", "calc.py", "test_calc.py"], self.repo)
+        run_git(["commit", "-m", "add calc"], self.repo)
+        run_factory_git(
+            [
+                "config",
+                "set",
+                "--repo",
+                str(self.repo),
+                "--clear-checks",
+                "--add-pre-merge-check",
+                "python3 -m unittest discover -s . -p 'test_*.py' -q",
+            ]
+        )
+
+        # Task 1 changes greet() signature + updates test_calc.py
+        t1 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-SEM-1", "--title", "sig change"]).stdout)
+        wt1 = Path(t1["worktreePath"])
+        (wt1 / "calc.py").write_text("def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+        (wt1 / "test_calc.py").write_text(
+            "import unittest\nfrom calc import greet\nclass T(unittest.TestCase):\n    def test_g(self): self.assertEqual(greet('x'), 'hi x')\n",
+            encoding="utf-8",
+        )
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-SEM-1"])
+
+        # Task 2 adds a separate file calling old greet() with 0 args (ZERO text conflict with Task 1!)
+        t2 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-SEM-2", "--title", "new caller"]).stdout)
+        wt2 = Path(t2["worktreePath"])
+        (wt2 / "test_caller.py").write_text(
+            "import unittest\nfrom calc import greet\nclass T2(unittest.TestCase):\n    def test_c(self): self.assertEqual(greet(), 'hi')\n",
+            encoding="utf-8",
+        )
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-SEM-2"])
+
+        # Land both serially: T-SEM-1 lands, T-SEM-2 fails semantic check after clean temporary merge!
+        res = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-SEM-1", "--task", "T-SEM-2"], check=False)
+        self.assertEqual(res.returncode, 1)
+        payload = json.loads(res.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["results"][0]["status"], "landed")
+        self.assertEqual(payload["results"][1]["status"], "check_failed")
+        self.assertEqual(payload["results"][1]["failedStage"], "preMergeCheck")
+
+        # Main must NOT contain broken test_caller.py, and T-SEM-2 worktree must be cleanly restored on its branch.
+        self.assertFalse((self.repo / "test_caller.py").exists())
+        cur_branch = run_git(["branch", "--show-current"], wt2).stdout.strip()
+        self.assertEqual(cur_branch, t2["branch"])
+        self.assertEqual(run_git(["status", "--porcelain"], wt2).stdout.strip(), "")
+        self.assertNotIn("landingRecovery", tasks.load_tasks(self.repo)["T-SEM-2"])
+
+    def test_land_multi_task_skips_conflict_and_lands_remaining(self) -> None:
+        (self.repo / "shared.txt").write_text("base\n", encoding="utf-8")
+        run_git(["add", "shared.txt"], self.repo)
+        run_git(["commit", "-m", "add shared"], self.repo)
+
+        t1 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-C1", "--title", "c1"]).stdout)
+        t2 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-C2", "--title", "c2"]).stdout)
+        t3 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-C3", "--title", "c3"]).stdout)
+
+        (Path(t1["worktreePath"]) / "shared.txt").write_text("from t1\n", encoding="utf-8")
+        (Path(t2["worktreePath"]) / "shared.txt").write_text("from t2\n", encoding="utf-8")
+        (Path(t3["worktreePath"]) / "independent.txt").write_text("from t3\n", encoding="utf-8")
+
+        for tid in ("T-C1", "T-C2", "T-C3"):
+            run_factory_git(["finish", "--repo", str(self.repo), "--task", tid])
+
+        res = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-C1", "--task", "T-C2", "--task", "T-C3"], check=False)
+        self.assertEqual(res.returncode, 1)
+        payload = json.loads(res.stdout)
+        self.assertEqual([r["status"] for r in payload["results"]], ["landed", "conflict", "landed"])
+        self.assertIn("shared.txt", payload["results"][1]["conflictFiles"])
+        self.assertEqual(payload["summary"]["landed"], 2)
+        self.assertEqual(payload["summary"]["conflict"], 1)
+        self.assertTrue((self.repo / "independent.txt").is_file())
+
+    def test_land_sigkill_recovery_and_active_land_lock_guard(self) -> None:
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-REC", "--title", "recover"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "r.txt").write_text("ok\n", encoding="utf-8")
+        fin = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-REC"]).stdout)
+        orig_sha = fin["commitSha"]
+
+        # Simulate interrupted `land`: detached HEAD + landingRecovery marker in tasks.json
+        run_git(["checkout", "--detach", orig_sha], wt)
+        all_tasks = tasks.load_tasks(self.repo)
+        all_tasks["T-REC"]["landingRecovery"] = {"branch": t["branch"], "headSha": orig_sha, "startedAt": "2026-12-31T00:00:00+00:00"}
+        tasks.save_tasks(self.repo, all_tasks)
+
+        # While another process holds land.lock, finish must fail fast and NOT disturb the detached worktree.
+        with layout.land_lock(self.repo):
+            blocked = run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-REC"], check=False)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("active `factory-git land`", blocked.stderr + blocked.stdout)
+            self.assertEqual(run_git(["branch", "--show-current"], wt).stdout.strip(), "")
+
+        # Once land.lock is released (process dead), land --dry-run auto-recovers back to branch and clears marker.
+        dry = json.loads(run_factory_git(["land", "--repo", str(self.repo), "--task", "T-REC", "--dry-run"]).stdout)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["results"][0]["status"], "verified")
+        self.assertEqual(run_git(["branch", "--show-current"], wt).stdout.strip(), t["branch"])
+        self.assertNotIn("landingRecovery", tasks.load_tasks(self.repo)["T-REC"])
+
+    def test_land_blocks_active_preview_ports_ipv4_and_ipv6(self) -> None:
+        import socket
+
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-PV", "--title", "preview check"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "pv.txt").write_text("v1\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-PV"])
+
+        # Advance main so Fast-Path does not trigger and Step C preview check runs.
+        (self.repo / "other.txt").write_text("main advance\n", encoding="utf-8")
+        run_git(["add", "other.txt"], self.repo)
+        run_git(["commit", "-m", "advance main"], self.repo)
+
+        # Test IPv4 listener and (when supported) IPv6 ::1 listener.
+        families = [(socket.AF_INET, "127.0.0.1")]
+        try:
+            s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s6.bind(("::1", 0))
+            s6.close()
+            families.append((socket.AF_INET6, "::1"))
+        except OSError:
+            pass
+
+        for fam, host in families:
+            with self.subTest(host=host):
+                srv = socket.socket(fam, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind((host, 0))
+                srv.listen(1)
+                port = srv.getsockname()[1]
+                try:
+                    all_tasks = tasks.load_tasks(self.repo)
+                    all_tasks["T-PV"]["preview"] = {"ports": {"web": port}}
+                    tasks.save_tasks(self.repo, all_tasks)
+
+                    blocked = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-PV", "--dry-run"], check=False)
+                    self.assertEqual(blocked.returncode, 1)
+                    payload = json.loads(blocked.stdout)
+                    self.assertEqual(payload["results"][0]["status"], "blocked_active_preview")
+                    self.assertIn(port, payload["results"][0]["activePreviewPorts"])
+
+                    allowed = json.loads(
+                        run_factory_git(
+                            ["land", "--repo", str(self.repo), "--task", "T-PV", "--dry-run", "--ignore-active-preview"]
+                        ).stdout
+                    )
+                    self.assertTrue(allowed["ok"])
+                    self.assertEqual(allowed["results"][0]["status"], "verified")
+                finally:
+                    srv.close()
+
+    def test_land_pr_preflight_guards_and_merges_without_delete_branch(self) -> None:
+        bare = self.base / "origin.git"
+        run_git(["init", "--bare", str(bare)], self.base)
+        run_git(["remote", "add", "origin", str(bare)], self.repo)
+        run_git(["push", "-u", "origin", "main"], self.repo)
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-protected-branch", "release"])
+
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-PR", "--title", "pr land"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "pr_file.txt").write_text("hello\n", encoding="utf-8")
+        fin = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-PR"]).stdout)
+        run_factory_git(["push", "--repo", str(self.repo), "--task", "T-PR"])
+        head_sha = fin["commitSha"]
+
+        all_tasks = tasks.load_tasks(self.repo)
+        all_tasks["T-PR"]["pr"] = "https://github.com/example/repo/pull/42"
+        tasks.save_tasks(self.repo, all_tasks)
+
+        shim_dir = self.base / "bin"
+        shim_dir.mkdir()
+        gh_log = self.base / "gh_args.log"
+        gh_state = self.base / "gh_state.json"
+        gh_script = shim_dir / "gh"
+        gh_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, subprocess, sys\n"
+            f"log_path = {str(gh_log)!r}\n"
+            f"state_path = {str(gh_state)!r}\n"
+            f"bare = {str(bare)!r}\n"
+            "args = sys.argv[1:]\n"
+            "with open(log_path, 'a') as f: f.write(json.dumps(args) + '\\n')\n"
+            "st = json.loads(open(state_path).read())\n"
+            "if args[:2] == ['pr', 'view']:\n"
+            "    print(json.dumps(st['view']))\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['pr', 'merge']:\n"
+            "    if '--delete-branch' in args:\n"
+            "        sys.stderr.write('unexpected --delete-branch flag')\n"
+            "        sys.exit(2)\n"
+            "    if '--match-head-commit' not in args:\n"
+            "        sys.stderr.write('missing --match-head-commit flag')\n"
+            "        sys.exit(3)\n"
+            "    idx = args.index('--match-head-commit')\n"
+            "    if idx + 1 >= len(args) or args[idx + 1] != st['mergeTargetSha']:\n"
+            "        sys.stderr.write('mismatched --match-head-commit sha')\n"
+            "        sys.exit(4)\n"
+            "    if st.get('updateOrigin', True):\n"
+            "        subprocess.run(['git', '--git-dir', bare, 'update-ref', 'refs/heads/main', st['mergeTargetSha']], check=True)\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        gh_script.chmod(0o755)
+        env = {**os.environ, "PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"}
+
+        # 1) Protected base branch on PR is rejected in Step 1 before checks/merge.
+        gh_state.write_text(
+            json.dumps({"view": {"state": "OPEN", "isDraft": False, "baseRefName": "release", "headRefOid": head_sha}, "mergeTargetSha": head_sha}),
+            encoding="utf-8",
+        )
+        p_prot = subprocess.run(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-PR"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p_prot.returncode, 1)
+        self.assertEqual(json.loads(p_prot.stdout)["results"][0]["status"], "blocked_protected_target")
+
+        # 2) Diverged PR headRefOid is rejected in Step 1.
+        gh_state.write_text(
+            json.dumps({"view": {"state": "OPEN", "isDraft": False, "baseRefName": "main", "headRefOid": "0" * 40}, "mergeTargetSha": head_sha}),
+            encoding="utf-8",
+        )
+        p_div = subprocess.run(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-PR"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p_div.returncode, 1)
+        self.assertEqual(json.loads(p_div.stdout)["results"][0]["status"], "blocked_remote_diverged")
+
+        # 2b) Draft PR is rejected in Step 1.
+        gh_state.write_text(
+            json.dumps({"view": {"state": "OPEN", "isDraft": True, "baseRefName": "main", "headRefOid": head_sha}, "mergeTargetSha": head_sha}),
+            encoding="utf-8",
+        )
+        p_draft = subprocess.run(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-PR"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p_draft.returncode, 1)
+        self.assertEqual(json.loads(p_draft.stdout)["results"][0]["status"], "blocked_pr_draft")
+
+        # 3) If gh pr merge succeeds but local close detects loss, report merged_close_failed without retrying merge.
+        gh_state.write_text(
+            json.dumps(
+                {
+                    "view": {
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "baseRefName": "main",
+                        "headRefOid": head_sha,
+                        "mergeCommit": {"oid": head_sha},
+                    },
+                    "mergeTargetSha": head_sha,
+                    "updateOrigin": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        p_cf = subprocess.run(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-PR"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p_cf.returncode, 1)
+        self.assertEqual(json.loads(p_cf.stdout)["results"][0]["status"], "merged_close_failed")
+        merge_calls = [ln for ln in gh_log.read_text(encoding="utf-8").splitlines() if '"merge"' in ln]
+        self.assertEqual(len(merge_calls), 1)
+
+        # 4) Clean PR land succeeds without --delete-branch, closes task, and deletes remote branch.
+        gh_state.write_text(
+            json.dumps(
+                {
+                    "view": {
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "baseRefName": "main",
+                        "headRefOid": head_sha,
+                        "mergeCommit": {"oid": head_sha},
+                    },
+                    "mergeTargetSha": head_sha,
+                    "updateOrigin": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        p_ok = subprocess.run(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-PR"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+        out = json.loads(p_ok.stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["results"][0]["status"], "landed")
+        self.assertEqual(out["results"][0]["verification"], "fast-path")
+        self.assertEqual(out["results"][0]["mergeSha"], head_sha)
+        self.assertFalse(wt.exists())
+        ls_rem = run_git(["ls-remote", "--heads", str(bare), t["branch"]], self.repo).stdout.strip()
+        self.assertEqual(ls_rem, "")
+
+    def test_land_local_dirty_main_repo_and_opt_in_flaky_retry(self) -> None:
+        (self.repo / "tracked.txt").write_text("v0\n", encoding="utf-8")
+        run_git(["add", "tracked.txt"], self.repo)
+        run_git(["commit", "-m", "add tracked"], self.repo)
+
+        flag = self.base / "flaky.flag"
+        flaky_cmd = (
+            f'python3 -c "import sys; from pathlib import Path; p=Path({str(flag)!r}); '
+            'first = not p.exists(); p.write_text(\'1\'); sys.exit(1 if first else 0)"'
+        )
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-FLK", "--title", "flaky"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "f.txt").write_text("f\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-FLK"])
+
+        # Advance main + add flaky check so Step C runs
+        (self.repo / "m2.txt").write_text("m2\n", encoding="utf-8")
+        run_git(["add", "m2.txt"], self.repo)
+        run_git(["commit", "-m", "advance main"], self.repo)
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-check", flaky_cmd])
+
+        # Dirty tracked file in main checkout blocks local land before checks run.
+        (self.repo / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+        dirty_res = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-FLK"], check=False)
+        self.assertEqual(dirty_res.returncode, 1)
+        self.assertEqual(json.loads(dirty_res.stdout)["results"][0]["status"], "blocked_dirty_main_repo")
+        self.assertFalse(flag.exists())  # Checks never ran!
+        (self.repo / "tracked.txt").write_text("v0\n", encoding="utf-8")
+
+        # Default retry=0 fails on first attempt
+        fail0 = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-FLK"], check=False)
+        self.assertEqual(fail0.returncode, 1)
+        self.assertEqual(json.loads(fail0.stdout)["results"][0]["status"], "check_failed")
+
+        # Reset flag and run with --retry-failed-check 1 -> succeeds and records flakyRetries
+        flag.unlink()
+        ok1 = json.loads(
+            run_factory_git(["land", "--repo", str(self.repo), "--task", "T-FLK", "--retry-failed-check", "1"]).stdout
+        )
+        self.assertTrue(ok1["ok"])
+        self.assertEqual(ok1["results"][0]["status"], "landed")
+        self.assertEqual(len(ok1["results"][0]["flakyRetries"]), 1)
+
+    def test_close_respects_active_land_lock_and_recovers_stale_landing_state(self) -> None:
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-CL-REC", "--title", "close rec"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "c.txt").write_text("c\n", encoding="utf-8")
+        fin = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-CL-REC"]).stdout)
+        orig_sha = fin["commitSha"]
+
+        # Simulate interrupted `land`: detached HEAD + landingRecovery marker
+        run_git(["checkout", "--detach", orig_sha], wt)
+        all_tasks = tasks.load_tasks(self.repo)
+        all_tasks["T-CL-REC"]["landingRecovery"] = {"branch": t["branch"], "headSha": orig_sha, "startedAt": "2026-12-31T00:00:00+00:00"}
+        tasks.save_tasks(self.repo, all_tasks)
+
+        # While land.lock is held, close must fail fast and leave detached worktree untouched.
+        with layout.land_lock(self.repo):
+            blocked = run_factory_git(["close", "--repo", str(self.repo), "--task", "T-CL-REC", "--outcome", "merged-local"], check=False)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("active `factory-git land`", blocked.stderr + blocked.stdout)
+            self.assertTrue(wt.exists())
+
+        # Once land.lock is free, close recovers detached HEAD and merges cleanly.
+        closed = json.loads(run_factory_git(["close", "--repo", str(self.repo), "--task", "T-CL-REC", "--outcome", "merged-local"]).stdout)
+        self.assertEqual(closed["status"], "merged")
+        self.assertFalse(wt.exists())
+        self.assertTrue((self.repo / "c.txt").is_file())
+
+    def test_land_local_blocks_if_task_branch_moves_during_verification(self) -> None:
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-HM", "--title", "head move"]).stdout)
+        wt = Path(t["worktreePath"])
+        (wt / "hm.txt").write_text("v1\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-HM"])
+
+        # Advance main so Step C runs; during Step C, a check command secretly advances refs/heads/<branch> to a new commit.
+        (self.repo / "adv.txt").write_text("adv\n", encoding="utf-8")
+        run_git(["add", "adv.txt"], self.repo)
+        run_git(["commit", "-m", "advance main"], self.repo)
+
+        branch = t["branch"]
+        mutate_cmd = (
+            f"python3 -c \"import subprocess; "
+            f"tree = subprocess.check_output(['git', 'rev-parse', '{branch}^{{tree}}'], text=True).strip(); "
+            f"parent = subprocess.check_output(['git', 'rev-parse', '{branch}'], text=True).strip(); "
+            f"new_sha = subprocess.check_output(['git', 'commit-tree', tree, '-p', parent, '-m', 'sneaky'], text=True).strip(); "
+            f"subprocess.check_call(['git', 'update-ref', 'refs/heads/{branch}', new_sha])\""
+        )
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-check", mutate_cmd])
+
+        res = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-HM"], check=False)
+        self.assertEqual(res.returncode, 1)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["results"][0]["status"], "blocked_head_moved")
+        self.assertFalse((self.repo / "hm.txt").exists())
+
+    def test_land_pr_non_origin_remote_and_missing_gh_and_bool_retry_config(self) -> None:
+        bare = self.base / "upstream.git"
+        run_git(["init", "--bare", str(bare)], self.base)
+        run_git(["remote", "add", "upstream", str(bare)], self.repo)
+        run_git(["push", "-u", "upstream", "main"], self.repo)
+
+        # Also test bool retryFailedCheck in factory.json is ignored (treated as 0, not 1)
+        cfg_path = self.repo / "factory.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["land"] = {"retryFailedCheck": True}
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        t1 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-UP1", "--title", "up1"]).stdout)
+        wt1 = Path(t1["worktreePath"])
+        (wt1 / "up1.txt").write_text("up1\n", encoding="utf-8")
+        fin1 = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-UP1"]).stdout)
+        run_factory_git(["push", "--repo", str(self.repo), "--task", "T-UP1", "--remote", "upstream"])
+        head1 = fin1["commitSha"]
+
+        t2 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-UP2", "--title", "up2"]).stdout)
+        wt2 = Path(t2["worktreePath"])
+        (wt2 / "up2.txt").write_text("up2\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-UP2"])
+
+        all_tasks = tasks.load_tasks(self.repo)
+        all_tasks["T-UP1"]["pr"] = "https://github.com/example/repo/pull/99"
+        tasks.save_tasks(self.repo, all_tasks)
+
+        # Missing `gh` on PATH returns structured JSON error (not FileNotFoundError) AND still lands local T-UP2!
+        empty_bin = self.base / "empty_bin"
+        empty_bin.mkdir()
+        git_dir = str(Path(os.path.realpath(subprocess.check_output(["which", "git"], text=True).strip())).parent)
+        py_dir = str(Path(sys.executable).resolve().parent)
+        env_no_gh = {**os.environ, "PATH": f"{empty_bin}:{py_dir}:{git_dir}"}
+        if shutil.which("gh", path=env_no_gh["PATH"]) is None:
+            p_nogh = subprocess.run(
+                [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-UP1", "--task", "T-UP2", "--remote", "upstream"],
+                capture_output=True,
+                text=True,
+                env=env_no_gh,
+            )
+            self.assertEqual(p_nogh.returncode, 1)
+            payload_nogh = json.loads(p_nogh.stdout)
+            self.assertEqual(payload_nogh["results"][0]["status"], "error")
+            self.assertIn("gh", payload_nogh["results"][0]["detail"])
+            self.assertEqual(payload_nogh["results"][1]["status"], "landed")
+
+        # Now land T-UP1 via non-origin remote `upstream` with fake `gh` shim
+        shim_dir = self.base / "shim_up"
+        shim_dir.mkdir()
+        gh_script = shim_dir / "gh"
+        gh_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, subprocess, sys\n"
+            f"bare = {str(bare)!r}\n"
+            f"head = {head1!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['pr', 'view']:\n"
+            "    print(json.dumps({'state': 'OPEN', 'isDraft': False, 'baseRefName': 'main', 'headRefOid': head, 'mergeCommit': {'oid': head}}))\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['pr', 'merge']:\n"
+            "    subprocess.run(['git', '--git-dir', bare, 'update-ref', 'refs/heads/main', head], check=True)\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        gh_script.chmod(0o755)
+        env_up = {**os.environ, "PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"}
+        p_up = subprocess.run(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-UP1", "--remote", "upstream"],
+            capture_output=True,
+            text=True,
+            env=env_up,
+        )
+        self.assertEqual(p_up.returncode, 0, p_up.stdout + p_up.stderr)
+        out_up = json.loads(p_up.stdout)
+        self.assertEqual(out_up["results"][0]["status"], "landed")
+        self.assertFalse(wt1.exists())
+
+    def test_land_preserves_tracked_hook_wiring_and_gpgsign_and_case_insensitive_protected(self) -> None:
+        # 1) Tracked .codex/hooks.json in repo must retain factory-hook wiring after Step C checkout --force
+        (self.repo / ".codex").mkdir(exist_ok=True)
+        (self.repo / ".codex" / "hooks.json").write_text('{"description":"project","hooks":{}}\n', encoding="utf-8")
+        run_git(["add", "-f", ".codex/hooks.json"], self.repo)
+        run_git(["commit", "-m", "track codex hooks"], self.repo)
+
+        t = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-WIR", "--title", "wiring"]).stdout)
+        wt = Path(t["worktreePath"])
+        self.assertIn("factory-hook", (wt / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+        (wt / "w.txt").write_text("w\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-WIR"])
+
+        # Advance main so Step C runs
+        (self.repo / "adv_w.txt").write_text("adv\n", encoding="utf-8")
+        run_git(["add", "adv_w.txt"], self.repo)
+        run_git(["commit", "-m", "advance main"], self.repo)
+
+        # 2) Global commit.gpgsign=true + failing gpg.program must NOT break Step C temporary merge
+        fake_gitconfig = self.base / "gpg.gitconfig"
+        fake_gitconfig.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n", encoding="utf-8")
+        env_gpg = {**os.environ, "GIT_CONFIG_GLOBAL": str(fake_gitconfig)}
+        res_dry = subprocess.run(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-WIR", "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=env_gpg,
+        )
+        self.assertEqual(res_dry.returncode, 0, res_dry.stdout + res_dry.stderr)
+        self.assertEqual(json.loads(res_dry.stdout)["results"][0]["status"], "verified")
+        self.assertIn("factory-hook", (wt / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+
+        # 3) Case-insensitive `--into Main` must still be blocked when protectedBranches includes `main`
+        # (Explicitly set core.ignorecase=true so this also tests the casefold guard deterministically on Linux CI.)
+        run_git(["config", "core.ignorecase", "true"], self.repo)
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-protected-branch", "main"])
+        res_case = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-WIR", "--into", "Main"], check=False)
+        self.assertEqual(res_case.returncode, 1)
+        self.assertEqual(json.loads(res_case.stdout)["results"][0]["status"], "blocked_protected_target")
+
+        # 4) Recovery after interrupted land also rewires tracked .codex/hooks.json
+        run_git(["checkout", "--force", "--detach", run_git(["rev-parse", "HEAD"], wt).stdout.strip()], wt)
+        self.assertNotIn("factory-hook", (wt / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+        all_t = tasks.load_tasks(self.repo)
+        all_t["T-WIR"]["landingRecovery"] = {"branch": t["branch"], "headSha": all_t["T-WIR"]["commitSha"], "startedAt": "2026-12-31T00:00:00+00:00"}
+        tasks.save_tasks(self.repo, all_t)
+        rec_dry = json.loads(
+            run_factory_git(["land", "--repo", str(self.repo), "--task", "T-WIR", "--into", "main", "--dry-run"], check=False).stdout
+        )
+        # Clear protected main to run recovery dry-run
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--remove-protected-branch", "main"])
+        rec_dry = json.loads(run_factory_git(["land", "--repo", str(self.repo), "--task", "T-WIR", "--dry-run"]).stdout)
+        self.assertEqual(rec_dry["results"][0]["status"], "verified")
+        self.assertIn("factory-hook", (wt / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+
+        # 5) Non-conflict temporary merge failure returns `error` (not `conflict`)
+        orig_run = tasks._run
+
+        def _fail_temp_merge(cmd, cwd, check=True, env=None):
+            if len(cmd) >= 2 and cmd[0] == "git" and "merge" in cmd and "--no-ff" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal: simulated non-conflict merge failure\n")
+            return orig_run(cmd, cwd, check=check, env=env)
+
+        with mock.patch.object(tasks, "_run", side_effect=_fail_temp_merge):
+            code_err, res_err = tasks.land_tasks(self.repo, ["T-WIR"], dry_run=True)
+        self.assertEqual(code_err, 1)
+        self.assertEqual(res_err["results"][0]["status"], "error")
+        self.assertIn("simulated non-conflict merge failure", res_err["results"][0]["detail"])
+
+    def test_land_fast_path_requires_full_checks_and_matching_check_config(self) -> None:
+        # 1) finish --check override sets verifiedFullChecks=False -> land must run merged-check even when ancestor matches!
+        t1 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-OVR", "--title", "override"]).stdout)
+        wt1 = Path(t1["worktreePath"])
+        (wt1 / "o.txt").write_text("o\n", encoding="utf-8")
+        fin1 = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-OVR", "--check", "true"]).stdout)
+        self.assertFalse(fin1["verifiedFullChecks"])
+        dry1 = json.loads(run_factory_git(["land", "--repo", str(self.repo), "--task", "T-OVR", "--dry-run"]).stdout)
+        self.assertEqual(dry1["results"][0]["verification"], "merged-check")
+
+        # 2) Same ancestor & same HEAD, but new check added to factory.json after finish -> must run merged-check!
+        t2 = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-CFG", "--title", "cfg drift"]).stdout)
+        wt2 = Path(t2["worktreePath"])
+        (wt2 / "c2.txt").write_text("c2\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-CFG"])
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-check", "true"])
+        dry2 = json.loads(run_factory_git(["land", "--repo", str(self.repo), "--task", "T-CFG", "--dry-run"]).stdout)
+        self.assertEqual(dry2["results"][0]["verification"], "merged-check")
+
+    def test_land_base_moved_recheck_and_rebase_recovery(self) -> None:
+        # 1) Rebase recovers stale landingRecovery + detached HEAD cleanly
+        tr = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-RBR", "--title", "rebase rec"]).stdout)
+        wtr = Path(tr["worktreePath"])
+        (wtr / "rb.txt").write_text("rb\n", encoding="utf-8")
+        fin_r = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-RBR"]).stdout)
+        run_git(["checkout", "--detach", fin_r["commitSha"]], wtr)
+        all_t = tasks.load_tasks(self.repo)
+        all_t["T-RBR"]["landingRecovery"] = {"branch": tr["branch"], "headSha": fin_r["commitSha"], "startedAt": "2026-12-31T00:00:00+00:00"}
+        tasks.save_tasks(self.repo, all_t)
+
+        reb = json.loads(run_factory_git(["rebase", "--repo", str(self.repo), "--task", "T-RBR", "--no-fetch"]).stdout)
+        self.assertTrue(reb["rebased"])
+        self.assertEqual(run_git(["branch", "--show-current"], wtr).stdout.strip(), tr["branch"])
+        self.assertNotIn("landingRecovery", tasks.load_tasks(self.repo)["T-RBR"])
+
+        # 2) Base moving twice during Step C triggers Step D recheck and exits with status `base_moved`
+        tb = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-BM", "--title", "base move"]).stdout)
+        wtb = Path(tb["worktreePath"])
+        (wtb / "bm.txt").write_text("bm\n", encoding="utf-8")
+        run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-BM"])
+
+        # Move main once so Step C runs; check command advances main every time Step C executes
+        (self.repo / "bm0.txt").write_text("0\n", encoding="utf-8")
+        run_git(["add", "bm0.txt"], self.repo)
+        run_git(["commit", "-m", "m0"], self.repo)
+        bump_cmd = (
+            f"python3 -c \"import subprocess; "
+            f"tree = subprocess.check_output(['git', '-C', {str(self.repo)!r}, 'rev-parse', 'refs/heads/main^{{tree}}'], text=True).strip(); "
+            f"parent = subprocess.check_output(['git', '-C', {str(self.repo)!r}, 'rev-parse', 'refs/heads/main'], text=True).strip(); "
+            f"sha = subprocess.check_output(['git', '-C', {str(self.repo)!r}, 'commit-tree', tree, '-p', parent, '-m', 'bump'], text=True).strip(); "
+            f"subprocess.check_call(['git', '-C', {str(self.repo)!r}, 'update-ref', 'refs/heads/main', sha])\""
+        )
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-check", bump_cmd])
+        bm_res = run_factory_git(["land", "--repo", str(self.repo), "--task", "T-BM"], check=False)
+        self.assertEqual(bm_res.returncode, 1)
+        self.assertEqual(json.loads(bm_res.stdout)["results"][0]["status"], "base_moved")
+        self.assertFalse((self.repo / "bm.txt").exists())
+
+    def test_finish_unrelated_task_succeeds_during_land_and_same_task_never_records_detached_merge(self) -> None:
+        started_flag = self.base / "land_stepc_started.flag"
+        release_flag = self.base / "land_stepc_release.flag"
+        gate_script = self.base / "land_gate.py"
+        gate_script.write_text(
+            "import time\n"
+            "from pathlib import Path\n"
+            f"Path({str(started_flag)!r}).write_text('1', encoding='utf-8')\n"
+            f"rel = Path({str(release_flag)!r})\n"
+            "deadline = time.time() + 10\n"
+            "while not rel.exists() and time.time() < deadline:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        gate_cmd = f"{sys.executable} {gate_script}"
+
+        # Task X ready for land; Task Y still open with uncommitted work
+        tx = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-LX", "--title", "land X"]).stdout)
+        wtx = Path(tx["worktreePath"])
+        (wtx / "x.txt").write_text("x\n", encoding="utf-8")
+        fin_x = json.loads(run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-LX"]).stdout)
+
+        ty = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-LY", "--title", "finish Y"]).stdout)
+        wty = Path(ty["worktreePath"])
+        (wty / "y.txt").write_text("y\n", encoding="utf-8")
+
+        # Advance main + add gate_cmd to preMergeChecks so T-LX enters Step C and pauses
+        (self.repo / "adv_xy.txt").write_text("adv\n", encoding="utf-8")
+        run_git(["add", "adv_xy.txt"], self.repo)
+        run_git(["commit", "-m", "advance main"], self.repo)
+        run_factory_git(["config", "set", "--repo", str(self.repo), "--add-pre-merge-check", gate_cmd])
+
+        # Start T-LX land --dry-run in background and wait until Step C is active (wtx detached)
+        land_proc = subprocess.Popen(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-LX", "--dry-run"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while not started_flag.exists() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started_flag.exists(), "land Step C did not start")
+
+            # Launch unrelated T-LY finish AND same-task T-LX finish concurrently while T-LX land holds premerge_lock
+            fin_y_proc = subprocess.Popen(
+                [str(layout.GIT_BIN), "finish", "--repo", str(self.repo), "--task", "T-LY", "--check", "true"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            fin_x_proc = subprocess.Popen(
+                [str(layout.GIT_BIN), "finish", "--repo", str(self.repo), "--task", "T-LX", "--check", "true"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.3)
+            # Release land Step C
+            release_flag.write_text("go", encoding="utf-8")
+
+            land_out, land_err = land_proc.communicate(timeout=15)
+            fy_out, fy_err = fin_y_proc.communicate(timeout=15)
+            fx_out, fx_err = fin_x_proc.communicate(timeout=15)
+
+            self.assertEqual(land_proc.returncode, 0, land_out + land_err)
+            # Unrelated T-LY finish MUST succeed (not fail due to T-LX land!)
+            self.assertEqual(fin_y_proc.returncode, 0, fy_out + fy_err)
+            self.assertEqual(tasks.load_tasks(self.repo)["T-LY"]["status"], "ready_for_merge")
+            # Same-task T-LX finish launched during Step C is rejected immediately by the active-land guard
+            self.assertNotEqual(fin_x_proc.returncode, 0)
+            self.assertIn("active `factory-git land`", fx_out + fx_err)
+            rec_x = tasks.load_tasks(self.repo)["T-LX"]
+            self.assertEqual(rec_x["commitSha"], fin_x["commitSha"])
+            self.assertEqual(rec_x["verifiedHeadSha"], fin_x["commitSha"])
+        finally:
+            release_flag.write_text("go", encoding="utf-8")
+            if land_proc.poll() is None:
+                land_proc.kill()
+                land_proc.wait()
+
+        # Also test `finish` starting BEFORE `land` Step C (so finish passes entry check, then waits on premerge_lock
+        # while land detaches/merges/restores T-LX -> finish must record T-LX's branch SHA, never the temp merge SHA).
+        started_flag.unlink(missing_ok=True)
+        release_flag.unlink(missing_ok=True)
+        fin_pre_script = self.base / "fin_pre.py"
+        fin_pre_script.write_text(
+            "import time\n"
+            "from pathlib import Path\n"
+            f"st = Path({str(started_flag)!r})\n"
+            "deadline = time.time() + 10\n"
+            "while not st.exists() and time.time() < deadline:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        fin_early = subprocess.Popen(
+            [str(layout.GIT_BIN), "finish", "--repo", str(self.repo), "--task", "T-LX", "--check", f"{sys.executable} {fin_pre_script}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.15)
+        land_proc2 = subprocess.Popen(
+            [str(layout.GIT_BIN), "land", "--repo", str(self.repo), "--task", "T-LX", "--dry-run"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while not started_flag.exists() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started_flag.exists(), "land Step C #2 did not start")
+            time.sleep(0.3)
+            release_flag.write_text("go", encoding="utf-8")
+            l2_out, l2_err = land_proc2.communicate(timeout=15)
+            fe_out, fe_err = fin_early.communicate(timeout=15)
+            self.assertEqual(land_proc2.returncode, 0, l2_out + l2_err)
+            self.assertEqual(fin_early.returncode, 0, fe_out + fe_err)
+            rec_x2 = tasks.load_tasks(self.repo)["T-LX"]
+            self.assertEqual(rec_x2["commitSha"], fin_x["commitSha"])
+            self.assertEqual(rec_x2["verifiedHeadSha"], fin_x["commitSha"])
+        finally:
+            release_flag.write_text("go", encoding="utf-8")
+            for p in (land_proc2, fin_early):
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+        # Also verify branch recheck inside finish catches a worktree detached outside land
+        tz = json.loads(run_factory_git(["start", "--repo", str(self.repo), "--task", "T-DET", "--title", "det"]).stdout)
+        wtz = Path(tz["worktreePath"])
+        (wtz / "z.txt").write_text("z\n", encoding="utf-8")
+        head_z = run_git(["rev-parse", "HEAD"], wtz).stdout.strip()
+        detach_check = f"git -C {str(wtz)!r} checkout --detach {head_z}"
+        det_res = run_factory_git(["finish", "--repo", str(self.repo), "--task", "T-DET", "--check", detach_check], check=False)
+        self.assertNotEqual(det_res.returncode, 0)
+        self.assertIn("detached HEAD", det_res.stderr + det_res.stdout)
 
 
 if __name__ == "__main__":
