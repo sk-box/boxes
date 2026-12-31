@@ -33,8 +33,18 @@ REPLY_FORBIDDEN_HEADING_RE = re.compile(
     r"^[ \t]*#{1,4}[ \t]*(残った論点|次の一手|まとめ|おわりに|次のステップ)(?:[\s（(：:].*)?$"
 )
 REPLY_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+")
+REPLY_CHOICE_HEADING_RE = re.compile(
+    r"^[ \t]*#{1,4}[ \t]*(?:.*?(?:次に進める|次の|今後の|作業|着手|対応|進め方|実行)候補|.*?選択肢)(?:[\s（(：:].*)?$"
+)
+REPLY_CHOICE_LEADIN_RE = re.compile(
+    r"(?:選んで|選択して|どれから|番号(?:で|を)指示|どの(?:作業|項目|タスク|案|候補).*?(?:から|を|進め)|"
+    r"(?:次に進める|次の|今後の|作業|着手|対応|進め方|実行)候補(?:は|です|として|[:：]|\s*$)|"
+    r"選択肢(?:は|です|として|[:：]|\s*$))"
+)
+REPLY_CHOICE_MAX_ITEMS = 3
+REPLY_CHOICE_MAX_ITEM_CHARS = 60
 REPLY_BULLET_RE = re.compile(r"^[ \t]*[-*][ \t]+(.+)$")
-REPLY_ORDERED_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+")
+REPLY_ORDERED_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+(.+)$")
 REPLY_QUOTED_JP_RE = re.compile(r"「[^」\n]*」|『[^』\n]*』")
 REPLY_TRAILING_QUESTION_RE = re.compile(
     r"(?:[?？]|(?:でしょうか|いかがですか|どうしますか|どうでしょうか|どうですか|ありませんか|よろしいですか|よいですか|いいですか|ましょうか)[。.]?)\s*$"
@@ -368,6 +378,110 @@ def _find_overlong_sentences(lines: list[str], max_chars: int = REPLY_OVERLONG_S
     return hits
 
 
+def _is_choice_intro(raw_line: str, *, allow_heading: bool) -> bool:
+    stripped = raw_line.strip()
+    if not stripped:
+        return False
+    cleaned = REPLY_QUOTED_JP_RE.sub(" ", MD_INLINE_CODE_RE.sub(" ", raw_line))
+    if allow_heading and REPLY_CHOICE_HEADING_RE.match(cleaned):
+        return True
+    if REPLY_HEADING_RE.match(raw_line) or REPLY_BULLET_RE.match(raw_line) or REPLY_ORDERED_RE.match(raw_line):
+        return False
+    return bool(REPLY_CHOICE_LEADIN_RE.search(cleaned))
+
+
+def _compact_choice_text(body: str) -> str:
+    cleaned = REPLY_MD_LINK_RE.sub(r"\1", body)
+    cleaned = REPLY_URL_RE.sub("", cleaned)
+    cleaned = MD_INLINE_CODE_RE.sub("", cleaned)
+    return re.sub(r"\s+", "", cleaned)
+
+
+def _check_choice_lists(lines: list[str]) -> list[str]:
+    """Validate selectable work-candidate / option lists (numbered, <=3 items, <=60 chars per item)."""
+    n = len(lines)
+    has_unnumbered = False
+    too_many_count = 0
+    has_overlong_item = False
+    i = 0
+
+    while i < n:
+        if not (REPLY_BULLET_RE.match(lines[i]) or REPLY_ORDERED_RE.match(lines[i])):
+            i += 1
+            continue
+
+        start = i
+        unordered_top: list[str] = []
+        ordered_items: list[str] = []
+        j = i
+        while j < n:
+            nxt = lines[j]
+            if not nxt.strip():
+                k = j + 1
+                while k < n and not lines[k].strip():
+                    k += 1
+                if k < n and (REPLY_BULLET_RE.match(lines[k]) or REPLY_ORDERED_RE.match(lines[k])):
+                    j = k
+                    continue
+                break
+            m_ord = REPLY_ORDERED_RE.match(nxt)
+            if m_ord:
+                ordered_items.append(m_ord.group(1))
+                j += 1
+                continue
+            m_bul = REPLY_BULLET_RE.match(nxt)
+            if m_bul:
+                indent = len(nxt) - len(nxt.lstrip(" \t"))
+                if indent <= 2:
+                    unordered_top.append(m_bul.group(1))
+                j += 1
+                continue
+            break
+
+        end = j
+        i = end
+
+        prev_idx = start - 1
+        while prev_idx >= 0 and not lines[prev_idx].strip():
+            prev_idx -= 1
+        next_idx = end
+        while next_idx < n and not lines[next_idx].strip():
+            next_idx += 1
+
+        is_choice = (prev_idx >= 0 and _is_choice_intro(lines[prev_idx], allow_heading=True)) or (
+            next_idx < n and _is_choice_intro(lines[next_idx], allow_heading=False)
+        )
+        if not is_choice:
+            continue
+
+        if len(unordered_top) >= 2 and len(ordered_items) == 0:
+            has_unnumbered = True
+
+        item_count = len(ordered_items) if ordered_items else len(unordered_top)
+        if item_count > REPLY_CHOICE_MAX_ITEMS:
+            too_many_count = max(too_many_count, item_count)
+
+        for body in ordered_items or unordered_top:
+            if len(_compact_choice_text(body)) > REPLY_CHOICE_MAX_ITEM_CHARS:
+                has_overlong_item = True
+                break
+
+    violations: list[str] = []
+    if has_unnumbered:
+        violations.append(
+            "作業候補・選択肢の一覧が記号箇条書き（-）になっています。番号だけで一発で指示できるよう通し番号（1. 2. ...）を付けてください"
+        )
+    if too_many_count:
+        violations.append(
+            f"作業候補・選択肢が {too_many_count} 件あります。組み合わせ重複を除いて本当に割れる最大 {REPLY_CHOICE_MAX_ITEMS} 件に絞ってください"
+        )
+    if has_overlong_item:
+        violations.append(
+            f"作業候補・選択肢に {REPLY_CHOICE_MAX_ITEM_CHARS} 文字を超える長い項目があります。共通前提は前段へ括り出し、各候補を短い 1 行にしてください"
+        )
+    return violations
+
+
 def check_reply_style(text: str) -> list[str]:
     """Return reply style violations for final assistant responses (empty list when compliant)."""
     if not text or not text.strip():
@@ -444,5 +558,8 @@ def check_reply_style(text: str) -> list[str]:
         violations.append(
             f"地の文がなく箇条書き行だけが {bullet_lines} 行続いています。導入の 1 文を添えるか、説明や因果は地の文で書いてください"
         )
+
+    # 7. Selectable work-candidate / choice list constraints (numbered, <=3 items, <=60 chars each)
+    violations.extend(_check_choice_lists(lines))
 
     return violations

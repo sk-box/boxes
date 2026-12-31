@@ -238,7 +238,7 @@ class InlineVisualPolicyTests(_SharedStyleRepoMixin):
 
 
 class ReplyStylePolicyTests(unittest.TestCase):
-    """Stop-hook reply style checks enforce the 6 deterministic rules while avoiding code and report-frame false positives."""
+    """Reply style checks enforce the 7 deterministic rules while avoiding code and report-frame false positives."""
 
     def test_three_standard_reply_frames_and_code_blocks_pass(self) -> None:
         pattern_a = (
@@ -335,6 +335,31 @@ class ReplyStylePolicyTests(unittest.TestCase):
                 "### 確認結果\n- 項目1\n- 項目2\n- 項目3\n- 項目4\n- 項目5\n- 項目6",
                 "地の文がなく箇条書き行だけが 6 行",
             ),
+            (
+                "unnumbered work candidates after selection prompt",
+                "どの作業から着手するか選んでください。\n\n- Issue #6 の設計・実装へ進む\n- Issue #3 のクローズ整理を先に済ませる\n- Issue #4 の責務境界を検討する",
+                "作業候補・選択肢の一覧が記号箇条書き",
+            ),
+            (
+                "unnumbered choice list under candidate heading",
+                "## 次に進める候補\n\n- 未 push コミットの push\n- Issue #6 の実装着手",
+                "作業候補・選択肢の一覧が記号箇条書き",
+            ),
+            (
+                "unnumbered choice list with trailing selection prompt",
+                "- Issue #6 の設計・実装へ進む\n- Issue #3 を閉じる\n\n着手する番号を指示してください。",
+                "作業候補・選択肢の一覧が記号箇条書き",
+            ),
+            (
+                "too many work candidates (4+ items)",
+                "## 次に進める作業候補\n\n1. 案1\n2. 案2\n3. 案3\n4. 案4",
+                "作業候補・選択肢が 4 件あります",
+            ),
+            (
+                "overlong work candidate item (>60 chars)",
+                "1. 今回の変更をローカル main にコミットしたうえで、未 push コミットの push と棚卸し結果の記録とクローズ整理をすべて一気に済ませる\n2. Issue #6 へ進む\n\n着手する番号を指示してください。",
+                "60 文字を超える長い項目",
+            ),
         ]
 
         for label, text, expected_snippet in cases:
@@ -360,6 +385,21 @@ class ReplyStylePolicyTests(unittest.TestCase):
         ok_five_bullets = "### 項目\n- 項目1\n- 項目2\n- 項目3\n- 項目4\n- 項目5"
         ok_placeholder_tag = "起動コマンドは `factory-git launch` で <task> と <repo> を指定します。"
         ok_quoted_tail_example = "末尾に感想聞き（「違和感はありますか」「どれがいいでしょうか」等）を置かず、平叙文で閉じる。"
+        ok_numbered_candidates = (
+            "次に着手する作業候補は以下の 3 点です。\n\n"
+            "1. Issue #6 の設計・実装へ進む\n"
+            "2. Issue #3 のクローズ整理を先に済ませる\n"
+            "3. Issue #4 の責務境界を検討する\n\n"
+            "着手する番号を指示してください。"
+        )
+        ok_numbered_heading_candidates = (
+            "## 次の候補\n\n"
+            "### 1. Issue #6 の設計・実装\n"
+            "- reply.md の注入分離\n"
+            "- blueprint.yaml の抽出\n\n"
+            "### 2. Issue #3 のクローズ整理\n"
+            "- 棚卸し結果の記録"
+        )
 
         for label, text in (
             ("short two-sentence bullets", ok_short_two_sentence_bullet),
@@ -367,6 +407,8 @@ class ReplyStylePolicyTests(unittest.TestCase):
             ("five bullets without prose", ok_five_bullets),
             ("angle bracket placeholders", ok_placeholder_tag),
             ("quoted vague prompt example in declarative tail", ok_quoted_tail_example),
+            ("numbered work candidates", ok_numbered_candidates),
+            ("numbered heading candidates", ok_numbered_heading_candidates),
         ):
             with self.subTest(case=label):
                 self.assertEqual(policy.check_reply_style(text), [])
